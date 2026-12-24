@@ -145,6 +145,16 @@ class PathOfLegendResult(ClashBaseModel):
     rank: int | None = None
 
 
+class PlayerBadge(ClashBaseModel):
+    """Achievement or Card Mastery badge returned on ``PlayerProfile.badges``."""
+
+    name: str
+    level: int = Field(default=0, ge=0)
+    max_level: int | None = Field(default=None, alias="maxLevel", ge=0)
+    progress: int = Field(default=0, ge=0)
+    target: int | None = Field(default=None, ge=0)
+
+
 class CardReference(ClashBaseModel):
     """Minimal card reference (e.g., ``currentFavouriteCard``)."""
 
@@ -338,6 +348,7 @@ class PlayerProfile(ClashBaseModel):
         default=None,
         alias="bestPathOfLegendSeasonResult",
     )
+    badges: list[PlayerBadge] = Field(default_factory=list)
 
     @property
     def owned_evolutions(self) -> list[PlayerCard]:
