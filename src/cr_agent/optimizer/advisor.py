@@ -18,6 +18,8 @@ from cr_agent.models.clash import (
     PlayerProfile,
 )
 from cr_agent.optimizer.solver import (
+    FORMAT_DEFAULT_NUM_DECKS,
+    GameFormat,
     OptimizerConfig,
     _prune_candidates_stratified,
     solve_from_breakdowns,
@@ -139,9 +141,12 @@ def compute_upgrade_roadmap(
     excluded_cards: frozenset[int] = frozenset(),
     excluded_archetypes: frozenset[str] | None = None,
     elixir_overrides: Mapping[int, int] | None = None,
+    game_format: GameFormat = GameFormat.CLAN_WAR,
+    num_decks: int | None = None,
 ) -> UpgradeRoadmap:
     """Rank Top-N highest-ROI card upgrades and Evo/Hero unlocks via counterfactual solves."""
     t0 = time.perf_counter()
+    n_decks = num_decks if num_decks is not None else FORMAT_DEFAULT_NUM_DECKS[game_format]
     target_int = max(1, min(16, round(playstyle.target_level)))
     percentiles = compute_corpus_percentiles(decks)
     deck_by_id = {d.deck_id: d for d in decks}
@@ -160,9 +165,10 @@ def compute_upgrade_roadmap(
         for b in scored
         if b.archetype.value not in excluded_arch_set
         and not (set(b.card_ids) & excluded_cards)
+        and (n_decks > 1 or must_include_cards.issubset(b.card_ids))
     ]
-    focus_breakdowns = _prune_candidates_stratified(filtered, max(4, focus_limit))
-    if len(focus_breakdowns) < 4:
+    focus_breakdowns = _prune_candidates_stratified(filtered, max(n_decks, focus_limit))
+    if len(focus_breakdowns) < n_decks:
         return UpgradeRoadmap(
             baseline_q_set=0.0,
             target_level=playstyle.target_level,
@@ -172,10 +178,12 @@ def compute_upgrade_roadmap(
         )
 
     solve_cfg = OptimizerConfig(
+        game_format=game_format,
+        num_decks=n_decks,
         max_per_archetype=max_per_archetype,
         must_include_cards=must_include_cards,
         excluded_cards=excluded_cards,
-        max_candidates=max(4, focus_limit),
+        max_candidates=max(n_decks, focus_limit),
         max_time_seconds=0.5,
     )
     base_solutions, _ = solve_from_breakdowns(focus_breakdowns, solve_cfg)
