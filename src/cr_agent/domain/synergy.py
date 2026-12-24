@@ -1,0 +1,242 @@
+"""Domain synergy graph, anti-synergy checks, and 7-check competitive deck audit."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Final
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from cr_agent.domain.cards import CardRole, DeckArchetype, get_card_metadata
+
+ESSENTIAL_DECK_CHECKS: Final[tuple[str, ...]] = (
+    "win_condition",
+    "air_defense",
+    "tank_killer",
+    "splash_clear",
+    "small_spell",
+    "big_spell",
+    "reset_or_building",
+)
+
+# Card groups used for motif detection and anti-synergy checks.
+_TORNADO_ID: Final[int] = 28000012
+_GRAVEYARD_ID: Final[int] = 28000010
+_LAVA_HOUND_ID: Final[int] = 26000029
+
+_BAIT_CARDS: Final[frozenset[int]] = frozenset({
+    26000012,  # Skeleton Army
+    26000022,  # Minion Horde
+    26000026,  # Princess
+    26000040,  # Dart Goblin
+    26000041,  # Goblin Gang
+    26000053,  # Rascals
+    26000056,  # Skeleton Barrel
+    26000058,  # Wall Breakers
+    26000097,  # Suspicious Bush
+    28000004,  # Goblin Barrel
+})
+
+_RESET_TOOLS: Final[frozenset[int]] = frozenset({
+    28000008,  # Zap
+    26000042,  # Electro Wizard
+    26000084,  # Electro Spirit
+    26000063,  # Electro Dragon
+    26000052,  # Zappies
+    28000007,  # Lightning
+    28000005,  # Freeze
+})
+
+_BEATDOWN_TANKS: Final[frozenset[int]] = frozenset({
+    26000003,  # Giant
+    26000009,  # Golem
+    26000029,  # Lava Hound
+    26000060,  # Goblin Giant
+    26000067,  # Elixir Golem
+    26000085,  # Electro Giant
+    26000101,  # Rune Giant
+})
+
+_HEAVY_TANKS: Final[frozenset[int]] = _BEATDOWN_TANKS | frozenset({
+    26000004,  # P.E.K.K.A
+    26000024,  # Royal Giant
+    26000055,  # Mega Knight
+})
+
+_GRAVEYARD_TANKS: Final[frozenset[int]] = frozenset({
+    26000000,  # Knight
+    26000003,  # Giant
+    26000009,  # Golem
+    26000011,  # Valkyrie
+    26000015,  # Baby Dragon
+    26000020,  # Giant Skeleton
+    26000027,  # Dark Prince
+    26000034,  # Bowler
+    26000038,  # Ice Golem
+    26000069,  # Skeleton King
+})
+
+_BUILDING_CLEAR_WIN_CONS: Final[frozenset[int]] = frozenset({
+    26000003,  # Giant
+    26000021,  # Hog Rider
+    26000024,  # Royal Giant
+    26000036,  # Battle Ram
+    26000051,  # Ram Rider
+    26000059,  # Royal Hogs
+})
+
+_BUILDING_CLEAR_SPELLS: Final[frozenset[int]] = frozenset({
+    28000000,  # Fireball
+    28000007,  # Lightning
+    28000014,  # Earthquake
+})
+
+_CHIP_WIN_CONS: Final[frozenset[int]] = frozenset({
+    26000032,  # Miner
+    27000013,  # Goblin Drill
+})
+
+_CHIP_PAIRINGS: Final[frozenset[int]] = frozenset({
+    28000009,  # Poison
+    28000017,  # Giant Snowball
+    26000058,  # Wall Breakers
+})
+
+_AIR_BEATDOWN_PARTNERS: Final[frozenset[int]] = frozenset({
+    26000006,  # Balloon
+    26000037,  # Inferno Dragon
+    26000057,  # Flying Machine
+    26000080,  # Skeleton Dragons
+})
+
+# Pairs of mutually conflicting heavy win conditions.
+_CONFLICTING_WIN_CON_GROUPS: Final[tuple[tuple[frozenset[int], frozenset[int]], ...]] = (
+    (frozenset({26000009, 26000029, 26000085}), frozenset({27000008, 27000002})),
+    (frozenset({26000029}), frozenset({26000021, 26000059, 27000013})),
+    (frozenset({27000008}), frozenset({26000003, 26000024, 26000021})),
+)
+
+
+class SynergyReport(BaseModel):
+    """Structured domain synergy, anti-synergy, and 7-check audit report."""
+
+    model_config = ConfigDict(frozen=True)
+
+    motifs: tuple[str, ...] = ()
+    anti_synergies: tuple[str, ...] = ()
+    checks_passed: tuple[str, ...] = ()
+    checks_missing: tuple[str, ...] = ()
+    four_card_cycle_cost: float = Field(ge=0.0)
+    domain_synergy_score: float = Field(ge=0.0, le=1.0)
+
+
+def four_card_cycle_cost(card_ids: Sequence[int]) -> float:
+    """Return the minimum elixir cost of the cheapest 4 cards in ``card_ids``."""
+    costs = sorted(
+        float(cost)
+        for cid in card_ids
+        if (cost := get_card_metadata(int(cid)).elixir_cost) is not None
+    )
+    if not costs:
+        return 14.0
+    cheapest = costs[:4]
+    if len(cheapest) < 4:
+        mean_cost = sum(cheapest) / len(cheapest)
+        return sum(cheapest) + mean_cost * (4 - len(cheapest))
+    return sum(cheapest)
+
+
+def analyze_deck_synergy(
+    card_ids: Sequence[int],
+    archetype: DeckArchetype,
+    *,
+    is_substituted: bool = False,
+) -> SynergyReport:
+    """Run positive motif detection, anti-synergy checks, and the 7-check audit."""
+    ids = frozenset(int(c) for c in card_ids)
+    metas = [get_card_metadata(cid) for cid in ids]
+    cycle_cost = round(four_card_cycle_cost(card_ids), 2)
+
+    # --- Positive Synergy Motifs ---
+    motifs: list[str] = []
+    has_splash_unit = any(
+        CardRole.SPLASH in m.roles and not m.is_spell
+        for m in metas
+    )
+    if _TORNADO_ID in ids and has_splash_unit:
+        motifs.append("Tornado + Splash")
+    if len(ids & _BAIT_CARDS) >= 3:
+        motifs.append("Spell-Bait Density")
+    if (ids & _HEAVY_TANKS) and (ids & _RESET_TOOLS):
+        motifs.append("Tank + Reset/Anti-Inferno")
+    if (ids & _BUILDING_CLEAR_WIN_CONS) and (ids & _BUILDING_CLEAR_SPELLS):
+        motifs.append("Win-Con + Building-Clear")
+    if (ids & _CHIP_WIN_CONS) and (ids & _CHIP_PAIRINGS):
+        motifs.append("Miner/Drill + Chip Spell")
+    if _LAVA_HOUND_ID in ids and (ids & _AIR_BEATDOWN_PARTNERS):
+        motifs.append("Air Beatdown Core")
+    if _GRAVEYARD_ID in ids and (ids & _GRAVEYARD_TANKS) and any(m.is_spell for m in metas):
+        motifs.append("Graveyard + Tank + Spell")
+
+    # --- Anti-Synergy Checks ---
+    anti_synergies: list[str] = []
+    seen_conflict_pairs: set[tuple[int, int]] = set()
+    for group_a, group_b in _CONFLICTING_WIN_CON_GROUPS:
+        for cid_a in sorted(ids & group_a):
+            for cid_b in sorted(ids & group_b):
+                pair = (min(cid_a, cid_b), max(cid_a, cid_b))
+                if pair in seen_conflict_pairs:
+                    continue
+                seen_conflict_pairs.add(pair)
+                name_a = get_card_metadata(pair[0]).name
+                name_b = get_card_metadata(pair[1]).name
+                anti_synergies.append(f"Conflicting win conditions: {name_a} + {name_b}")
+
+    if (ids & _BEATDOWN_TANKS) and not (ids & _RESET_TOOLS):
+        anti_synergies.append("Beatdown tank lacks reset / anti-Inferno tool")
+
+    if (
+        is_substituted
+        and archetype in (DeckArchetype.CYCLE, DeckArchetype.SIEGE)
+        and cycle_cost > 9.0
+    ):
+        anti_synergies.append(
+            f"4-card cycle bloat ({cycle_cost:.1f} elixir > 9.0) on substituted "
+            f"{archetype.value} deck"
+        )
+
+    # --- 7 Essential Deck Checks ---
+    check_results: dict[str, bool] = {
+        "win_condition": any(m.is_win_condition for m in metas),
+        "air_defense": sum(1 for m in metas if m.is_air_defense) >= 2,
+        "tank_killer": any(CardRole.TANK_KILLER in m.roles for m in metas),
+        "splash_clear": any(CardRole.SPLASH in m.roles for m in metas),
+        "small_spell": any(CardRole.SMALL_SPELL in m.roles for m in metas),
+        "big_spell": any(CardRole.BIG_SPELL in m.roles for m in metas),
+        "reset_or_building": bool(ids & _RESET_TOOLS)
+        or any(CardRole.BUILDING in m.roles for m in metas),
+    }
+    checks_passed = tuple(name for name in ESSENTIAL_DECK_CHECKS if check_results[name])
+    checks_missing = tuple(name for name in ESSENTIAL_DECK_CHECKS if not check_results[name])
+
+    check_ratio = len(checks_passed) / float(len(ESSENTIAL_DECK_CHECKS))
+    motif_bonus = min(0.25, 0.10 * len(motifs))
+    anti_penalty = 0.20 * len(anti_synergies)
+    domain_score = max(0.0, min(1.0, 0.75 * check_ratio + motif_bonus - anti_penalty))
+
+    return SynergyReport(
+        motifs=tuple(motifs),
+        anti_synergies=tuple(anti_synergies),
+        checks_passed=checks_passed,
+        checks_missing=checks_missing,
+        four_card_cycle_cost=cycle_cost,
+        domain_synergy_score=round(domain_score, 4),
+    )
+
+
+__all__ = [
+    "ESSENTIAL_DECK_CHECKS",
+    "SynergyReport",
+    "analyze_deck_synergy",
+    "four_card_cycle_cost",
+]
