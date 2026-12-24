@@ -1,4 +1,4 @@
-"""Global 4-unique-deck (32-card disjoint) optimizer using Google OR-Tools CP-SAT."""
+"""Multi-format disjoint deck optimizer using Google OR-Tools CP-SAT."""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ import json
 import os
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
 from ortools.sat.python import cp_model
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cr_agent.domain.cards import DeckArchetype, get_card_metadata
 from cr_agent.models.clash import PlayerProfile
@@ -29,26 +30,56 @@ from cr_agent.scoring.evaluator import (
 
 _SCORE_SCALE: Final[int] = 1000
 _BIG_M: Final[int] = 100 * _SCORE_SCALE
-_NUM_DECKS: Final[int] = 4
+_MAX_DECKS: Final[int] = 4
 _DEFAULT_COPY_URL_BASE: Final[str] = "https://link.clashroyale.com/en?clashroyale://copyDeck"
 DEFAULT_SEED_CORPUS_PATH: Final[Path] = (
     Path(__file__).resolve().parents[3] / "data" / "seed_meta_decks.json"
 )
 
 
+class GameFormat(StrEnum):
+    """Supported Clash Royale competitive deck-building formats."""
+
+    LADDER = "ladder"
+    SEASONAL_ARENA = "seasonal_arena"
+    CLAN_WAR = "clan_war"
+
+
+FORMAT_DEFAULT_NUM_DECKS: Final[dict[GameFormat, int]] = {
+    GameFormat.LADDER: 1,
+    GameFormat.SEASONAL_ARENA: 2,
+    GameFormat.CLAN_WAR: 4,
+}
+
+
 class OptimizerConfig(BaseModel):
-    """Constraints and search parameters for CP-SAT 4-deck optimization."""
+    """Constraints and search parameters for multi-format CP-SAT optimization."""
 
     model_config = ConfigDict(frozen=True)
 
-    max_per_archetype: int = Field(default=2, ge=1, le=_NUM_DECKS)
+    game_format: GameFormat = GameFormat.CLAN_WAR
+    num_decks: int | None = Field(default=None, ge=1, le=_MAX_DECKS)
+    max_per_archetype: int = Field(default=2, ge=1, le=_MAX_DECKS)
     must_include_cards: frozenset[int] = frozenset()
     excluded_cards: frozenset[int] = frozenset()
     excluded_archetypes: frozenset[DeckArchetype] = frozenset()
     mode: ScoringMode | WeightPreset = ScoringMode.BALANCED
     top_k: int = Field(default=1, ge=1)
-    max_candidates: int = Field(default=300, ge=_NUM_DECKS)
+    max_candidates: int = Field(default=300, ge=1)
     max_time_seconds: float = Field(default=10.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _resolve_num_decks(self) -> OptimizerConfig:
+        if self.num_decks is None:
+            object.__setattr__(self, "num_decks", FORMAT_DEFAULT_NUM_DECKS[self.game_format])
+        return self
+
+    @property
+    def effective_num_decks(self) -> int:
+        """Resolved number of unique decks to select (1, 2, 3, or 4)."""
+        if self.num_decks is not None:
+            return self.num_decks
+        return FORMAT_DEFAULT_NUM_DECKS[self.game_format]
 
 
 class OptimizedDeckSet(BaseModel):
@@ -227,20 +258,56 @@ def solve_from_breakdowns(
     breakdowns: Sequence[DeckScoreBreakdown],
     config: OptimizerConfig | None = None,
 ) -> tuple[list[OptimizedDeckSet], str]:
-    """Solve for Top-K disjoint 4-deck sets directly from pre-scored breakdowns."""
+    """Solve for Top-K disjoint ``num_decks`` sets directly from pre-scored breakdowns."""
     cfg = config if config is not None else OptimizerConfig()
+    n_decks = cfg.effective_num_decks
+    filtered = _filter_candidates(breakdowns, cfg)
+
+    if n_decks == 1:
+        single_candidates = [
+            b
+            for b in filtered
+            if cfg.must_include_cards.issubset(b.card_ids)
+        ]
+        if not single_candidates:
+            return [], "INFEASIBLE"
+        single_candidates.sort(key=lambda b: (b.total_score, b.deck_id), reverse=True)
+        solutions: list[OptimizedDeckSet] = []
+        for rank, deck in enumerate(single_candidates[: cfg.top_k], start=1):
+            copy_url = build_deck_copy_url(
+                deck.card_ids,
+                deck.tower_troop_id,
+                active_evolutions=deck.active_evolutions,
+                active_heroes=deck.active_heroes,
+            )
+            solutions.append(
+                OptimizedDeckSet(
+                    rank=rank,
+                    decks=(deck,),
+                    set_score=DeckSetScore(
+                        mean_score=deck.total_score,
+                        min_score=deck.total_score,
+                        archetype_diversity=1.0,
+                        total_score=deck.total_score,
+                    ),
+                    copy_urls={deck.deck_id: copy_url},
+                    unique_card_count=len(set(deck.card_ids)),
+                )
+            )
+        return solutions, "OPTIMAL"
+
     candidates = _prune_candidates_stratified(
-        _filter_candidates(breakdowns, cfg),
-        cfg.max_candidates,
+        filtered,
+        max(n_decks, cfg.max_candidates),
     )
-    if len(candidates) < _NUM_DECKS:
+    if len(candidates) < n_decks:
         return [], "INFEASIBLE"
 
     model = cp_model.CpModel()
     x_vars = [model.new_bool_var(f"deck_{idx}") for idx in range(len(candidates))]
-    model.add(sum(x_vars) == _NUM_DECKS)
+    model.add(sum(x_vars) == n_decks)
 
-    # Hard 32-unique-card disjointness constraint.
+    # Hard 8 * n_decks unique-card disjointness constraint.
     card_to_indices: dict[int, list[int]] = defaultdict(list)
     archetype_to_indices: dict[DeckArchetype, list[int]] = defaultdict(list)
     for idx, deck in enumerate(candidates):
@@ -259,12 +326,13 @@ def solve_from_breakdowns(
         model.add(sum(x_vars[i] for i in indices) == 1)
 
     # Archetype diversity indicator variables y[a] and max_per_archetype cap.
+    effective_max_per_arch = min(cfg.max_per_archetype, n_decks)
     y_vars: list[cp_model.IntVar] = []
     for archetype, indices in archetype_to_indices.items():
-        model.add(sum(x_vars[i] for i in indices) <= cfg.max_per_archetype)
+        model.add(sum(x_vars[i] for i in indices) <= effective_max_per_arch)
         y_var = model.new_bool_var(f"arch_{archetype.value}")
         model.add(y_var <= sum(x_vars[i] for i in indices))
-        model.add(sum(x_vars[i] for i in indices) <= cfg.max_per_archetype * y_var)
+        model.add(sum(x_vars[i] for i in indices) <= effective_max_per_arch * y_var)
         y_vars.append(y_var)
 
     # Auxiliary variable z <= Q(d_i) for every selected deck i (exact floor linearization).
@@ -273,12 +341,12 @@ def solve_from_breakdowns(
     for idx, q_val in enumerate(q_ints):
         model.add(z_var <= q_val + _BIG_M * (1 - x_vars[idx]))
 
-    # Exact integer linearization of 40 * SCALE * Q_set(D | P):
-    #   Q_set = 0.70 * (sum q_i x_i)/4 + 0.20 * z + 0.10 * 100 * (sum y_a)/4
-    #   40 * SCALE * Q_set = 7 * sum(q_int[i] * x_i) + 8 * z + 100 * SCALE * sum(y_a)
+    # Exact integer linearization of (10 * n_decks * SCALE) * Q_set(D | P):
+    #   Q_set = 0.70 * (sum q_i x_i)/n + 0.20 * z + 0.10 * 100 * (sum y_a)/n
+    #   10 * n * SCALE * Q_set = 7 * sum(q_int[i] * x_i) + (2 * n) * z + 100 * SCALE * sum(y_a)
     objective_terms = (
         7 * sum(q_ints[i] * x_vars[i] for i in range(len(candidates)))
-        + 8 * z_var
+        + (2 * n_decks) * z_var
         + (100 * _SCORE_SCALE) * sum(y_vars)
     )
     model.maximize(objective_terms)
@@ -287,7 +355,7 @@ def solve_from_breakdowns(
     solver.parameters.max_time_in_seconds = cfg.max_time_seconds
     solver.parameters.num_search_workers = min(4, os.cpu_count() or 2)
 
-    solutions: list[OptimizedDeckSet] = []
+    solutions = []
     final_status = "UNKNOWN"
 
     for rank in range(1, cfg.top_k + 1):
@@ -326,9 +394,9 @@ def solve_from_breakdowns(
             )
         )
 
-        # No-good cut: forbid selecting the exact same 4-deck set again.
+        # No-good cut: forbid selecting the exact same deck set again.
         if rank < cfg.top_k:
-            model.add(sum(x_vars[idx] for idx in chosen_indices) <= _NUM_DECKS - 1)
+            model.add(sum(x_vars[idx] for idx in chosen_indices) <= n_decks - 1)
 
     return solutions, final_status
 
@@ -342,7 +410,7 @@ def optimize_deck_sets(
     synergy_scorer: SynergyScorer | None = None,
     elixir_overrides: Mapping[int, int] | None = None,
 ) -> OptimizationResult:
-    """Gate, score, and optimize Top-K disjoint 4-deck sets for ``profile``."""
+    """Gate, score, and optimize Top-K disjoint deck sets for ``profile``."""
     cfg = config if config is not None else OptimizerConfig()
     resolved_playstyle = (
         playstyle if playstyle is not None else profile_playstyle(profile, [])
@@ -367,6 +435,8 @@ def optimize_deck_sets(
 
 __all__ = [
     "DEFAULT_SEED_CORPUS_PATH",
+    "FORMAT_DEFAULT_NUM_DECKS",
+    "GameFormat",
     "OptimizationResult",
     "OptimizedDeckSet",
     "OptimizerConfig",

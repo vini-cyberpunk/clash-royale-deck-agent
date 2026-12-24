@@ -13,6 +13,8 @@ from cr_agent.optimizer.candidates import (
 )
 from cr_agent.optimizer.solver import (
     DEFAULT_SEED_CORPUS_PATH,
+    FORMAT_DEFAULT_NUM_DECKS,
+    GameFormat,
     OptimizationResult,
     OptimizedDeckSet,
     OptimizerConfig,
@@ -25,9 +27,11 @@ from cr_agent.optimizer.solver import (
 
 __all__ = [
     "DEFAULT_SEED_CORPUS_PATH",
+    "FORMAT_DEFAULT_NUM_DECKS",
     "CardUpgradeROI",
     "FormKind",
     "FormUnlockROI",
+    "GameFormat",
     "OptimizationResult",
     "OptimizedDeckSet",
     "OptimizerConfig",
