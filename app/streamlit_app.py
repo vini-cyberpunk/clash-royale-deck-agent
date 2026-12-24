@@ -38,6 +38,8 @@ from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, PlayerPro
 from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
+    FORMAT_DEFAULT_NUM_DECKS,
+    GameFormat,
     OptimizationResult,
     OptimizerConfig,
     load_seed_meta_decks,
@@ -75,6 +77,15 @@ def _cache_set(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: A
         cache.pop(oldest_key, None)
     cache[key] = value
 
+_FORMAT_LABELS: dict[str, str] = {
+    GameFormat.LADDER.value: "🏆 Ladder (1 Deck)",
+    GameFormat.SEASONAL_ARENA.value: "⚔️ Seasonal Arena (2 Decks)",
+    GameFormat.CLAN_WAR.value: "🛡️ War / Crown Series (4 Decks)",
+}
+_SEASONAL_MODES: dict[str, str] = {
+    "together": "Build Arena 1 + Arena 2 together (2 unique decks, 16 cards)",
+    "arena2_only": "Build Arena 2 only (exclude Arena 1 cards)",
+}
 _MODE_LABELS: dict[str, str] = {
     ScoringMode.GENERAL.value: "General (Unbiased)",
     ScoringMode.LADDER_PUSH.value: "Ladder Push (Levels)",
@@ -158,6 +169,14 @@ _DARK_ROYAL_CSS = """
     align-items: flex-start;
     gap: 0.5rem;
     margin-bottom: 0.4rem;
+}
+.cr-slot-label {
+    font-size: 0.68rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #fbbf24;
+    margin-bottom: 0.25rem;
 }
 .cr-deck-name {
     font-size: 1rem;
@@ -474,6 +493,7 @@ def _render_deck_card_html(
     tower_levels: dict[int, int],
     icon_map: dict[int, dict[str, str]],
     mode: ScoringMode,
+    slot_label: str | None = None,
 ) -> str:
     safe_name = html.escape(deck.name)
     safe_arch = html.escape(deck.archetype.value)
@@ -552,8 +572,12 @@ def _render_deck_card_html(
             f"</div>"
         )
 
+    slot_label_html = (
+        f'<div class="cr-slot-label">{html.escape(slot_label)}</div>' if slot_label else ""
+    )
     return (
         '<div class="cr-deck-box">'
+        f"{slot_label_html}"
         '<div class="cr-deck-head">'
         f'<div class="cr-deck-name">{safe_name}'
         f'<span class="cr-arch-pill">{safe_arch}</span></div>'
@@ -569,30 +593,71 @@ def _render_deck_card_html(
     )
 
 
-def _render_recovery_hint(unlocked_count: int, has_bans: bool) -> None:
-    if unlocked_count < 32:
+def _render_recovery_hint(
+    unlocked_count: int,
+    has_bans: bool,
+    required_cards: int = 32,
+    format_label: str = "32-card-disjoint 4-deck set",
+) -> None:
+    if unlocked_count < required_cards:
+        n_decks = max(1, required_cards // 8)
+        deck_phrase = "1 8-card deck" if n_decks == 1 else f"{n_decks} unique 8-card decks"
         st.warning(
             f"Your account currently has **{unlocked_count}** unlocked cards with valid levels. "
-            "Building 4 unique 8-card decks requires at least **32 unique unlocked cards** — "
-            "unlock a few more cards in Clash Royale (or try the Demo Account)!"
+            f"Building {deck_phrase} requires at least **{required_cards} unique unlocked "
+            "cards** — unlock a few more cards in Clash Royale (or try the Demo Account)!"
         )
     elif has_bans:
         st.warning(
-            "No feasible 32-card-disjoint 4-deck set matched your current filters. "
-            "Open **Customize / Ban Cards** to remove some bans/must-include rules, "
-            "or enable **Allow 1-Card Swaps**."
+            f"No feasible {format_label} matched your current filters. "
+            "Open **Customize / Ban Cards** to remove some bans/must-include rules "
+            "(or Arena 1 exclusions), or enable **Allow 1-Card Swaps**."
         )
     else:
         st.warning(
-            "No feasible 32-card-disjoint 4-deck set was found for this corpus. "
+            f"No feasible {format_label} was found for this corpus. "
             "Try enabling **Allow 1-Card Swaps** or switching the meta corpus."
         )
 
 
+def _render_single_deck_tile(
+    deck: DeckScoreBreakdown,
+    copy_url: str,
+    player_levels: dict[int, int],
+    tower_levels: dict[int, int],
+    icon_map: dict[int, dict[str, str]],
+    mode: ScoringMode,
+    slot_label: str | None = None,
+) -> None:
+    ordered_ids = order_deck_slots(
+        deck.card_ids,
+        active_evolutions=deck.active_evolutions,
+        active_heroes=deck.active_heroes,
+        champion_ids=[cid for cid in deck.card_ids if get_card_metadata(cid).is_champion],
+    )
+    st.markdown(
+        _render_deck_card_html(
+            deck,
+            ordered_ids,
+            player_levels,
+            tower_levels,
+            icon_map,
+            mode,
+            slot_label=slot_label,
+        ),
+        unsafe_allow_html=True,
+    )
+    st.link_button(
+        "📲 Copy Deck to Clash Royale",
+        copy_url,
+        width="stretch",
+    )
+
+
 def main() -> None:
-    """Render the mobile-first Clash Royale 4-deck optimizer, ROI advisor, and AI chat."""
+    """Render the mobile-first multi-format Clash Royale optimizer, ROI advisor, and AI chat."""
     st.set_page_config(
-        page_title="Clash Royale 4-Deck Optimizer",
+        page_title="Clash Royale Deck Optimizer",
         page_icon="⚔️",
         layout="wide",
     )
@@ -601,7 +666,11 @@ def main() -> None:
 
     st.session_state.setdefault("use_demo", not bool(_get_secret_or_env("CR_API_TOKEN")))
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
+    st.session_state.setdefault("selected_format", GameFormat.CLAN_WAR.value)
     st.session_state.setdefault("selected_mode", ScoringMode.GENERAL.value)
+    st.session_state.setdefault("seasonal_mode", "together")
+    st.session_state.setdefault("arena1_default_names", [])
+    st.session_state.setdefault("arena1_nonce", 0)
     st.session_state.setdefault("fb_nonce", 0)
     st.session_state.setdefault("opt_cache", {})
     st.session_state.setdefault("roadmap_cache", {})
@@ -614,17 +683,17 @@ def main() -> None:
 
     st.markdown(
         '<div class="cr-hero">'
-        '<h1 class="cr-hero-title">⚔️ Clash Royale <span>4-Deck Optimizer</span></h1>'
+        '<h1 class="cr-hero-title">⚔️ Clash Royale <span>Deck Optimizer</span></h1>'
         '<p class="cr-hero-sub">'
-        "32-card disjoint CP-SAT solver · real Evo/Hero import slots · "
-        "counterfactual upgrade ROI"
+        "Ladder (1 deck) · Seasonal Arena (2 decks) · War / Crown Series (4 decks) · "
+        "real Evo/Hero import slots"
         "</p></div>",
         unsafe_allow_html=True,
     )
 
     # --- Top-of-page mobile-first #TAG Hero Bar ---
     with st.form("hero_tag_form"):
-        c_tag, c_mode, c_go = st.columns([2.2, 1.5, 1.3])
+        c_tag, c_go = st.columns([3.4, 1.3])
         with c_tag:
             tag_draft = st.text_input(
                 "Player #TAG",
@@ -636,25 +705,14 @@ def main() -> None:
                 placeholder="#2PP (paste your tag)",
                 max_chars=_MAX_TAG_INPUT_LEN,
             )
-        with c_mode:
-            mode_options = list(_MODE_LABELS.keys())
-            cur_mode_val = str(st.session_state["selected_mode"])
-            mode_idx = mode_options.index(cur_mode_val) if cur_mode_val in mode_options else 0
-            picked_mode = st.selectbox(
-                "Mode",
-                options=mode_options,
-                index=mode_idx,
-                format_func=lambda m: _MODE_LABELS[m],
-            )
         with c_go:
             st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
             submitted_tag = st.form_submit_button(
-                "Optimize 4 Decks",
+                "Optimize Decks",
                 type="primary",
                 width="stretch",
             )
         if submitted_tag:
-            st.session_state["selected_mode"] = picked_mode
             if tag_draft.strip():
                 try:
                     clean_tag = normalize_player_tag(tag_draft)
@@ -663,6 +721,10 @@ def main() -> None:
                         or st.session_state["use_demo"]
                     ):
                         st.session_state["chat_history"] = []
+                        st.session_state["arena1_default_names"] = []
+                        st.session_state["arena1_nonce"] = (
+                            int(st.session_state["arena1_nonce"]) + 1
+                        )
                     st.session_state["active_tag"] = clean_tag
                     st.session_state["use_demo"] = False
                 except InvalidTagError as exc:
@@ -670,16 +732,62 @@ def main() -> None:
             elif not st.session_state["use_demo"]:
                 st.warning("Enter a valid Clash Royale #TAG (or tap **Try Demo** below).")
 
-    b_demo, b_note = st.columns([1.2, 3.8])
-    with b_demo:
+    c_fmt, c_mode, c_demo = st.columns([1.8, 1.5, 1.0])
+    with c_fmt:
+        format_options = list(_FORMAT_LABELS.keys())
+        cur_fmt_val = str(st.session_state["selected_format"])
+        if cur_fmt_val not in format_options:
+            st.session_state["selected_format"] = GameFormat.CLAN_WAR.value
+        st.selectbox(
+            "Format",
+            options=format_options,
+            format_func=lambda f: _FORMAT_LABELS[f],
+            key="selected_format",
+        )
+    with c_mode:
+        mode_options = list(_MODE_LABELS.keys())
+        cur_mode_val = str(st.session_state["selected_mode"])
+        if cur_mode_val not in mode_options:
+            st.session_state["selected_mode"] = ScoringMode.GENERAL.value
+        st.selectbox(
+            "Mode",
+            options=mode_options,
+            format_func=lambda m: _MODE_LABELS[m],
+            key="selected_mode",
+        )
+    with c_demo:
+        st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
         if st.button("🎮 Try Demo", width="stretch"):
             if not st.session_state["use_demo"] or st.session_state["active_tag"] != "DEMO":
                 st.session_state["chat_history"] = []
+                st.session_state["arena1_default_names"] = []
+                st.session_state["arena1_nonce"] = int(st.session_state["arena1_nonce"]) + 1
             st.session_state["use_demo"] = True
             st.session_state["active_tag"] = "DEMO"
             st.rerun()
-    with b_note:
-        st.caption(f"Scorer: `{scorer_label}` · Live API lookups cached 5 min.")
+
+    game_format = GameFormat(str(st.session_state["selected_format"]))
+    mode = ScoringMode(str(st.session_state["selected_mode"]))
+
+    seasonal_mode = "together"
+    if game_format is GameFormat.SEASONAL_ARENA:
+        seasonal_mode = str(
+            st.radio(
+                "Seasonal Arena Setup",
+                options=list(_SEASONAL_MODES.keys()),
+                format_func=lambda k: _SEASONAL_MODES[k],
+                horizontal=True,
+                key="seasonal_mode",
+            )
+        )
+    is_arena2_only = game_format is GameFormat.SEASONAL_ARENA and seasonal_mode == "arena2_only"
+    effective_num_decks = (
+        1
+        if (game_format is GameFormat.LADDER or is_arena2_only)
+        else FORMAT_DEFAULT_NUM_DECKS[game_format]
+    )
+
+    st.caption(f"Scorer: `{scorer_label}` · Live API lookups cached 5 min.")
 
     corpus_options = [str(p) for p in _discover_meta_corpus_options()]
     if not corpus_options:
@@ -689,6 +797,8 @@ def main() -> None:
     name_to_id = {meta.name: meta.id for meta in CARD_REGISTRY.values()}
     all_card_names = sorted(name_to_id.keys())
 
+    default_top_k = 3 if game_format is GameFormat.LADDER else 1
+    top_k_label = "Top-K Options" if effective_num_decks == 1 else "Top-K Sets"
     with st.expander("⚙️ Customize / Ban Cards", expanded=False):
         x1, x2, x3 = st.columns([2, 1, 1])
         with x1:
@@ -696,7 +806,13 @@ def main() -> None:
         with x2:
             expand_variants = st.toggle("Allow 1-Card Swaps", value=False)
         with x3:
-            top_k = st.slider("Top-K Sets", min_value=1, max_value=3, value=1)
+            top_k = st.slider(
+                top_k_label,
+                min_value=1,
+                max_value=5,
+                value=default_top_k,
+                key=f"top_k_{game_format.value}_{effective_num_decks}",
+            )
         f1, f2, f3 = st.columns(3)
         with f1:
             must_include_names = st.multiselect("Must-Include Cards", options=all_card_names)
@@ -708,7 +824,6 @@ def main() -> None:
                 options=[arch.value for arch in DeckArchetype],
             )
 
-    mode = ScoringMode(str(st.session_state["selected_mode"]))
     must_include_ids = tuple(sorted(name_to_id[n] for n in must_include_names if n in name_to_id))
     excluded_ids = tuple(sorted(name_to_id[n] for n in excluded_names if n in name_to_id))
     excluded_archs = tuple(sorted(excluded_arch_names))
@@ -717,7 +832,7 @@ def main() -> None:
 
     if not use_demo and not active_tag:
         st.info(
-            "Paste your Clash Royale **#TAG** above and tap **Optimize 4 Decks**, "
+            "Paste your Clash Royale **#TAG** above and tap **Optimize Decks**, "
             "or tap **Try Demo** to explore instantly with a sample account."
         )
         st.stop()
@@ -736,6 +851,55 @@ def main() -> None:
             st.session_state["active_tag"] = "DEMO"
             st.rerun()
         st.stop()
+
+    arena1_excluded_names: list[str] = []
+    if is_arena2_only:
+        arena1_nonce = int(st.session_state["arena1_nonce"])
+        arena1_default = [
+            name for name in st.session_state["arena1_default_names"] if name in name_to_id
+        ]
+        with st.container(border=True):
+            a_left, a_right = st.columns([1.4, 2.6])
+            with a_left:
+                if st.button(
+                    "Exclude my current in-game deck",
+                    key="btn_exclude_current_deck",
+                    width="stretch",
+                ):
+                    current_names = sorted(
+                        {
+                            get_card_metadata(card.id).name
+                            for card in player.current_deck
+                            if get_card_metadata(card.id).name in name_to_id
+                        }
+                    )
+                    if not current_names:
+                        st.info("No current in-game deck was returned for this account.")
+                    else:
+                        existing_sel = list(
+                            cast(
+                                list[str],
+                                st.session_state.get(f"arena1_ms_{arena1_nonce}", arena1_default),
+                            )
+                        )
+                        st.session_state["arena1_default_names"] = sorted(
+                            set(existing_sel) | set(current_names)
+                        )
+                        st.session_state["arena1_nonce"] = arena1_nonce + 1
+                        st.rerun()
+            with a_right:
+                arena1_excluded_names = st.multiselect(
+                    "Arena 1 Cards to Exclude",
+                    options=all_card_names,
+                    default=arena1_default,
+                    key=f"arena1_ms_{arena1_nonce}",
+                    placeholder="Pick your Arena 1 deck cards (or tap the button)",
+                )
+
+    arena1_excluded_ids = tuple(
+        sorted(name_to_id[n] for n in arena1_excluded_names if n in name_to_id)
+    )
+    effective_excluded_ids = tuple(sorted(set(excluded_ids) | set(arena1_excluded_ids)))
 
     player_levels = {
         card.id: card.normalized_level
@@ -758,20 +922,37 @@ def main() -> None:
         if expand_variants
         else meta_decks
     )
+    candidates_for_chat = (
+        [d for d in candidates if not (set(d.card_ids) & set(arena1_excluded_ids))]
+        if arena1_excluded_ids
+        else candidates
+    )
 
     opt_key = (
         active_tag,
         selected_corpus,
+        game_format.value,
+        effective_num_decks,
         mode.value,
         expand_variants,
         must_include_ids,
-        excluded_ids,
+        effective_excluded_ids,
         excluded_archs,
         top_k,
     )
     opt_cache: dict[tuple[Any, ...], OptimizationResult] = st.session_state["opt_cache"]
     if opt_key not in opt_cache:
-        with st.spinner("Solving optimal 32-card-disjoint 4-deck lineup..."):
+        spinner_msg = (
+            "Finding top Ladder decks..."
+            if game_format is GameFormat.LADDER
+            else (
+                "Solving optimal Arena 2 deck..."
+                if is_arena2_only
+                else f"Solving optimal {8 * effective_num_decks}-card-disjoint "
+                f"{effective_num_decks}-deck lineup..."
+            )
+        )
+        with st.spinner(spinner_msg):
             _cache_set(
                 opt_cache,
                 opt_key,
@@ -780,9 +961,11 @@ def main() -> None:
                     player,
                     playstyle,
                     config=OptimizerConfig(
+                        game_format=game_format,
+                        num_decks=effective_num_decks,
                         mode=mode,
                         must_include_cards=frozenset(must_include_ids),
-                        excluded_cards=frozenset(excluded_ids),
+                        excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
                         top_k=top_k,
                     ),
@@ -792,6 +975,7 @@ def main() -> None:
     result = opt_cache[opt_key]
 
     safe_player = html.escape(f"{player.name} ({player.tag})")
+    q_metric_name = "Best Q" if effective_num_decks == 1 else "Best Q_set"
     best_q_label = (
         f"{result.solutions[0].set_score.total_score:.2f}"
         if result.solutions
@@ -804,67 +988,107 @@ def main() -> None:
         f"<strong>Lv {playstyle.target_level:.0f}</strong></span>"
         f'<span class="cr-kpi-chip">🃏 Unlocked <strong>{len(player_levels)}</strong></span>'
         f'<span class="cr-kpi-chip">⚙️ <strong>{html.escape(result.status)}</strong></span>'
-        f'<span class="cr-kpi-chip">🏆 Best Q_set <strong>{best_q_label}</strong></span>'
+        f'<span class="cr-kpi-chip">🏆 {q_metric_name} <strong>{best_q_label}</strong></span>'
         "</div>",
         unsafe_allow_html=True,
     )
 
+    if game_format is GameFormat.LADDER:
+        decks_tab_label = "🏆 Ladder Decks"
+        format_label = "Ladder deck"
+    elif is_arena2_only:
+        decks_tab_label = "⚔️ Arena 2 Deck"
+        format_label = "Arena 2 deck"
+    elif game_format is GameFormat.SEASONAL_ARENA:
+        decks_tab_label = "⚔️ Seasonal Arena (2)"
+        format_label = "16-card-disjoint 2-deck set"
+    else:
+        decks_tab_label = "🛡️ 4 War Decks"
+        format_label = "32-card-disjoint 4-deck set"
+
     tab_decks, tab_roi, tab_chat = st.tabs(
-        ["⚔️ 4 War Decks", "📈 Upgrade & Evo ROI", "🤖 AI Strategist"]
+        [decks_tab_label, "📈 Upgrade & Evo ROI", "🤖 AI Strategist"]
     )
 
     with tab_decks:
         if not result.solutions:
             _render_recovery_hint(
                 len(player_levels),
-                bool(must_include_ids or excluded_ids or excluded_archs),
+                bool(must_include_ids or effective_excluded_ids or excluded_archs),
+                required_cards=8 * effective_num_decks,
+                format_label=format_label,
             )
         else:
             for sol in result.solutions:
                 s = sol.set_score
-                st.markdown(
-                    f"### Set #{sol.rank} · Q_set **{s.total_score:.2f}** "
-                    f"*(mean {s.mean_score:.1f} · min {s.min_score:.1f} · "
-                    f"{sol.unique_card_count} unique cards)*"
-                )
-                grid_cols = st.columns(2)
-                for idx, deck in enumerate(sol.decks):
-                    ordered_ids = order_deck_slots(
-                        deck.card_ids,
-                        active_evolutions=deck.active_evolutions,
-                        active_heroes=deck.active_heroes,
-                        champion_ids=[
-                            cid
-                            for cid in deck.card_ids
-                            if get_card_metadata(cid).is_champion
-                        ],
-                    )
-                    with grid_cols[idx % 2]:
+                if effective_num_decks == 1:
+                    deck = sol.decks[0]
+                    if is_arena2_only:
+                        slot_label = f"Arena 2 · Option #{sol.rank}"
                         st.markdown(
-                            _render_deck_card_html(
+                            f"### Arena 2 Option #{sol.rank} · Q **{deck.total_score:.2f}**"
+                        )
+                        if arena1_excluded_names:
+                            st.caption(
+                                f"Excluding {len(arena1_excluded_names)} Arena 1 card(s): "
+                                f"{', '.join(arena1_excluded_names)}"
+                            )
+                    else:
+                        slot_label = (
+                            "#1 Powerhouse" if sol.rank == 1 else f"#{sol.rank} Alternative"
+                        )
+                        st.markdown(f"### {slot_label} · Q **{deck.total_score:.2f}**")
+                    _, center_col, _ = st.columns([0.6, 2.8, 0.6])
+                    with center_col:
+                        _render_single_deck_tile(
+                            deck,
+                            sol.copy_urls[deck.deck_id],
+                            player_levels,
+                            tower_levels,
+                            icon_map,
+                            mode,
+                            slot_label=slot_label,
+                        )
+                else:
+                    st.markdown(
+                        f"### Set #{sol.rank} · Q_set **{s.total_score:.2f}** "
+                        f"*(mean {s.mean_score:.1f} · min {s.min_score:.1f} · "
+                        f"{sol.unique_card_count} unique cards)*"
+                    )
+                    grid_cols = st.columns(2)
+                    for idx, deck in enumerate(sol.decks):
+                        label = (
+                            f"Arena {idx + 1}"
+                            if game_format is GameFormat.SEASONAL_ARENA
+                            else f"War Deck {idx + 1}"
+                        )
+                        with grid_cols[idx % 2]:
+                            _render_single_deck_tile(
                                 deck,
-                                ordered_ids,
+                                sol.copy_urls[deck.deck_id],
                                 player_levels,
                                 tower_levels,
                                 icon_map,
                                 mode,
-                            ),
-                            unsafe_allow_html=True,
-                        )
-                        st.link_button(
-                            "📲 Copy Deck to Clash Royale",
-                            sol.copy_urls[deck.deck_id],
-                            width="stretch",
-                        )
+                                slot_label=label,
+                            )
 
             # --- 5-Second Feedback Card ---
             best_sol = result.solutions[0]
             nonce = int(st.session_state["fb_nonce"])
+            fb_subject = (
+                "this deck"
+                if effective_num_decks == 1
+                else f"these {effective_num_decks} decks"
+            )
             st.divider()
             with st.container(border=True):
                 st.subheader("5-Second Feedback")
                 st.caption(
-                    "How do these 4 decks feel for your account? (Player tag is SHA-256 hashed.)"
+                    f"How does {fb_subject} feel for your account? (Player tag is SHA-256 hashed.)"
+                    if effective_num_decks == 1
+                    else f"How do {fb_subject} feel for your account? "
+                    "(Player tag is SHA-256 hashed.)"
                 )
                 selected_rating = st.pills(
                     "Rating",
@@ -880,7 +1104,7 @@ def main() -> None:
                 )
                 comment = st.text_input(
                     "Optional 1-line note (max 280 chars)",
-                    placeholder="e.g., Deck 2 feels great, wish Mortar was higher level",
+                    placeholder="e.g., Deck feels great, wish Mortar was higher level",
                     max_chars=_MAX_COMMENT_LEN,
                     key=f"fb_comment_{nonce}",
                 )
@@ -907,6 +1131,7 @@ def main() -> None:
                         fb = DeckFeedback(
                             player_tag_hash=hash_player_tag(player.tag),
                             mode=mode.value,
+                            game_format=game_format.value,
                             q_set=round(best_sol.set_score.total_score, 4),
                             deck_ids=tuple(d.deck_id for d in best_sol.decks),
                             pillar_summary=pillar_summary,
@@ -940,10 +1165,12 @@ def main() -> None:
         roadmap_key = (
             active_tag,
             selected_corpus,
+            game_format.value,
+            effective_num_decks,
             mode.value,
             expand_variants,
             must_include_ids,
-            excluded_ids,
+            effective_excluded_ids,
             excluded_archs,
         )
         roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
@@ -957,10 +1184,12 @@ def main() -> None:
                         player,
                         playstyle,
                         mode=mode,
+                        game_format=game_format,
+                        num_decks=effective_num_decks,
                         synergy_scorer=scorer,
                         top_n=5,
                         must_include_cards=frozenset(must_include_ids),
-                        excluded_cards=frozenset(excluded_ids),
+                        excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(excluded_archs),
                     ),
                 )
@@ -969,8 +1198,8 @@ def main() -> None:
         if roadmap is not None:
             if not roadmap.card_upgrades and not roadmap.form_unlocks:
                 st.info(
-                    "No upgrade or Evo/Hero unlock improved Q_set under the current constraints "
-                    "(or no feasible 4-deck set exists)."
+                    "No upgrade or Evo/Hero unlock improved the score under the current "
+                    f"constraints (or no feasible {format_label} exists)."
                 )
             else:
                 c1, c2 = st.columns(2)
@@ -1012,9 +1241,13 @@ def main() -> None:
                 st.session_state["chat_history"].append(("user", cleaned_prompt))
                 with st.spinner("Thinking through constraints and optimizing..."):
                     agent = DeckCoachAgent(
-                        CoachTools(player, playstyle, candidates, synergy_scorer=scorer)
+                        CoachTools(player, playstyle, candidates_for_chat, synergy_scorer=scorer)
                     )
-                    response = agent.chat(cleaned_prompt, default_mode=mode)
+                    response = agent.chat(
+                        cleaned_prompt,
+                        default_mode=mode,
+                        default_format=game_format,
+                    )
                 reply_md = f"{response.reply}\n\n*Provider: `{response.provider_used}`*"
                 st.session_state["chat_history"].append(("assistant", reply_md))
                 st.rerun()

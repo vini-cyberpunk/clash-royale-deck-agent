@@ -40,6 +40,7 @@ class DeckFeedback(BaseModel):
     timestamp_utc: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     player_tag_hash: str
     mode: str
+    game_format: str = "clan_war"
     q_set: float
     deck_ids: tuple[str, ...]
     pillar_summary: dict[str, float] = Field(default_factory=dict)
