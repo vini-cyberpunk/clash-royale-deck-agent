@@ -63,11 +63,12 @@ def submit_feedback(
     feedback: DeckFeedback,
     *,
     webhook_url: str | None = None,
-    local_path: Path = DEFAULT_FEEDBACK_PATH,
+    local_path: Path | None = None,
     timeout_seconds: float = 5.0,
     http_client: httpx.Client | None = None,
 ) -> FeedbackSubmitResult:
     """Persist ``feedback`` to optional webhook (5s timeout) and local JSONL file."""
+    resolved_local = local_path if local_path is not None else DEFAULT_FEEDBACK_PATH
     resolved_webhook = (
         webhook_url.strip()
         if webhook_url is not None
@@ -96,11 +97,11 @@ def submit_feedback(
     saved_local = False
     saved_path_str: str | None = None
     try:
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        with local_path.open("a", encoding="utf-8") as handle:
+        resolved_local.parent.mkdir(parents=True, exist_ok=True)
+        with resolved_local.open("a", encoding="utf-8") as handle:
             handle.write(feedback.model_dump_json() + "\n")
         saved_local = True
-        saved_path_str = str(local_path)
+        saved_path_str = str(resolved_local)
     except OSError:
         saved_local = False
 
