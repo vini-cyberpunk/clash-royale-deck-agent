@@ -1,0 +1,602 @@
+"""Tool-calling AI Deck Strategist Agent with deterministic offline fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from collections.abc import Sequence
+from typing import Any, Final
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+
+from cr_agent.api.client import ClashRoyaleClient, ClashRoyaleSettings
+from cr_agent.domain.cards import CARD_REGISTRY, DeckArchetype, get_card_metadata
+from cr_agent.models.clash import PlayerProfile
+from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
+from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
+from cr_agent.optimizer.solver import OptimizationResult, OptimizerConfig, optimize_deck_sets
+from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
+from cr_agent.scoring.evaluator import MetaDeck, ScoringMode, SynergyScorer
+
+# Sort longest card name first so "Royal Giant" matches before "Giant".
+_CARDS_BY_NAME_DESC: Final[tuple[tuple[str, int], ...]] = tuple(
+    sorted(
+        ((meta.name.lower(), meta.id) for meta in CARD_REGISTRY.values()),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+)
+
+_ARCHETYPE_SYNONYMS: Final[dict[str, DeckArchetype]] = {
+    "cycle": DeckArchetype.CYCLE,
+    "beatdown": DeckArchetype.BEATDOWN,
+    "bait": DeckArchetype.BAIT,
+    "log bait": DeckArchetype.BAIT,
+    "bridge spam": DeckArchetype.BRIDGE_SPAM,
+    "bridgespam": DeckArchetype.BRIDGE_SPAM,
+    "siege": DeckArchetype.SIEGE,
+    "x-bow": DeckArchetype.SIEGE,
+    "xbow": DeckArchetype.SIEGE,
+    "control": DeckArchetype.CONTROL,
+    "graveyard": DeckArchetype.GRAVEYARD,
+    "splashyard": DeckArchetype.GRAVEYARD,
+    "hybrid": DeckArchetype.HYBRID,
+}
+
+_BAN_VERBS: Final[tuple[str, ...]] = (
+    "no ",
+    "ban ",
+    "exclude ",
+    "without ",
+    "avoid ",
+    "skip ",
+    "drop ",
+)
+_INCLUDE_VERBS: Final[tuple[str, ...]] = (
+    "must include ",
+    "include ",
+    "force ",
+    "keep ",
+    "with ",
+    "require ",
+    "use ",
+)
+
+_TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
+    {
+        "name": "fetch_and_profile_player",
+        "description": "Fetch a player profile and battlelog by Clash Royale tag.",
+        "parameters": {
+            "type": "object",
+            "properties": {"tag": {"type": "string"}},
+            "required": ["tag"],
+        },
+    },
+    {
+        "name": "recommend_four_decks",
+        "description": "Run the 32-card-disjoint CP-SAT optimizer for 4 unique decks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["general", "balanced", "ladder_push", "level_capped"],
+                },
+                "must_include": {"type": "array", "items": {"type": "integer"}},
+                "excluded_cards": {"type": "array", "items": {"type": "integer"}},
+                "excluded_archetypes": {"type": "array", "items": {"type": "string"}},
+                "expand_variants": {"type": "boolean"},
+                "top_k": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "compute_upgrade_roadmap",
+        "description": "Compute counterfactual Top-N card upgrade and Evo/Hero unlock ROI.",
+        "parameters": {
+            "type": "object",
+            "properties": {"top_n": {"type": "integer"}},
+        },
+    },
+]
+
+
+class ParsedIntent(BaseModel):
+    """Structured intent and constraints parsed from natural language."""
+
+    model_config = ConfigDict(frozen=True)
+
+    mode: ScoringMode = ScoringMode.GENERAL
+    must_include_cards: frozenset[int] = frozenset()
+    excluded_cards: frozenset[int] = frozenset()
+    excluded_archetypes: frozenset[DeckArchetype] = frozenset()
+    expand_variants: bool = False
+    top_k: int = 1
+    wants_roadmap: bool = False
+    player_tag: str | None = None
+
+
+class CoachResponse(BaseModel):
+    """Grounded response returned by ``DeckCoachAgent``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    reply: str
+    mode_used: ScoringMode
+    constraints_applied: dict[str, Any] = Field(default_factory=dict)
+    recommendation: OptimizationResult | None = None
+    roadmap: UpgradeRoadmap | None = None
+    provider_used: str
+    tool_calls: tuple[str, ...] = ()
+
+
+def _find_card_id_after_verbs(text: str, verbs: tuple[str, ...]) -> set[int]:
+    matched_ids: set[int] = set()
+    for verb in verbs:
+        start_idx = 0
+        while True:
+            pos = text.find(verb, start_idx)
+            if pos == -1:
+                break
+            after = text[pos + len(verb) :]
+            for card_name, card_id in _CARDS_BY_NAME_DESC:
+                if after.startswith(card_name):
+                    end_pos = len(card_name)
+                    if end_pos == len(after) or not after[end_pos].isalnum():
+                        matched_ids.add(card_id)
+                        break
+            start_idx = pos + len(verb)
+    return matched_ids
+
+
+def parse_constraints_from_message(
+    message: str,
+    *,
+    default_mode: ScoringMode = ScoringMode.GENERAL,
+) -> ParsedIntent:
+    """Deterministically extract scoring mode, card/archetype constraints, and intents."""
+    lowered = f" {message.strip().lower()} "
+
+    mode = default_mode
+    if any(tok in lowered for tok in ("level capped", "level_capped", "tournament", "challenge")):
+        mode = ScoringMode.LEVEL_CAPPED
+    elif any(tok in lowered for tok in ("ladder", "push")):
+        mode = ScoringMode.LADDER_PUSH
+    elif any(tok in lowered for tok in ("balanced", "personal")):
+        mode = ScoringMode.BALANCED
+    elif any(tok in lowered for tok in ("general", "unbiased")):
+        mode = ScoringMode.GENERAL
+
+    excluded_archetypes: set[DeckArchetype] = set()
+    for synonym, archetype in _ARCHETYPE_SYNONYMS.items():
+        if any(f"{verb}{synonym}" in lowered for verb in _BAN_VERBS):
+            excluded_archetypes.add(archetype)
+
+    excluded_cards = _find_card_id_after_verbs(lowered, _BAN_VERBS)
+    must_include_cards = _find_card_id_after_verbs(lowered, _INCLUDE_VERBS) - excluded_cards
+
+    expand_variants = any(
+        tok in lowered for tok in ("variant", "swap", "substitute", "flex")
+    )
+    wants_roadmap = any(
+        tok in lowered
+        for tok in ("upgrade", "evo", "unlock", "roadmap", "roi", "invest", "level up")
+    )
+
+    top_k = 1
+    top_match = re.search(r"\btop\s+(\d+)\b", lowered)
+    if top_match:
+        top_k = max(1, min(5, int(top_match.group(1))))
+
+    tag_match = re.search(r"#([0-9a-zA-Z]{3,})", message)
+    player_tag = f"#{tag_match.group(1).upper()}" if tag_match else None
+
+    return ParsedIntent(
+        mode=mode,
+        must_include_cards=frozenset(must_include_cards),
+        excluded_cards=frozenset(excluded_cards),
+        excluded_archetypes=frozenset(excluded_archetypes),
+        expand_variants=expand_variants,
+        top_k=top_k,
+        wants_roadmap=wants_roadmap,
+        player_tag=player_tag,
+    )
+
+
+class CoachTools:
+    """Deterministic tool surface callable by either an LLM or offline parser."""
+
+    def __init__(
+        self,
+        profile: PlayerProfile,
+        playstyle: PlayerPlaystyle,
+        meta_decks: Sequence[MetaDeck],
+        *,
+        synergy_scorer: SynergyScorer | None = None,
+    ) -> None:
+        self.profile = profile
+        self.playstyle = playstyle
+        self.meta_decks = list(meta_decks)
+        self.synergy_scorer = synergy_scorer
+
+    def fetch_and_profile_player(self, tag: str) -> tuple[PlayerProfile, PlayerPlaystyle]:
+        """Fetch live player profile and battlelog via Clash Royale API and re-profile."""
+
+        async def _fetch() -> tuple[PlayerProfile, PlayerPlaystyle]:
+            settings = ClashRoyaleSettings()
+            async with ClashRoyaleClient(settings) as client:
+                fetched_profile = await client.get_player(tag)
+                fetched_log = await client.get_battlelog(tag)
+                return fetched_profile, profile_playstyle(fetched_profile, fetched_log)
+
+        fetched_profile, fetched_playstyle = asyncio.run(_fetch())
+        self.profile = fetched_profile
+        self.playstyle = fetched_playstyle
+        return fetched_profile, fetched_playstyle
+
+    def recommend_four_decks(
+        self,
+        *,
+        mode: ScoringMode = ScoringMode.GENERAL,
+        must_include: Sequence[int] = (),
+        excluded_cards: Sequence[int] = (),
+        excluded_archetypes: Sequence[DeckArchetype] = (),
+        expand_variants: bool = False,
+        top_k: int = 1,
+    ) -> OptimizationResult:
+        """Run CP-SAT 4-unique-deck optimization with explicit constraints."""
+        candidates = (
+            expand_corpus_with_safe_variants(
+                self.meta_decks,
+                self.profile,
+                target_level=self.playstyle.target_level,
+            )
+            if expand_variants
+            else self.meta_decks
+        )
+        return optimize_deck_sets(
+            candidates,
+            self.profile,
+            self.playstyle,
+            config=OptimizerConfig(
+                mode=mode,
+                must_include_cards=frozenset(int(c) for c in must_include),
+                excluded_cards=frozenset(int(c) for c in excluded_cards),
+                excluded_archetypes=frozenset(excluded_archetypes),
+                top_k=max(1, top_k),
+            ),
+            synergy_scorer=self.synergy_scorer,
+        )
+
+    def compute_upgrade_roadmap(
+        self,
+        *,
+        top_n: int = 5,
+        mode: ScoringMode = ScoringMode.GENERAL,
+    ) -> UpgradeRoadmap:
+        """Compute Top-N counterfactual card upgrade and Evo/Hero unlock ROI."""
+        return compute_upgrade_roadmap(
+            self.meta_decks,
+            self.profile,
+            self.playstyle,
+            mode=mode,
+            synergy_scorer=self.synergy_scorer,
+            top_n=top_n,
+        )
+
+
+def _format_offline_reply(
+    intent: ParsedIntent,
+    result: OptimizationResult | None,
+    roadmap: UpgradeRoadmap | None,
+) -> str:
+    parts: list[str] = [f"Mode: `{intent.mode.value}`"]
+    if intent.must_include_cards:
+        names = ", ".join(get_card_metadata(c).name for c in sorted(intent.must_include_cards))
+        parts.append(f"Must include: {names}.")
+    if intent.excluded_cards:
+        names = ", ".join(get_card_metadata(c).name for c in sorted(intent.excluded_cards))
+        parts.append(f"Excluded cards: {names}.")
+    if intent.excluded_archetypes:
+        sorted_archs = sorted(intent.excluded_archetypes, key=lambda x: x.value)
+        names = ", ".join(a.value for a in sorted_archs)
+        parts.append(f"Excluded archetypes: {names}.")
+
+    if result is not None and result.solutions:
+        best = result.solutions[0]
+        parts.append(
+            f"\nTop 4-deck set ({result.status}, {best.unique_card_count} unique cards): "
+            f"**Q_set = {best.set_score.total_score:.2f}** "
+            f"(mean={best.set_score.mean_score:.2f}, min={best.set_score.min_score:.2f}, "
+            f"diversity={best.set_score.archetype_diversity:.2f})."
+        )
+        for idx, deck in enumerate(best.decks, start=1):
+            parts.append(
+                f"{idx}. **{deck.name}** [{deck.archetype.value}] — Q={deck.total_score:.2f} "
+                f"(M={deck.meta_score:.2f}, L={deck.level_score:.2f}, "
+                f"E={deck.evo_tower_score:.2f}, A={deck.affinity_score:.2f}, "
+                f"S={deck.synergy_score:.2f})"
+            )
+    elif result is not None:
+        parts.append(
+            "\nNo feasible 32-card-disjoint 4-deck set matched those constraints. "
+            "Try loosening exclusions or enabling safe 1-card variants."
+        )
+
+    if roadmap is not None:
+        if roadmap.card_upgrades:
+            parts.append("\nTop Card Upgrade ROI:")
+            for upg in roadmap.card_upgrades:
+                parts.append(
+                    f"- **{upg.card_name}** Lv{upg.current_level}→Lv{upg.target_level}: "
+                    f"+{upg.delta_q_set:.2f} Q_set"
+                )
+        if roadmap.form_unlocks:
+            parts.append("\nTop Evolution/Hero Unlock ROI:")
+            for form in roadmap.form_unlocks:
+                parts.append(
+                    f"- **{form.card_name}** ({form.form.upper()}): +{form.delta_q_set:.2f} Q_set"
+                )
+    return "\n".join(parts)
+
+
+class DeckCoachAgent:
+    """Orchestrates deterministic tools with optional Gemini or OpenAI-compatible LLMs."""
+
+    def __init__(
+        self,
+        tools: CoachTools,
+        *,
+        force_offline: bool = False,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.tools = tools
+        self.force_offline = force_offline
+        self._http_client = http_client
+
+    def _detect_provider(self) -> str:
+        if self.force_offline:
+            return "offline_deterministic"
+        if os.environ.get("GEMINI_API_KEY", "").strip():
+            return "gemini"
+        if os.environ.get("OPENAI_API_KEY", "").strip():
+            return "openai_compatible"
+        return "offline_deterministic"
+
+    def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> dict[str, Any]:
+        if self._http_client is not None:
+            resp = self._http_client.post(url, json=payload, headers=headers, timeout=20.0)
+            resp.raise_for_status()
+            return dict(resp.json())
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    def _execute_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        fallback_mode: ScoringMode,
+    ) -> tuple[OptimizationResult | None, UpgradeRoadmap | None, dict[str, Any]]:
+        if name == "fetch_and_profile_player":
+            tag = str(args.get("tag", ""))
+            prof, ps = self.tools.fetch_and_profile_player(tag)
+            return None, None, {"tag": prof.tag, "target_level": ps.target_level}
+        if name == "recommend_four_decks":
+            raw_mode = args.get("mode", fallback_mode.value)
+            mode = ScoringMode(str(raw_mode))
+            excl_arch = [DeckArchetype(str(a)) for a in args.get("excluded_archetypes", ())]
+            res = self.tools.recommend_four_decks(
+                mode=mode,
+                must_include=[int(c) for c in args.get("must_include", ())],
+                excluded_cards=[int(c) for c in args.get("excluded_cards", ())],
+                excluded_archetypes=excl_arch,
+                expand_variants=bool(args.get("expand_variants", False)),
+                top_k=int(args.get("top_k", 1)),
+            )
+            best = res.solutions[0] if res.solutions else None
+            summary = {
+                "status": res.status,
+                "q_set": best.set_score.total_score if best else None,
+                "decks": [d.name for d in best.decks] if best else [],
+            }
+            return res, None, summary
+        if name == "compute_upgrade_roadmap":
+            top_n = int(args.get("top_n", 5))
+            roadmap = self.tools.compute_upgrade_roadmap(top_n=top_n, mode=fallback_mode)
+            roadmap_summary: dict[str, Any] = {
+                "baseline_q_set": roadmap.baseline_q_set,
+                "top_upgrades": [
+                    {"card": u.card_name, "delta": u.delta_q_set} for u in roadmap.card_upgrades
+                ],
+                "top_unlocks": [
+                    {"card": f.card_name, "form": f.form, "delta": f.delta_q_set}
+                    for f in roadmap.form_unlocks
+                ],
+            }
+            return None, roadmap, roadmap_summary
+        return None, None, {"error": f"Unknown tool: {name}"}
+
+    def _run_openai_compatible(
+        self,
+        message: str,
+        default_mode: ScoringMode,
+    ) -> CoachResponse | None:
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a Clash Royale deck strategist. Always call the provided tools "
+                        "and ground all numbers strictly in tool outputs."
+                    ),
+                },
+                {"role": "user", "content": message},
+            ],
+            "tools": [{"type": "function", "function": decl} for decl in _TOOL_DECLARATIONS],
+        }
+        headers = {"Authorization": f"Bearer {api_key}"}
+        data = self._post_json(f"{base_url}/chat/completions", payload, headers)
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        msg = choices[0].get("message") or {}
+        raw_calls = msg.get("tool_calls") or []
+        called_names: list[str] = []
+        rec: OptimizationResult | None = None
+        roadmap: UpgradeRoadmap | None = None
+        for call in raw_calls:
+            fn = call.get("function") or {}
+            fn_name = str(fn.get("name", ""))
+            fn_args = json.loads(fn.get("arguments") or "{}")
+            r_opt, r_map, _ = self._execute_tool(fn_name, fn_args, default_mode)
+            called_names.append(fn_name)
+            if r_opt is not None:
+                rec = r_opt
+            if r_map is not None:
+                roadmap = r_map
+        reply_text = str(msg.get("content") or "").strip()
+        if not reply_text:
+            reply_text = _format_offline_reply(
+                parse_constraints_from_message(message, default_mode=default_mode),
+                rec,
+                roadmap,
+            )
+        return CoachResponse(
+            reply=reply_text,
+            mode_used=default_mode,
+            recommendation=rec,
+            roadmap=roadmap,
+            provider_used="openai_compatible",
+            tool_calls=tuple(called_names),
+        )
+
+    def _run_gemini(
+        self,
+        message: str,
+        default_mode: ScoringMode,
+    ) -> CoachResponse | None:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={api_key}"
+        )
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": message}]}],
+            "tools": [{"functionDeclarations": _TOOL_DECLARATIONS}],
+        }
+        data = self._post_json(url, payload, {})
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        called_names: list[str] = []
+        text_chunks: list[str] = []
+        rec: OptimizationResult | None = None
+        roadmap: UpgradeRoadmap | None = None
+        for part in parts:
+            if "text" in part:
+                text_chunks.append(str(part["text"]))
+            fn_call = part.get("functionCall")
+            if isinstance(fn_call, dict):
+                fn_name = str(fn_call.get("name", ""))
+                fn_args = dict(fn_call.get("args") or {})
+                r_opt, r_map, _ = self._execute_tool(fn_name, fn_args, default_mode)
+                called_names.append(fn_name)
+                if r_opt is not None:
+                    rec = r_opt
+                if r_map is not None:
+                    roadmap = r_map
+        reply_text = "\n".join(text_chunks).strip()
+        if not reply_text:
+            reply_text = _format_offline_reply(
+                parse_constraints_from_message(message, default_mode=default_mode),
+                rec,
+                roadmap,
+            )
+        return CoachResponse(
+            reply=reply_text,
+            mode_used=default_mode,
+            recommendation=rec,
+            roadmap=roadmap,
+            provider_used="gemini",
+            tool_calls=tuple(called_names),
+        )
+
+    def chat(
+        self,
+        message: str,
+        *,
+        default_mode: ScoringMode = ScoringMode.GENERAL,
+    ) -> CoachResponse:
+        """Process a user message via LLM tool calling or deterministic offline fallback."""
+        provider = self._detect_provider()
+        if provider == "gemini":
+            try:
+                resp = self._run_gemini(message, default_mode)
+                if resp is not None:
+                    return resp
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass
+        elif provider == "openai_compatible":
+            try:
+                resp = self._run_openai_compatible(message, default_mode)
+                if resp is not None:
+                    return resp
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass
+
+        intent = parse_constraints_from_message(message, default_mode=default_mode)
+        called: list[str] = ["recommend_four_decks"]
+        rec = self.tools.recommend_four_decks(
+            mode=intent.mode,
+            must_include=sorted(intent.must_include_cards),
+            excluded_cards=sorted(intent.excluded_cards),
+            excluded_archetypes=sorted(intent.excluded_archetypes, key=lambda a: a.value),
+            expand_variants=intent.expand_variants,
+            top_k=intent.top_k,
+        )
+        roadmap: UpgradeRoadmap | None = None
+        if intent.wants_roadmap:
+            called.append("compute_upgrade_roadmap")
+            roadmap = self.tools.compute_upgrade_roadmap(top_n=5, mode=intent.mode)
+
+        reply = _format_offline_reply(intent, rec, roadmap)
+        return CoachResponse(
+            reply=reply,
+            mode_used=intent.mode,
+            constraints_applied={
+                "must_include": sorted(intent.must_include_cards),
+                "excluded_cards": sorted(intent.excluded_cards),
+                "excluded_archetypes": [a.value for a in sorted(intent.excluded_archetypes)],
+                "expand_variants": intent.expand_variants,
+                "top_k": intent.top_k,
+            },
+            recommendation=rec,
+            roadmap=roadmap,
+            provider_used="offline_deterministic",
+            tool_calls=tuple(called),
+        )
+
+
+__all__ = [
+    "CoachResponse",
+    "CoachTools",
+    "DeckCoachAgent",
+    "ParsedIntent",
+    "parse_constraints_from_message",
+]
