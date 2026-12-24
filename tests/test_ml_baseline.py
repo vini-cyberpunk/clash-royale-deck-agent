@@ -301,8 +301,12 @@ def test_train_baseline_script_end_to_end(tmp_path: Path) -> None:
     spec.loader.exec_module(mod)
 
     matches = _build_synthetic_matches(n_equal=80, n_unequal=60)
+    parquet_path = tmp_path / "matches.parquet"
+    matches.to_parquet(parquet_path, index=False)
+    reloaded_matches = pd.read_parquet(parquet_path)
+
     report = mod.train_and_evaluate(
-        matches,
+        reloaded_matches,
         load_seed_meta_decks(),
         models_dir=tmp_path / "models",
     )

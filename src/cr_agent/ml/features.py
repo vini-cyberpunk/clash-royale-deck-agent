@@ -246,7 +246,7 @@ def _bucket_mean_levels(
             if meta.level_sensitivity >= LEVEL_SENSITIVITY_CORE:
                 buckets[2].append(lvl)
     overall = (
-        sum(float(lvl) for lvl in levels) / len(levels) if levels else 11.0
+        sum(float(lvl) for lvl in levels) / len(levels) if len(levels) > 0 else 11.0
     )
     return (
         sum(buckets[0]) / len(buckets[0]) if buckets[0] else overall,

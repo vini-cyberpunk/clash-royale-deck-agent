@@ -97,7 +97,7 @@ def _evo_bucket(evo_a: Sequence[int], evo_b: Sequence[int]) -> str:
 
 
 def _level_gap_bucket(levels_a: Sequence[int], levels_b: Sequence[int]) -> str:
-    if not levels_a or not levels_b:
+    if len(levels_a) == 0 or len(levels_b) == 0:
         return "unknown"
     mean_diff = abs(
         (sum(float(x) for x in levels_a) / len(levels_a))
