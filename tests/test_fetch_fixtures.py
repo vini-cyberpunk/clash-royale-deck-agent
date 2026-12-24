@@ -54,6 +54,27 @@ def test_sanitize_preserves_gameplay_data_and_scrubs_identities(
     assert player["cards"][0]["level"] == 16
 
 
+def test_sanitize_battlelog_scrubs_modifiers_and_event_tags(
+    sample_battlelog_payload: list[dict[str, Any]],
+) -> None:
+    mod = _load_fetch_fixtures_module()
+    payload = [dict(sample_battlelog_payload[0])]
+    payload[0]["eventTag"] = "#80PQ290U"
+    payload[0]["modifiers"] = [
+        {"tag": "#2PP", "modifiers": []},
+        {"tag": "#8XYZ", "modifiers": []},
+        {"tag": "#9UNK", "modifiers": []},
+    ]
+
+    battles = mod.sanitize_battlelog_payload(payload, target_player_tag="#2PP")
+    assert battles[0]["eventTag"] == "#EVENT001"
+    assert [m["tag"] for m in battles[0]["modifiers"]] == [
+        "#PLAYER001",
+        "#OPP001",
+        "#MOD001",
+    ]
+
+
 async def test_capture_fixtures_writes_sanitized_files(
     tmp_path: Path,
     api_settings: ClashRoyaleSettings,

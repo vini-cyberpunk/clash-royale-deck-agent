@@ -73,10 +73,19 @@ def sanitize_battlelog_payload(
     target_key = normalize_player_tag(target_player_tag)
 
     player_map: dict[str, tuple[str, str]] = {target_key: _TARGET_PLAYER_PLACEHOLDER}
+    event_map: dict[str, str] = {}
     teammate_count = 0
     opponent_count = 0
+    modifier_count = 0
 
     for entry in sanitized:
+        event_tag = entry.get("eventTag")
+        if isinstance(event_tag, str) and event_tag.strip():
+            event_key = event_tag.strip().upper()
+            if event_key not in event_map:
+                event_map[event_key] = f"#EVENT{len(event_map) + 1:03d}"
+            entry["eventTag"] = event_map[event_key]
+
         for side_key in ("team", "opponent"):
             participants = entry.get(side_key)
             if not isinstance(participants, list):
@@ -106,6 +115,24 @@ def sanitize_battlelog_payload(
                 clan = participant.get("clan")
                 if isinstance(clan, dict):
                     _assign_clan_placeholder(clan, clans)
+
+        modifiers = entry.get("modifiers")
+        if isinstance(modifiers, list):
+            for modifier in modifiers:
+                if not isinstance(modifier, dict):
+                    continue
+                raw_mod_tag = modifier.get("tag")
+                if isinstance(raw_mod_tag, str) and raw_mod_tag.strip():
+                    mod_key = raw_mod_tag.strip().upper()
+                    if not mod_key.startswith("#"):
+                        mod_key = f"#{mod_key}"
+                    if mod_key not in player_map:
+                        modifier_count += 1
+                        player_map[mod_key] = (
+                            f"#MOD{modifier_count:03d}",
+                            f"Modifier Player {modifier_count}",
+                        )
+                    modifier["tag"] = player_map[mod_key][0]
     return sanitized
 
 
