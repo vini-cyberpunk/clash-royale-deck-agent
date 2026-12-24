@@ -25,6 +25,9 @@ ml = [
     "pyarrow>=18.0,<24.0",
     "scikit-learn>=1.5,<2.0",
 ]
+torch = [
+    "torch>=2.2,<3.0",
+]
 dev = [
     "mypy>=1.13,<2.0",
     "pytest>=8.3,<9.0",
@@ -63,6 +66,8 @@ module = [
     "pandas.*",
     "scipy.*",
     "sklearn.*",
+    "torch",
+    "torch.*",
 ]
 ignore_missing_imports = true
 

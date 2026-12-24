@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import pandas as pd
@@ -13,8 +13,19 @@ from sklearn.metrics import roc_auc_score
 from cr_agent.domain.cards import CARD_REGISTRY, get_card_metadata
 from cr_agent.ml.features import compute_classification_metrics
 from cr_agent.ml.level_calibrator import LevelCalibratorModel
-from cr_agent.ml.synergy_lgbm import SynergyLightGBMModel
 from cr_agent.scoring.evaluator import DEFAULT_TOWER_TROOP_ID, MetaDeck
+
+
+class EqualLevelMatchupModel(Protocol):
+    """Structural interface shared by Model A implementations for error analysis."""
+
+    seen_deck_keys: set[tuple[int, ...]]
+
+    def predict_proba(self, df: pd.DataFrame) -> np.ndarray[Any, Any]:
+        """Return calibrated equal-level win probabilities ``P(A beats B)``."""
+
+    def score_single_deck(self, deck: MetaDeck) -> float:
+        """Return single-deck quality/synergy score in ``[0.0, 1.0]``."""
 
 
 def _sample_broken_deck(rng: random.Random, pattern_idx: int) -> MetaDeck:
@@ -127,7 +138,7 @@ def _seen_status(
 
 
 def run_error_analysis(
-    model_a: SynergyLightGBMModel,
+    model_a: EqualLevelMatchupModel,
     model_b: LevelCalibratorModel | None,
     val_equal_df: pd.DataFrame,
     val_unequal_df: pd.DataFrame,
@@ -208,6 +219,7 @@ def run_error_analysis(
 
 
 __all__ = [
+    "EqualLevelMatchupModel",
     "build_anti_bullshit_benchmark",
     "run_error_analysis",
 ]
