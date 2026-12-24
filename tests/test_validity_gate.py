@@ -91,3 +91,23 @@ def test_hybrid_synergy_scorer_gates_matchup_scores(tmp_path: Path) -> None:
     assert hybrid.score(seed_decks[0]) == pytest.approx(
         model_a.score_single_deck(seed_decks[0]) * gate.predict_proba_cards(seed_decks[0].card_ids)
     )
+
+
+def test_validity_gate_scale_invariant_with_repeated_popular_decks() -> None:
+    """Repeating popular decks 40x in raw logs must yield identical validity probabilities."""
+    base_df = _synthetic_equal_df(n_matches=80, seed=19)
+    repeated_df = pd.concat([base_df] + [base_df.iloc[:10]] * 40, ignore_index=True)
+
+    gate_base = DeckValidityGate().fit(base_df)
+    gate_repeated = DeckValidityGate().fit(repeated_df)
+
+    seed_decks = load_seed_meta_decks()
+    real_decks, broken_decks = build_anti_bullshit_benchmark(seed_decks, count=30, seed=42)
+    base_probs = gate_base.predict_proba_decks(real_decks)
+    rep_probs = gate_repeated.predict_proba_decks(real_decks)
+    broken_probs = gate_repeated.predict_proba_decks(broken_decks)
+
+    assert np.allclose(rep_probs, base_probs, atol=1e-6)
+    assert float(rep_probs.mean()) > 0.65
+    assert float(np.median(rep_probs)) > 0.70
+    assert float(broken_probs.mean()) < 0.25

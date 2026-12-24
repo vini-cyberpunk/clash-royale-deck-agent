@@ -1,0 +1,149 @@
+"""Offline unit tests for DeckCoachAgent constraint parsing, offline mode, and LLM mocks."""
+
+from __future__ import annotations
+
+import json
+import py_compile
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+
+from cr_agent.agent import CoachTools, DeckCoachAgent, parse_constraints_from_message
+from cr_agent.domain import DeckArchetype
+from cr_agent.models import BattleLogEntry, PlayerProfile
+from cr_agent.optimizer import load_seed_meta_decks
+from cr_agent.profiler import profile_playstyle
+from cr_agent.scoring import ScoringMode
+
+_FIXTURES_DIR = Path(__file__).parent / "fixtures"
+_APP_PATH = Path(__file__).resolve().parents[1] / "app" / "streamlit_app.py"
+
+
+def _make_tools() -> CoachTools:
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    battlelog = [
+        BattleLogEntry.model_validate(entry)
+        for entry in json.loads((_FIXTURES_DIR / "battlelog.json").read_text(encoding="utf-8"))
+    ]
+    return CoachTools(player, profile_playstyle(player, battlelog), load_seed_meta_decks())
+
+
+def test_parse_constraints_longest_card_match_and_intents() -> None:
+    intent = parse_constraints_from_message(
+        "ladder push, no Royal Giant, ban siege, must include Hog Rider, show upgrades top 2"
+    )
+    assert intent.mode is ScoringMode.LADDER_PUSH
+    assert 26000024 in intent.excluded_cards  # Royal Giant
+    assert 26000003 not in intent.excluded_cards  # Giant must NOT match substring!
+    assert DeckArchetype.SIEGE in intent.excluded_archetypes
+    assert 26000021 in intent.must_include_cards  # Hog Rider
+    assert intent.wants_roadmap is True
+    assert intent.top_k == 2
+
+
+def test_coach_agent_offline_deterministic_mode() -> None:
+    agent = DeckCoachAgent(_make_tools(), force_offline=True)
+    resp = agent.chat("general mode, ban siege, must include Hog Rider, show upgrade roadmap")
+    assert resp.provider_used == "offline_deterministic"
+    assert "recommend_four_decks" in resp.tool_calls
+    assert "compute_upgrade_roadmap" in resp.tool_calls
+    assert resp.recommendation is not None
+    assert resp.recommendation.solutions
+    chosen = resp.recommendation.solutions[0].decks
+    assert len({cid for d in chosen for cid in d.card_ids}) == 32
+    assert 26000021 in {cid for d in chosen for cid in d.card_ids}
+    assert DeckArchetype.SIEGE not in {d.archetype for d in chosen}
+    assert resp.roadmap is not None
+    assert "Q_set" in resp.reply
+
+
+def test_coach_agent_mocked_gemini_and_openai_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools = _make_tools()
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    gemini_payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "recommend_four_decks",
+                                "args": {"mode": "general", "top_k": 1},
+                            }
+                        },
+                        {"text": "Recommended 4 disjoint decks from tool output."},
+                    ]
+                }
+            }
+        ]
+    }
+    with (
+        respx.mock(assert_all_called=True) as mock_router,
+        httpx.Client() as http_client,
+    ):
+        mock_router.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-2.5-flash:generateContent?key=fake-gemini-key"
+        ).mock(return_value=httpx.Response(200, json=gemini_payload))
+        resp = DeckCoachAgent(tools, http_client=http_client).chat("Build 4 decks")
+
+    assert resp.provider_used == "gemini"
+    assert resp.tool_calls == ("recommend_four_decks",)
+    assert resp.recommendation is not None
+    assert len(resp.recommendation.solutions) == 1
+
+    # Verify OpenAI-compatible path and graceful offline fallback on 500 error.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
+    openai_payload = {
+        "choices": [
+            {
+                "message": {
+                    "content": "Here is your optimal 4-deck lineup.",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "recommend_four_decks",
+                                "arguments": json.dumps({"mode": "level_capped", "top_k": 1}),
+                            }
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    with (
+        respx.mock(assert_all_called=True) as mock_router,
+        httpx.Client() as http_client,
+    ):
+        mock_router.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=openai_payload)
+        )
+        oai_resp = DeckCoachAgent(tools, http_client=http_client).chat("Tournament decks")
+
+    assert oai_resp.provider_used == "openai_compatible"
+    assert oai_resp.tool_calls == ("recommend_four_decks",)
+
+    with (
+        respx.mock(assert_all_called=True) as mock_router,
+        httpx.Client() as http_client,
+    ):
+        mock_router.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(500, text="boom")
+        )
+        fallback = DeckCoachAgent(tools, http_client=http_client).chat("general decks")
+
+    assert fallback.provider_used == "offline_deterministic"
+
+
+def test_streamlit_app_compiles() -> None:
+    compiled = py_compile.compile(str(_APP_PATH), doraise=True)
+    assert compiled is not None
