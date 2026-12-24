@@ -1,0 +1,213 @@
+"""Brutal offline crash & fuzz stress suite for app/streamlit_app.py via AppTest."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+st = pytest.importorskip("streamlit")
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+from cr_agent.domain import DeckArchetype  # noqa: E402
+from cr_agent.models import CardCatalogResponse  # noqa: E402
+
+_APP_PATH = str(Path(__file__).resolve().parents[1] / "app" / "streamlit_app.py")
+_FIXTURES_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
+
+
+def _make_app(monkeypatch: pytest.MonkeyPatch) -> AppTest:
+    monkeypatch.delenv("CR_API_TOKEN", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("FEEDBACK_WEBHOOK_URL", raising=False)
+    return AppTest.from_file(_APP_PATH, default_timeout=20)
+
+
+def _arena1_player_payload() -> dict[str, Any]:
+    catalog = CardCatalogResponse.model_validate(
+        json.loads((_FIXTURES_DIR / "cards.json").read_text(encoding="utf-8"))
+    )
+    cards = [
+        {
+            "id": item.id,
+            "name": item.name,
+            "level": 1,
+            "maxLevel": item.max_level,
+            "rarity": item.rarity.value,
+            "elixirCost": item.elixir_cost,
+            "evolutionLevel": 0,
+            "maxEvolutionLevel": item.max_evolution_level,
+        }
+        for item in catalog.items[:8]
+    ]
+    return {
+        "tag": "#ARENA1",
+        "name": "<script>Newbie</script>",
+        "expLevel": 4,
+        "kingTowerLevel": None,
+        "trophies": 150,
+        "bestTrophies": 150,
+        "wins": 5,
+        "losses": 2,
+        "battleCount": 7,
+        "cards": cards,
+        "supportCards": [
+            {
+                "id": 159000000,
+                "name": "Tower Princess",
+                "level": 1,
+                "maxLevel": 16,
+                "rarity": "common",
+            }
+        ],
+    }
+
+
+def _find_button(at: AppTest, substring: str) -> Any:
+    for btn in at.button:
+        if substring in btn.label:
+            return btn
+    raise AssertionError(f"Button containing {substring!r} not found")
+
+
+def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    _find_button(at, "Try Demo").click().run()
+    assert not at.exception
+    joined_md = "\n".join(el.value for el in at.markdown)
+    assert "cr-card-grid" in joined_md
+    assert "Q_set" in joined_md or "Best Q_set" in joined_md
+
+
+@pytest.mark.parametrize(
+    "bad_tag",
+    [
+        "",
+        "   ",
+        "###",
+        "!@#$%^&*()",
+        "A" * 200,
+        "<script>alert(1)</script>",
+    ],
+)
+def test_hostile_tag_inputs_never_crash(monkeypatch: pytest.MonkeyPatch, bad_tag: str) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    at.text_input[0].set_value(bad_tag)
+    _find_button(at, "Optimize 4 Decks").click().run()
+    assert not at.exception
+
+
+def test_arena1_eight_card_player_shows_friendly_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CR_API_TOKEN", "synthetic-token")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("FEEDBACK_WEBHOOK_URL", raising=False)
+
+    at = AppTest.from_file(_APP_PATH, default_timeout=20)
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/players/%23ARENA1"
+        ).mock(return_value=httpx.Response(200, json=_arena1_player_payload()))
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/players/%23ARENA1/battlelog"
+        ).mock(return_value=httpx.Response(200, json=[]))
+
+        at.session_state["use_demo"] = False
+        at.session_state["active_tag"] = "#ARENA1"
+        at.run()
+        assert not at.exception
+        warnings = "\n".join(w.value for w in at.warning)
+        assert "32 unique unlocked cards" in warnings
+
+        # Also test clicking roadmap under Arena 1 infeasible state.
+        _find_button(at, "Compute Upgrade Roadmap").click().run()
+        assert not at.exception
+
+
+def test_infeasible_constraints_and_roadmap(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    # Normal roadmap click first.
+    _find_button(at, "Compute Upgrade Roadmap").click().run()
+    assert not at.exception
+
+    # Ban all 8 archetypes -> INFEASIBLE, friendly warning, no exception.
+    arch_ms = next(m for m in at.multiselect if m.label == "Ban Archetypes")
+    arch_ms.set_value([a.value for a in DeckArchetype]).run()
+    assert not at.exception
+    assert any("No feasible" in w.value for w in at.warning)
+
+    _find_button(at, "Compute Upgrade Roadmap").click().run()
+    assert not at.exception
+
+    # Clear archetype bans, ban 60+ cards instead -> still clean recovery hint.
+    arch_ms.set_value([])
+    card_ms = next(m for m in at.multiselect if m.label == "Ban Cards")
+    card_ms.set_value(list(card_ms.options[:65])).run()
+    assert not at.exception
+
+
+def test_strategist_chat_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    for prompt in [
+        "",
+        "   ",
+        "asdfghjkl",
+        "ban hog rider and fireball",
+        "ban siege and graveyard and beatdown and bait and cycle and control and bridge spam",
+    ]:
+        at.chat_input[0].set_value(prompt).run()
+        assert not at.exception
+
+
+def test_feedback_missing_rating_long_comment_webhook_500_and_double_submit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import cr_agent.feedback.store as fb_store
+
+    monkeypatch.setattr(fb_store, "DEFAULT_FEEDBACK_PATH", tmp_path / "feedback.jsonl")
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    # Missing rating -> warning, no crash.
+    _find_button(at, "Submit Feedback").click().run()
+    assert not at.exception
+    assert any("Pick a quick rating" in w.value for w in at.warning)
+
+    # Set webhook to failing URL + 500-char comment + rapid double submit.
+    monkeypatch.setenv("FEEDBACK_WEBHOOK_URL", "https://example.invalid/hook")
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.post("https://example.invalid/hook").mock(
+            return_value=httpx.Response(500, text="boom")
+        )
+        at.session_state["fb_rating_0"] = "Solid"
+        comment_input = next(t for t in at.text_input if "note" in t.label.lower())
+        comment_input.set_value("X" * 500)
+        _find_button(at, "Submit Feedback").click().run()
+        assert not at.exception
+        assert any("Webhook delivery failed" in w.value for w in at.warning)
+
+        # Rapid second submit with no webhook failure.
+        monkeypatch.delenv("FEEDBACK_WEBHOOK_URL", raising=False)
+        _find_button(at, "Submit Feedback").click().run()
+        assert not at.exception
