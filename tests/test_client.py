@@ -27,6 +27,8 @@ from cr_agent.api import (
         ("  2pp  ", "#2PP", "%232PP"),
         ("#9q8r2y", "#9Q8R2Y", "%239Q8R2Y"),
         ("  #ylq99280 ", "#YLQ99280", "%23YLQ99280"),
+        ("#2PPoO", "#2PP00", "%232PP00"),
+        (" o9q8o2y ", "#09Q802Y", "%2309Q802Y"),
     ],
 )
 def test_tag_normalization_and_encoding(

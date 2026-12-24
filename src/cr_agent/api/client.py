@@ -107,8 +107,8 @@ class ClashRoyaleSettings(BaseSettings):
 
 
 def normalize_player_tag(tag: str) -> str:
-    """Normalize a player tag to canonical uppercase ``#TAG`` form."""
-    cleaned = tag.strip().upper()
+    """Normalize a player tag to canonical uppercase ``#TAG`` form (mapping ``O`` to ``0``)."""
+    cleaned = tag.strip().upper().replace("O", "0")
     if not cleaned:
         raise InvalidTagError("Player tag must not be empty")
     body = cleaned[1:] if cleaned.startswith("#") else cleaned
