@@ -308,6 +308,8 @@ class PlayerProfile(ClashBaseModel):
     tag: str
     name: str
     exp_level: int = Field(alias="expLevel", ge=1)
+    king_tower_level: int | None = Field(default=None, alias="kingTowerLevel", ge=1)
+    collection_level: int | None = Field(default=None, alias="collectionLevel", ge=0)
     trophies: int = Field(ge=0)
     best_trophies: int = Field(alias="bestTrophies", ge=0)
     wins: int = Field(ge=0)
