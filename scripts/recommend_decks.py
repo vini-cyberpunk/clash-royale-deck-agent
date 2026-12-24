@@ -15,6 +15,7 @@ from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, PlayerProfile
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
+    GameFormat,
     OptimizationResult,
     OptimizerConfig,
     load_seed_meta_decks,
@@ -31,7 +32,7 @@ from cr_agent.scoring.evaluator import (
 
 app = typer.Typer(
     add_completion=False,
-    help="Recommend 4 unique (32-card disjoint) Clash Royale decks for a player.",
+    help="Recommend optimal Clash Royale decks for Ladder, Seasonal Arena, or Clan War.",
 )
 
 _DEFAULT_PLAYER_JSON = Path("tests/fixtures/player.json")
@@ -98,13 +99,17 @@ def recommend_for_player(
     meta_decks_path: Path,
     *,
     mode: ScoringMode = ScoringMode.BALANCED,
+    game_format: GameFormat = GameFormat.CLAN_WAR,
+    num_decks: int | None = None,
+    exclude_current_deck: bool = False,
+    excluded_cards: frozenset[int] = frozenset(),
     expand_variants: bool = False,
-    top_k: int = 1,
+    top_k: int | None = None,
     max_per_archetype: int = 2,
     synergy_model_path: Path | None = _DEFAULT_SYNERGY_MODEL,
     validity_gate_path: Path | None = _DEFAULT_VALIDITY_GATE,
 ) -> tuple[OptimizationResult, PlayerProfile, str]:
-    """Profile player, optionally expand safe 1-card variants, and solve 4-deck sets."""
+    """Profile player, optionally expand safe 1-card variants, and solve deck sets."""
     player = PlayerProfile.model_validate(
         json.loads(player_json.read_text(encoding="utf-8"))
     )
@@ -120,6 +125,17 @@ def recommend_for_player(
             target_level=playstyle.target_level,
         )
 
+    all_excluded = set(excluded_cards)
+    if exclude_current_deck:
+        current_ids = {card.id for card in player.current_deck}
+        all_excluded.update(current_ids)
+        typer.echo(f"Excluding {len(current_ids)} current-deck card(s).")
+
+    effective_top_k = (
+        top_k
+        if top_k is not None
+        else (3 if game_format is GameFormat.LADDER else 1)
+    )
     synergy_scorer, scorer_note = _resolve_synergy_scorer(
         synergy_model_path,
         validity_gate_path,
@@ -129,8 +145,11 @@ def recommend_for_player(
         player,
         playstyle,
         config=OptimizerConfig(
+            game_format=game_format,
+            num_decks=num_decks,
             mode=mode,
-            top_k=top_k,
+            excluded_cards=frozenset(all_excluded),
+            top_k=max(1, effective_top_k),
             max_per_archetype=max_per_archetype,
         ),
         synergy_scorer=synergy_scorer,
@@ -183,16 +202,25 @@ def format_recommendation(
     ]
     for sol in result.solutions:
         s = sol.set_score
-        lines.append(
-            f"\n=== Set #{sol.rank} | Q_set={s.total_score:.2f} "
-            f"(mean={s.mean_score:.2f}, min={s.min_score:.2f}, "
-            f"diversity={s.archetype_diversity:.2f}, unique_cards={sol.unique_card_count}) ==="
-        )
+        if len(sol.decks) == 1:
+            lines.append(
+                f"\n=== Option #{sol.rank} | Q={s.total_score:.2f} "
+                f"(unique_cards={sol.unique_card_count}) ==="
+            )
+        else:
+            lines.append(
+                f"\n=== Set #{sol.rank} | Q_set={s.total_score:.2f} "
+                f"(mean={s.mean_score:.2f}, min={s.min_score:.2f}, "
+                f"diversity={s.archetype_diversity:.2f}, unique_cards={sol.unique_card_count}) ==="
+            )
         for idx, deck in enumerate(sol.decks, start=1):
             ordered_ids = order_deck_slots(
                 deck.card_ids,
                 active_evolutions=deck.active_evolutions,
                 active_heroes=deck.active_heroes,
+                champion_ids=[
+                    cid for cid in deck.card_ids if get_card_metadata(cid).is_champion
+                ],
             )
             card_names = ", ".join(
                 _format_card_label(cid, deck, player_levels) for cid in ordered_ids
@@ -239,6 +267,20 @@ def main(
             help="Scoring preset: balanced, general, ladder_push, or level_capped.",
         ),
     ] = ScoringMode.BALANCED,
+    game_format: Annotated[
+        GameFormat,
+        typer.Option(
+            "--format",
+            help="Format: ladder (1 deck), seasonal_arena (2 decks), or clan_war (4 decks).",
+        ),
+    ] = GameFormat.CLAN_WAR,
+    exclude_current_deck: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-current-deck",
+            help="Exclude cards from the player's current in-game deck (e.g., Arena 1).",
+        ),
+    ] = False,
     expand_variants: Annotated[
         bool,
         typer.Option(
@@ -247,9 +289,13 @@ def main(
         ),
     ] = False,
     top_k: Annotated[
-        int,
-        typer.Option("--top-k", min=1, help="Number of distinct 4-deck sets to return."),
-    ] = 1,
+        int | None,
+        typer.Option(
+            "--top-k",
+            min=1,
+            help="Distinct deck sets to return (default: 3 for ladder, 1 otherwise).",
+        ),
+    ] = None,
     synergy_model: Annotated[
         Path,
         typer.Option(
@@ -265,7 +311,7 @@ def main(
         ),
     ] = _DEFAULT_VALIDITY_GATE,
 ) -> None:
-    """Print Top-K optimal 32-card-disjoint 4-deck recommendations."""
+    """Print Top-K optimal disjoint deck recommendations for the selected format."""
     for required_path in (player_json, battlelog_json, meta_decks):
         if not required_path.exists():
             typer.echo(f"Input file not found: {required_path}", err=True)
@@ -276,6 +322,8 @@ def main(
         battlelog_json,
         meta_decks,
         mode=mode,
+        game_format=game_format,
+        exclude_current_deck=exclude_current_deck,
         expand_variants=expand_variants,
         top_k=top_k,
         synergy_model_path=synergy_model,

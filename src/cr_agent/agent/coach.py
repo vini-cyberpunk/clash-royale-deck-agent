@@ -17,7 +17,12 @@ from cr_agent.domain.cards import CARD_REGISTRY, DeckArchetype, get_card_metadat
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
-from cr_agent.optimizer.solver import OptimizationResult, OptimizerConfig, optimize_deck_sets
+from cr_agent.optimizer.solver import (
+    GameFormat,
+    OptimizationResult,
+    OptimizerConfig,
+    optimize_deck_sets,
+)
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
 from cr_agent.scoring.evaluator import MetaDeck, ScoringMode, SynergyScorer
 
@@ -94,10 +99,18 @@ _TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
     },
     {
         "name": "recommend_four_decks",
-        "description": "Run the 32-card-disjoint CP-SAT optimizer for 4 unique decks.",
+        "description": (
+            "Run the disjoint CP-SAT optimizer for Ladder (1 deck), "
+            "Seasonal Arena (2 decks), or Clan War (4 decks)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
+                "game_format": {
+                    "type": "string",
+                    "enum": ["ladder", "seasonal_arena", "clan_war"],
+                },
+                "num_decks": {"type": "integer"},
                 "mode": {
                     "type": "string",
                     "enum": ["general", "balanced", "ladder_push", "level_capped"],
@@ -115,7 +128,13 @@ _TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
         "description": "Compute counterfactual Top-N card upgrade and Evo/Hero unlock ROI.",
         "parameters": {
             "type": "object",
-            "properties": {"top_n": {"type": "integer"}},
+            "properties": {
+                "top_n": {"type": "integer"},
+                "game_format": {
+                    "type": "string",
+                    "enum": ["ladder", "seasonal_arena", "clan_war"],
+                },
+            },
         },
     },
 ]
@@ -127,6 +146,7 @@ class ParsedIntent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     mode: ScoringMode = ScoringMode.GENERAL
+    game_format: GameFormat = GameFormat.CLAN_WAR
     must_include_cards: frozenset[int] = frozenset()
     excluded_cards: frozenset[int] = frozenset()
     excluded_archetypes: frozenset[DeckArchetype] = frozenset()
@@ -179,8 +199,9 @@ def parse_constraints_from_message(
     message: str,
     *,
     default_mode: ScoringMode = ScoringMode.GENERAL,
+    default_format: GameFormat = GameFormat.CLAN_WAR,
 ) -> ParsedIntent:
-    """Deterministically extract scoring mode, card/archetype constraints, and intents."""
+    """Deterministically extract format, scoring mode, constraints, and intents."""
     lowered = f" {message.strip().lower()} "
 
     mode = default_mode
@@ -192,6 +213,17 @@ def parse_constraints_from_message(
         mode = ScoringMode.BALANCED
     elif any(tok in lowered for tok in ("general", "unbiased")):
         mode = ScoringMode.GENERAL
+
+    game_format = default_format
+    if any(tok in lowered for tok in ("seasonal", "arena 2", "arena2", "2 decks", "two decks")):
+        game_format = GameFormat.SEASONAL_ARENA
+    elif any(
+        tok in lowered
+        for tok in ("war", "duel", "crown series", "4 decks", "four decks")
+    ):
+        game_format = GameFormat.CLAN_WAR
+    elif any(tok in lowered for tok in ("ladder", "ranked", "1 deck", "one deck", "single deck")):
+        game_format = GameFormat.LADDER
 
     excluded_archetypes: set[DeckArchetype] = set()
     ban_verb_pattern = "|".join(re.escape(v.strip()) for v in _BAN_VERBS)
@@ -224,7 +256,7 @@ def parse_constraints_from_message(
         )
     )
 
-    top_k = 1
+    top_k = 3 if game_format is GameFormat.LADDER else 1
     top_match = re.search(r"\btop\s+(\d+)\b", lowered)
     if top_match:
         top_k = max(1, min(5, int(top_match.group(1))))
@@ -234,6 +266,7 @@ def parse_constraints_from_message(
 
     return ParsedIntent(
         mode=mode,
+        game_format=game_format,
         must_include_cards=frozenset(must_include_cards),
         excluded_cards=frozenset(excluded_cards),
         excluded_archetypes=frozenset(excluded_archetypes),
@@ -279,13 +312,15 @@ class CoachTools:
         self,
         *,
         mode: ScoringMode = ScoringMode.GENERAL,
+        game_format: GameFormat = GameFormat.CLAN_WAR,
+        num_decks: int | None = None,
         must_include: Sequence[int] = (),
         excluded_cards: Sequence[int] = (),
         excluded_archetypes: Sequence[DeckArchetype] = (),
         expand_variants: bool = False,
         top_k: int = 1,
     ) -> OptimizationResult:
-        """Run CP-SAT 4-unique-deck optimization with explicit constraints."""
+        """Run CP-SAT disjoint deck optimization for the requested format."""
         candidates = (
             expand_corpus_with_safe_variants(
                 self.meta_decks,
@@ -300,6 +335,8 @@ class CoachTools:
             self.profile,
             self.playstyle,
             config=OptimizerConfig(
+                game_format=game_format,
+                num_decks=num_decks,
                 mode=mode,
                 must_include_cards=frozenset(int(c) for c in must_include),
                 excluded_cards=frozenset(int(c) for c in excluded_cards),
@@ -314,6 +351,8 @@ class CoachTools:
         *,
         top_n: int = 5,
         mode: ScoringMode = ScoringMode.GENERAL,
+        game_format: GameFormat = GameFormat.CLAN_WAR,
+        num_decks: int | None = None,
     ) -> UpgradeRoadmap:
         """Compute Top-N counterfactual card upgrade and Evo/Hero unlock ROI."""
         return compute_upgrade_roadmap(
@@ -321,6 +360,8 @@ class CoachTools:
             self.profile,
             self.playstyle,
             mode=mode,
+            game_format=game_format,
+            num_decks=num_decks,
             synergy_scorer=self.synergy_scorer,
             top_n=top_n,
         )
@@ -331,7 +372,9 @@ def _format_offline_reply(
     result: OptimizationResult | None,
     roadmap: UpgradeRoadmap | None,
 ) -> str:
-    parts: list[str] = [f"Mode: `{intent.mode.value}`"]
+    parts: list[str] = [
+        f"Format: `{intent.game_format.value}` · Mode: `{intent.mode.value}`"
+    ]
     if intent.must_include_cards:
         names = ", ".join(get_card_metadata(c).name for c in sorted(intent.must_include_cards))
         parts.append(f"Must include: {names}.")
@@ -345,12 +388,19 @@ def _format_offline_reply(
 
     if result is not None and result.solutions:
         best = result.solutions[0]
-        parts.append(
-            f"\nTop 4-deck set ({result.status}, {best.unique_card_count} unique cards): "
-            f"**Q_set = {best.set_score.total_score:.2f}** "
-            f"(mean={best.set_score.mean_score:.2f}, min={best.set_score.min_score:.2f}, "
-            f"diversity={best.set_score.archetype_diversity:.2f})."
-        )
+        n_decks = len(best.decks)
+        if n_decks == 1:
+            parts.append(
+                f"\nTop Ladder deck ({result.status}, {best.unique_card_count} cards): "
+                f"**Q = {best.set_score.total_score:.2f}**."
+            )
+        else:
+            parts.append(
+                f"\nTop {n_decks}-deck set ({result.status}, {best.unique_card_count} "
+                f"unique cards): **Q_set = {best.set_score.total_score:.2f}** "
+                f"(mean={best.set_score.mean_score:.2f}, min={best.set_score.min_score:.2f}, "
+                f"diversity={best.set_score.archetype_diversity:.2f})."
+            )
         for idx, deck in enumerate(best.decks, start=1):
             parts.append(
                 f"{idx}. **{deck.name}** [{deck.archetype.value}] — Q={deck.total_score:.2f} "
@@ -360,7 +410,7 @@ def _format_offline_reply(
             )
     elif result is not None:
         parts.append(
-            "\nNo feasible 32-card-disjoint 4-deck set matched those constraints. "
+            "\nNo feasible disjoint deck set matched those constraints. "
             "Try loosening exclusions or enabling safe 1-card variants."
         )
 
@@ -424,6 +474,7 @@ class DeckCoachAgent:
         name: str,
         args: dict[str, Any],
         fallback_mode: ScoringMode,
+        fallback_format: GameFormat = GameFormat.CLAN_WAR,
     ) -> tuple[OptimizationResult | None, UpgradeRoadmap | None, dict[str, Any]]:
         if name == "fetch_and_profile_player":
             tag = str(args.get("tag", ""))
@@ -432,9 +483,14 @@ class DeckCoachAgent:
         if name == "recommend_four_decks":
             raw_mode = args.get("mode", fallback_mode.value)
             mode = ScoringMode(str(raw_mode))
+            raw_fmt = args.get("game_format", fallback_format.value)
+            game_fmt = GameFormat(str(raw_fmt))
+            raw_num = args.get("num_decks")
             excl_arch = [DeckArchetype(str(a)) for a in args.get("excluded_archetypes", ())]
             res = self.tools.recommend_four_decks(
                 mode=mode,
+                game_format=game_fmt,
+                num_decks=int(raw_num) if raw_num is not None else None,
                 must_include=[int(c) for c in args.get("must_include", ())],
                 excluded_cards=[int(c) for c in args.get("excluded_cards", ())],
                 excluded_archetypes=excl_arch,
@@ -444,13 +500,20 @@ class DeckCoachAgent:
             best = res.solutions[0] if res.solutions else None
             summary = {
                 "status": res.status,
+                "game_format": game_fmt.value,
                 "q_set": best.set_score.total_score if best else None,
                 "decks": [d.name for d in best.decks] if best else [],
             }
             return res, None, summary
         if name == "compute_upgrade_roadmap":
             top_n = int(args.get("top_n", 5))
-            roadmap = self.tools.compute_upgrade_roadmap(top_n=top_n, mode=fallback_mode)
+            raw_fmt = args.get("game_format", fallback_format.value)
+            game_fmt = GameFormat(str(raw_fmt))
+            roadmap = self.tools.compute_upgrade_roadmap(
+                top_n=top_n,
+                mode=fallback_mode,
+                game_format=game_fmt,
+            )
             roadmap_summary: dict[str, Any] = {
                 "baseline_q_set": roadmap.baseline_q_set,
                 "top_upgrades": [
@@ -468,6 +531,7 @@ class DeckCoachAgent:
         self,
         message: str,
         default_mode: ScoringMode,
+        default_format: GameFormat = GameFormat.CLAN_WAR,
     ) -> CoachResponse | None:
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
@@ -501,7 +565,9 @@ class DeckCoachAgent:
             fn = call.get("function") or {}
             fn_name = str(fn.get("name", ""))
             fn_args = json.loads(fn.get("arguments") or "{}")
-            r_opt, r_map, summary = self._execute_tool(fn_name, fn_args, default_mode)
+            r_opt, r_map, summary = self._execute_tool(
+                fn_name, fn_args, default_mode, default_format
+            )
             called_names.append(fn_name)
             if r_opt is not None:
                 rec = r_opt
@@ -551,6 +617,7 @@ class DeckCoachAgent:
         self,
         message: str,
         default_mode: ScoringMode,
+        default_format: GameFormat = GameFormat.CLAN_WAR,
     ) -> CoachResponse | None:
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
@@ -579,7 +646,9 @@ class DeckCoachAgent:
             if isinstance(fn_call, dict):
                 fn_name = str(fn_call.get("name", ""))
                 fn_args = dict(fn_call.get("args") or {})
-                r_opt, r_map, summary = self._execute_tool(fn_name, fn_args, default_mode)
+                r_opt, r_map, summary = self._execute_tool(
+                fn_name, fn_args, default_mode, default_format
+            )
                 called_names.append(fn_name)
                 if r_opt is not None:
                     rec = r_opt
@@ -632,28 +701,34 @@ class DeckCoachAgent:
         message: str,
         *,
         default_mode: ScoringMode = ScoringMode.GENERAL,
+        default_format: GameFormat = GameFormat.CLAN_WAR,
     ) -> CoachResponse:
         """Process a user message via LLM tool calling or deterministic offline fallback."""
         provider = self._detect_provider()
         if provider == "gemini":
             try:
-                resp = self._run_gemini(message, default_mode)
+                resp = self._run_gemini(message, default_mode, default_format)
                 if resp is not None:
                     return resp
             except (httpx.HTTPError, ValueError, KeyError):
                 pass
         elif provider == "openai_compatible":
             try:
-                resp = self._run_openai_compatible(message, default_mode)
+                resp = self._run_openai_compatible(message, default_mode, default_format)
                 if resp is not None:
                     return resp
             except (httpx.HTTPError, ValueError, KeyError):
                 pass
 
-        intent = parse_constraints_from_message(message, default_mode=default_mode)
+        intent = parse_constraints_from_message(
+            message,
+            default_mode=default_mode,
+            default_format=default_format,
+        )
         called: list[str] = ["recommend_four_decks"]
         rec = self.tools.recommend_four_decks(
             mode=intent.mode,
+            game_format=intent.game_format,
             must_include=sorted(intent.must_include_cards),
             excluded_cards=sorted(intent.excluded_cards),
             excluded_archetypes=sorted(intent.excluded_archetypes, key=lambda a: a.value),
@@ -663,13 +738,18 @@ class DeckCoachAgent:
         roadmap: UpgradeRoadmap | None = None
         if intent.wants_roadmap:
             called.append("compute_upgrade_roadmap")
-            roadmap = self.tools.compute_upgrade_roadmap(top_n=5, mode=intent.mode)
+            roadmap = self.tools.compute_upgrade_roadmap(
+                top_n=5,
+                mode=intent.mode,
+                game_format=intent.game_format,
+            )
 
         reply = _format_offline_reply(intent, rec, roadmap)
         return CoachResponse(
             reply=reply,
             mode_used=intent.mode,
             constraints_applied={
+                "game_format": intent.game_format.value,
                 "must_include": sorted(intent.must_include_cards),
                 "excluded_cards": sorted(intent.excluded_cards),
                 "excluded_archetypes": [a.value for a in sorted(intent.excluded_archetypes)],
