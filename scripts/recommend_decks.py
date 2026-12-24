@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""CLI to recommend Top-K disjoint 4-deck sets from a meta-deck corpus."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Annotated
+
+import pandas as pd
+import typer
+
+from cr_agent.domain.cards import TOWER_TROOP_NAMES, get_card_metadata
+from cr_agent.models.clash import BattleLogEntry, PlayerProfile
+from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
+from cr_agent.optimizer.solver import (
+    OptimizationResult,
+    OptimizerConfig,
+    load_seed_meta_decks,
+    optimize_deck_sets,
+)
+from cr_agent.profiler.playstyle import profile_playstyle
+from cr_agent.scoring.evaluator import MetaDeck, ScoringMode
+
+app = typer.Typer(
+    add_completion=False,
+    help="Recommend 4 unique (32-card disjoint) Clash Royale decks for a player.",
+)
+
+_DEFAULT_PLAYER_JSON = Path("tests/fixtures/player.json")
+_DEFAULT_BATTLELOG_JSON = Path("tests/fixtures/battlelog.json")
+_DEFAULT_META_DECKS = Path("data/meta_decks.parquet")
+
+
+def load_meta_decks(path: Path) -> list[MetaDeck]:
+    """Load candidate ``MetaDeck`` models from a ``.parquet`` or ``.json`` corpus."""
+    if path.suffix.lower() == ".json":
+        return load_seed_meta_decks(path)
+
+    df = pd.read_parquet(path)
+    decks: list[MetaDeck] = []
+    for row in df.to_dict(orient="records"):
+        deck_id = str(row["deck_id"])
+        archetype = str(row.get("archetype") or "hybrid")
+        raw_name = row.get("name")
+        name = (
+            str(raw_name)
+            if raw_name
+            else f"{archetype.replace('_', ' ').title()} ({deck_id[-6:]})"
+        )
+        decks.append(
+            MetaDeck(
+                deck_id=deck_id,
+                name=name,
+                card_ids=tuple(int(c) for c in row["card_ids"]),
+                tower_troop_id=int(row["tower_troop_id"]),
+                wins=int(row["wins"]),
+                matches=int(row["matches"]),
+                archetype=None,
+                required_evo_card_ids=tuple(int(c) for c in row["required_evo_card_ids"]),
+                required_hero_card_ids=tuple(int(c) for c in row["required_hero_card_ids"]),
+            )
+        )
+    return decks
+
+
+def recommend_for_player(
+    player_json: Path,
+    battlelog_json: Path,
+    meta_decks_path: Path,
+    *,
+    mode: ScoringMode = ScoringMode.BALANCED,
+    expand_variants: bool = False,
+    top_k: int = 1,
+    max_per_archetype: int = 2,
+) -> OptimizationResult:
+    """Profile player, optionally expand safe 1-card variants, and solve 4-deck sets."""
+    player = PlayerProfile.model_validate(
+        json.loads(player_json.read_text(encoding="utf-8"))
+    )
+    battlelog_raw = json.loads(battlelog_json.read_text(encoding="utf-8"))
+    battlelog = [BattleLogEntry.model_validate(entry) for entry in battlelog_raw]
+    decks = load_meta_decks(meta_decks_path)
+
+    playstyle = profile_playstyle(player, battlelog)
+    if expand_variants:
+        decks = expand_corpus_with_safe_variants(
+            decks,
+            player,
+            target_level=playstyle.target_level,
+        )
+
+    return optimize_deck_sets(
+        decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            mode=mode,
+            top_k=top_k,
+            max_per_archetype=max_per_archetype,
+        ),
+    )
+
+
+def format_recommendation(result: OptimizationResult) -> str:
+    """Format an ``OptimizationResult`` into a clean human-readable summary."""
+    lines: list[str] = [
+        f"Solver status: {result.status} "
+        f"(candidates={result.candidate_count}, feasible={result.feasible_count}, "
+        f"solutions={len(result.solutions)})"
+    ]
+    for sol in result.solutions:
+        s = sol.set_score
+        lines.append(
+            f"\n=== Set #{sol.rank} | Q_set={s.total_score:.2f} "
+            f"(mean={s.mean_score:.2f}, min={s.min_score:.2f}, "
+            f"diversity={s.archetype_diversity:.2f}, unique_cards={sol.unique_card_count}) ==="
+        )
+        for idx, deck in enumerate(sol.decks, start=1):
+            card_names = ", ".join(get_card_metadata(cid).name for cid in deck.card_ids)
+            tower_name = TOWER_TROOP_NAMES.get(
+                deck.tower_troop_id, f"Tower ({deck.tower_troop_id})"
+            )
+            sub_tag = " [substituted]" if deck.is_substituted else ""
+            lines.append(
+                f"  Deck {idx}: {deck.name} [{deck.archetype.value}]{sub_tag} "
+                f"| Q={deck.total_score:.2f} | elixir={deck.avg_elixir:.2f} "
+                f"| tower={tower_name}"
+            )
+            lines.append(
+                f"    Pillars: M={deck.meta_score:.2f} L={deck.level_score:.2f} "
+                f"E={deck.evo_tower_score:.2f} A={deck.affinity_score:.2f} "
+                f"S={deck.synergy_score:.2f}"
+            )
+            lines.append(f"    Cards: {card_names}")
+            lines.append(f"    Copy: {sol.copy_urls[deck.deck_id]}")
+    return "\n".join(lines)
+
+
+@app.command()
+def main(
+    player_json: Annotated[
+        Path,
+        typer.Option("--player-json", help="Path to player profile JSON."),
+    ] = _DEFAULT_PLAYER_JSON,
+    battlelog_json: Annotated[
+        Path,
+        typer.Option("--battlelog-json", help="Path to player battlelog JSON."),
+    ] = _DEFAULT_BATTLELOG_JSON,
+    meta_decks: Annotated[
+        Path,
+        typer.Option("--meta-decks", help="Path to meta_decks.parquet or seed JSON corpus."),
+    ] = _DEFAULT_META_DECKS,
+    mode: Annotated[
+        ScoringMode,
+        typer.Option("--mode", help="Scoring preset: balanced, ladder_push, or level_capped."),
+    ] = ScoringMode.BALANCED,
+    expand_variants: Annotated[
+        bool,
+        typer.Option(
+            "--expand-variants/--no-expand-variants",
+            help="Generate safe role-equivalent 1-card variants for under-leveled slots.",
+        ),
+    ] = False,
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", min=1, help="Number of distinct 4-deck sets to return."),
+    ] = 1,
+) -> None:
+    """Print Top-K optimal 32-card-disjoint 4-deck recommendations."""
+    for required_path in (player_json, battlelog_json, meta_decks):
+        if not required_path.exists():
+            typer.echo(f"Input file not found: {required_path}", err=True)
+            raise typer.Exit(code=1)
+
+    result = recommend_for_player(
+        player_json,
+        battlelog_json,
+        meta_decks,
+        mode=mode,
+        expand_variants=expand_variants,
+        top_k=top_k,
+    )
+    typer.echo(format_recommendation(result))
+    if not result.solutions:
+        raise typer.Exit(code=1)
+
+
+if __name__ == "__main__":
+    app()
