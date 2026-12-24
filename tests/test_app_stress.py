@@ -90,7 +90,15 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     assert at.session_state["selected_mode"] == "high_ladder"
     assert at.session_state["expand_variants"] is False
     assert "High-ladder mode: pure standard meta decks" in joined_captions
+    assert "Top Skill Profile" in joined_md
     assert any("Interactions, Synergies & Matchups" in ex.label for ex in at.expander)
+
+    # Switch personalization across 0% / 50% / 100% with zero exceptions.
+    pers_sel = next(s for s in at.selectbox if s.label == "Personalization")
+    for strength in (0.5, 1.0, 0.0):
+        pers_sel.set_value(strength).run()
+        assert not at.exception
+        assert at.session_state["personalization_strength"] == strength
 
     # User override must stick on the same player (no forced reset on rerun).
     mode_sel = next(s for s in at.selectbox if s.label == "Mode")
