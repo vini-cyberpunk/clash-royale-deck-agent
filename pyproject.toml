@@ -78,3 +78,9 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-q"
+
+[[tool.mypy.overrides]]
+module = ["cr_agent.ml.synergy_net"]
+disallow_subclassing_any = false
+disallow_untyped_decorators = false
+warn_unused_ignores = false
