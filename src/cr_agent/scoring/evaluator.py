@@ -31,6 +31,7 @@ class ScoringMode(StrEnum):
     """Named weight presets for scoring candidate decks."""
 
     BALANCED = "balanced"
+    GENERAL = "general"
     LADDER_PUSH = "ladder_push"
     LEVEL_CAPPED = "level_capped"
 
@@ -60,6 +61,13 @@ WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
         level=0.30,
         evo_tower=0.15,
         affinity=0.15,
+        synergy=0.10,
+    ),
+    ScoringMode.GENERAL: WeightPreset(
+        meta=0.35,
+        level=0.35,
+        evo_tower=0.20,
+        affinity=0.00,
         synergy=0.10,
     ),
     ScoringMode.LADDER_PUSH: WeightPreset(

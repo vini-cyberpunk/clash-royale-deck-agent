@@ -153,7 +153,10 @@ def main(
     ] = _DEFAULT_META_DECKS,
     mode: Annotated[
         ScoringMode,
-        typer.Option("--mode", help="Scoring preset: balanced, ladder_push, or level_capped."),
+        typer.Option(
+            "--mode",
+            help="Scoring preset: balanced, general, ladder_push, or level_capped.",
+        ),
     ] = ScoringMode.BALANCED,
     expand_variants: Annotated[
         bool,
