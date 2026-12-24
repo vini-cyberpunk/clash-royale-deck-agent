@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Final
+from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -295,6 +295,7 @@ class BattleLogEntry(ClashBaseModel):
     opponent: list[BattleParticipant] = Field(default_factory=list)
     is_hosted_match: bool | None = Field(default=None, alias="isHostedMatch")
     league_number: int | None = Field(default=None, alias="leagueNumber")
+    modifiers: list[Any] | None = None
 
     @property
     def battle_datetime(self) -> datetime:

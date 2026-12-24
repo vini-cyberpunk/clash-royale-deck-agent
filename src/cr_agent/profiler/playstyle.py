@@ -10,6 +10,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, Field
 
 from cr_agent.domain.cards import DeckArchetype, classify_deck_archetype, deck_average_elixir
+from cr_agent.domain.modes import is_standard_competitive_match
 from cr_agent.models.clash import (
     UNIFIED_MAX_LEVEL,
     BattleLogEntry,
@@ -28,7 +29,6 @@ _LOSS_WEIGHT: Final[float] = 0.5
 _RECENCY_DECAY: Final[float] = 0.97
 _PRIOR_STRENGTH: Final[float] = 1.0
 _TOP_COLLECTION_SIZE: Final[int] = 32
-_EXCLUDED_BATTLE_TYPES: Final[frozenset[str]] = frozenset({"boatbattle"})
 _EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -107,9 +107,7 @@ def _extract_1v1_sides(
     entry: BattleLogEntry,
     player_tag_key: str,
 ) -> tuple[BattleParticipant, BattleParticipant] | None:
-    if entry.type.strip().lower() in _EXCLUDED_BATTLE_TYPES:
-        return None
-    if len(entry.team) != 1 or len(entry.opponent) != 1:
+    if not is_standard_competitive_match(entry):
         return None
 
     team_member = entry.team[0]
@@ -138,9 +136,9 @@ def profile_playstyle(
 ) -> PlayerPlaystyle:
     """Derive a ``PlayerPlaystyle`` profile from recent 1v1 battles.
 
-    Filters out non-1v1 matches (e.g., 2v2) and PvE boat battles. Returns a
-    graceful neutral fallback when fewer than ``min_battles_for_signal`` valid
-    1v1 battles are available.
+    Filters to standard competitive 1v1 collection matches using
+    ``is_standard_competitive_match()``. Returns a graceful neutral fallback
+    when fewer than ``min_battles_for_signal`` valid battles are available.
     """
     target_level = compute_target_level(profile)
     player_tag_key = _normalize_tag_key(profile.tag)
