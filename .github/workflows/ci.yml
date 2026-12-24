@@ -17,7 +17,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev,ml]"
+        run: uv pip install -e ".[dev,ml,app]"
 
       - name: Lint
         run: uv run --no-sync ruff check

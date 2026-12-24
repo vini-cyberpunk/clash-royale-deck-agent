@@ -62,6 +62,18 @@ _MODELS_DIR = Path("models")
 
 _MAX_TAG_INPUT_LEN = 32
 _MAX_COMMENT_LEN = 280
+_MAX_CACHE_ENTRIES = 16
+
+
+def _is_safe_http_url(url: str) -> bool:
+    return url.startswith(("https://", "http://"))
+
+
+def _cache_set(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any) -> None:
+    if key not in cache and len(cache) >= _MAX_CACHE_ENTRIES:
+        oldest_key = next(iter(cache))
+        cache.pop(oldest_key, None)
+    cache[key] = value
 
 _MODE_LABELS: dict[str, str] = {
     ScoringMode.GENERAL.value: "General (Unbiased)",
@@ -472,7 +484,7 @@ def _render_deck_card_html(
     tower_url = icon_map.get(deck.tower_troop_id, {}).get("medium", "")
     tower_img = (
         f'<img class="cr-tower-icon" src="{html.escape(tower_url)}" alt="{safe_tower}" />'
-        if tower_url
+        if tower_url and _is_safe_http_url(tower_url)
         else ""
     )
 
@@ -506,7 +518,7 @@ def _render_deck_card_html(
             pill_html = '<span class="cr-form-pill hero">HERO</span>'
             img_url = urls.get("hero") or img_url
 
-        if img_url:
+        if img_url and _is_safe_http_url(img_url):
             media_html = (
                 f'<img class="cr-card-img" loading="lazy" '
                 f'src="{html.escape(img_url)}" alt="{safe_card}" />'
@@ -631,6 +643,11 @@ def main() -> None:
             if tag_draft.strip():
                 try:
                     clean_tag = normalize_player_tag(tag_draft)
+                    if (
+                        st.session_state["active_tag"] != clean_tag
+                        or st.session_state["use_demo"]
+                    ):
+                        st.session_state["chat_history"] = []
                     st.session_state["active_tag"] = clean_tag
                     st.session_state["use_demo"] = False
                 except InvalidTagError as exc:
@@ -641,8 +658,11 @@ def main() -> None:
     b_demo, b_note = st.columns([1.2, 3.8])
     with b_demo:
         if st.button("🎮 Try Demo", width="stretch"):
+            if not st.session_state["use_demo"] or st.session_state["active_tag"] != "DEMO":
+                st.session_state["chat_history"] = []
             st.session_state["use_demo"] = True
             st.session_state["active_tag"] = "DEMO"
+            st.rerun()
     with b_note:
         st.caption(f"Scorer: `{scorer_label}` · Live API lookups cached 5 min.")
 
@@ -737,18 +757,22 @@ def main() -> None:
     opt_cache: dict[tuple[Any, ...], OptimizationResult] = st.session_state["opt_cache"]
     if opt_key not in opt_cache:
         with st.spinner("Solving optimal 32-card-disjoint 4-deck lineup..."):
-            opt_cache[opt_key] = optimize_deck_sets(
-                candidates,
-                player,
-                playstyle,
-                config=OptimizerConfig(
-                    mode=mode,
-                    must_include_cards=frozenset(must_include_ids),
-                    excluded_cards=frozenset(excluded_ids),
-                    excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
-                    top_k=top_k,
+            _cache_set(
+                opt_cache,
+                opt_key,
+                optimize_deck_sets(
+                    candidates,
+                    player,
+                    playstyle,
+                    config=OptimizerConfig(
+                        mode=mode,
+                        must_include_cards=frozenset(must_include_ids),
+                        excluded_cards=frozenset(excluded_ids),
+                        excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
+                        top_k=top_k,
+                    ),
+                    synergy_scorer=scorer,
                 ),
-                synergy_scorer=scorer,
             )
     result = opt_cache[opt_key]
 
@@ -873,10 +897,17 @@ def main() -> None:
                         webhook_url = _get_secret_or_env("FEEDBACK_WEBHOOK_URL") or None
                         outcome = submit_feedback(fb, webhook_url=webhook_url)
                         if webhook_url and not outcome.posted_webhook:
-                            st.warning(
-                                f"Webhook delivery failed ({outcome.webhook_error}); "
-                                "feedback was saved locally instead."
-                            )
+                            if outcome.saved_local:
+                                st.session_state["fb_nonce"] = nonce + 1
+                                st.warning(
+                                    f"Webhook delivery failed ({outcome.webhook_error}); "
+                                    "feedback was saved locally instead."
+                                )
+                            else:
+                                st.warning(
+                                    f"Webhook delivery failed ({outcome.webhook_error}) "
+                                    "and local save also failed."
+                                )
                         elif outcome.posted_webhook or outcome.saved_local:
                             st.session_state["fb_nonce"] = nonce + 1
                             st.session_state["fb_toast"] = ("Thanks! Feedback saved.", "✅")
@@ -898,16 +929,20 @@ def main() -> None:
         roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
         if st.button("Compute Upgrade Roadmap (Top 5)", key="btn_compute_roadmap"):
             with st.spinner("Running counterfactual upgrade & Evo/Hero simulations..."):
-                roadmap_cache[roadmap_key] = compute_upgrade_roadmap(
-                    candidates,
-                    player,
-                    playstyle,
-                    mode=mode,
-                    synergy_scorer=scorer,
-                    top_n=5,
-                    must_include_cards=frozenset(must_include_ids),
-                    excluded_cards=frozenset(excluded_ids),
-                    excluded_archetypes=frozenset(excluded_archs),
+                _cache_set(
+                    roadmap_cache,
+                    roadmap_key,
+                    compute_upgrade_roadmap(
+                        candidates,
+                        player,
+                        playstyle,
+                        mode=mode,
+                        synergy_scorer=scorer,
+                        top_n=5,
+                        must_include_cards=frozenset(must_include_ids),
+                        excluded_cards=frozenset(excluded_ids),
+                        excluded_archetypes=frozenset(excluded_archs),
+                    ),
                 )
 
         roadmap = roadmap_cache.get(roadmap_key)
@@ -957,7 +992,7 @@ def main() -> None:
                 st.session_state["chat_history"].append(("user", cleaned_prompt))
                 with st.spinner("Thinking through constraints and optimizing..."):
                     agent = DeckCoachAgent(
-                        CoachTools(player, playstyle, meta_decks, synergy_scorer=scorer)
+                        CoachTools(player, playstyle, candidates, synergy_scorer=scorer)
                     )
                     response = agent.chat(cleaned_prompt, default_mode=mode)
                 reply_md = f"{response.reply}\n\n*Provider: `{response.provider_used}`*"
