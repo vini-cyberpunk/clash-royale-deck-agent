@@ -135,12 +135,16 @@ async def test_crawler_1hop_bfs_dedup_filtering_and_resume(tmp_path: Path) -> No
 
     with respx.mock(assert_all_called=True) as mock_router:
         mock_router.get(
-            "https://proxy.royaleapi.dev/v1/locations/global/rankings/players",
+            "https://proxy.royaleapi.dev/v1/locations/global/pathoflegend/players",
             params={"limit": "1"},
         ).mock(
             return_value=httpx.Response(
                 200,
-                json={"items": [{"tag": "#SEED1", "name": "S1", "rank": 1}]},
+                json={
+                    "items": [
+                        {"tag": "#SEED1", "name": "S1", "rank": 1, "eloRating": 3100}
+                    ]
+                },
             )
         )
         seed_route = mock_router.get(
@@ -184,12 +188,16 @@ async def test_crawler_1hop_bfs_dedup_filtering_and_resume(tmp_path: Path) -> No
     # Resume run must not re-fetch already visited #SEED1.
     with respx.mock(assert_all_called=True) as mock_router:
         mock_router.get(
-            "https://proxy.royaleapi.dev/v1/locations/global/rankings/players",
+            "https://proxy.royaleapi.dev/v1/locations/global/pathoflegend/players",
             params={"limit": "1"},
         ).mock(
             return_value=httpx.Response(
                 200,
-                json={"items": [{"tag": "#SEED1", "name": "S1", "rank": 1}]},
+                json={
+                    "items": [
+                        {"tag": "#SEED1", "name": "S1", "rank": 1, "eloRating": 3100}
+                    ]
+                },
             )
         )
         async with ClashRoyaleClient(settings) as client:
@@ -201,6 +209,29 @@ async def test_crawler_1hop_bfs_dedup_filtering_and_resume(tmp_path: Path) -> No
                 client=client,
             )
     assert len(resumed_df) == 2
+
+
+async def test_crawler_raises_when_no_seed_tags_returned(tmp_path: Path) -> None:
+    collect_mod = _load_script("collect_matches_empty_seeds_mod", "collect_matches.py")
+    settings = ClashRoyaleSettings(
+        _env_file=None,
+        api_token=SecretStr("synthetic-token"),
+        base_url="https://proxy.royaleapi.dev/v1",
+        max_retries=0,
+    )
+    with respx.mock(assert_all_called=True) as mock_router:
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/locations/global/pathoflegend/players",
+            params={"limit": "5"},
+        ).mock(return_value=httpx.Response(200, json={"items": []}))
+        async with ClashRoyaleClient(settings) as client:
+            with pytest.raises(ValueError, match="No seed player tags returned"):
+                await collect_mod.crawl_matches(
+                    output_path=tmp_path / "matches.parquet",
+                    state_path=tmp_path / "matches.state.json",
+                    seed_limit=5,
+                    client=client,
+                )
 
 
 def test_build_meta_corpus_aggregation_and_loader(tmp_path: Path) -> None:

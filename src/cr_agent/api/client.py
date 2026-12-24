@@ -404,6 +404,23 @@ class ClashRoyaleClient:
         )
         return LeaderboardPlayersResponse.model_validate(payload)
 
+    async def get_path_of_legend_rankings(
+        self,
+        location_id: str = "global",
+        limit: int = 200,
+    ) -> LeaderboardPlayersResponse:
+        """Fetch and validate Path of Legends player rankings for a location."""
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        loc = location_id.strip()
+        if not loc:
+            raise ValueError("location_id must not be empty")
+        payload = await self.request_json(
+            f"locations/{quote(loc, safe='')}/pathoflegend/players",
+            params={"limit": limit},
+        )
+        return LeaderboardPlayersResponse.model_validate(payload)
+
 
 __all__ = [
     "DEFAULT_BASE_URL",

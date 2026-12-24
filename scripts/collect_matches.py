@@ -170,13 +170,18 @@ async def _fetch_seed_tags(
         _add(tag)
 
     if not ordered:
-        rankings = await client.get_location_player_rankings(
+        rankings = await client.get_path_of_legend_rankings(
             location_id=location_id,
             limit=seed_limit,
         )
         for player in rankings.items:
             _add(player.tag)
 
+    if not ordered:
+        raise ValueError(
+            f"No seed player tags returned from Path of Legends rankings "
+            f"(location_id={location_id!r}, limit={seed_limit})."
+        )
     return ordered
 
 
@@ -294,17 +299,21 @@ def main(
     ] = 50,
 ) -> None:
     """Crawl competitive 1v1 matches via 1-hop BFS and save deduplicated Parquet."""
-    df = asyncio.run(
-        crawl_matches(
-            output_path=output,
-            seed_tags=list(seed_tag) if seed_tag else None,
-            location_id=location_id,
-            seed_limit=seed_limit,
-            max_players=max_players,
-            concurrency=concurrency,
-            checkpoint_every=checkpoint_every,
+    try:
+        df = asyncio.run(
+            crawl_matches(
+                output_path=output,
+                seed_tags=list(seed_tag) if seed_tag else None,
+                location_id=location_id,
+                seed_limit=seed_limit,
+                max_players=max_players,
+                concurrency=concurrency,
+                checkpoint_every=checkpoint_every,
+            )
         )
-    )
+    except (ClashRoyaleAPIError, ValueError) as exc:
+        typer.echo(f"Error crawling matches: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     equal_count = int((df["pool"] == "equal_level").sum()) if not df.empty else 0
     unequal_count = int((df["pool"] == "unequal_level").sum()) if not df.empty else 0
     typer.echo(

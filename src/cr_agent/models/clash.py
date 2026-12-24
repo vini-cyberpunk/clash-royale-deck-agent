@@ -371,6 +371,7 @@ class LeaderboardPlayer(ClashBaseModel):
     rank: int = Field(ge=1)
     score: int | None = None
     trophies: int | None = None
+    elo_rating: int | None = Field(default=None, alias="eloRating")
     exp_level: int | None = Field(default=None, alias="expLevel", ge=1)
     clan: ClanSummary | None = None
 

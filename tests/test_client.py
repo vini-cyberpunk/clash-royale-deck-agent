@@ -138,6 +138,38 @@ async def test_get_location_player_rankings(api_settings: ClashRoyaleSettings) -
     assert rankings.items[0].tag == "#2PP"
 
 
+async def test_get_path_of_legend_rankings(api_settings: ClashRoyaleSettings) -> None:
+    payload = {
+        "items": [
+            {
+                "tag": "#2PP",
+                "name": "RankedOne",
+                "rank": 1,
+                "eloRating": 3150,
+                "expLevel": 65,
+            }
+        ]
+    }
+    with respx.mock(assert_all_called=True) as mock_router:
+        route = mock_router.get(
+            "https://proxy.royaleapi.dev/v1/locations/global/pathoflegend/players",
+            params={"limit": "25"},
+        ).mock(return_value=httpx.Response(200, json=payload))
+        async with ClashRoyaleClient(api_settings) as client:
+            rankings = await client.get_path_of_legend_rankings("global", limit=25)
+
+    assert route.call_count == 1
+    assert len(rankings.items) == 1
+    assert rankings.items[0].tag == "#2PP"
+    assert rankings.items[0].elo_rating == 3150
+
+    async with ClashRoyaleClient(api_settings) as client:
+        with pytest.raises(ValueError, match="limit must be >= 1"):
+            await client.get_path_of_legend_rankings("global", limit=0)
+        with pytest.raises(ValueError, match="location_id must not be empty"):
+            await client.get_path_of_legend_rankings("   ", limit=10)
+
+
 async def test_retry_backoff_on_429_and_5xx_then_success(
     api_settings: ClashRoyaleSettings,
     sample_cards_payload: dict[str, Any],
