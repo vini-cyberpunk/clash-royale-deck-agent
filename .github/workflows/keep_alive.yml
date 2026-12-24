@@ -1,0 +1,69 @@
+name: Streamlit Keep-Alive
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and Chromium
+        run: |
+          python -m pip install --upgrade pip playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Wake Streamlit app if sleeping
+        env:
+          APP_URL: "https://clash-royale-deck-agent-loyrmrtcsijxet7frsjpqh.streamlit.app/"
+        run: |
+          python - <<'EOF'
+          import os
+          import sys
+          import time
+          from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+          url = os.environ["APP_URL"]
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              try:
+                  response = page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                  if response is None or response.status >= 400:
+                      status = response.status if response is not None else "no response"
+                      print(f"ERROR: {url} returned HTTP {status}", file=sys.stderr)
+                      sys.exit(1)
+                  print(f"Loaded {url} (HTTP {response.status})")
+
+                  # Give the page a moment to render either the wake prompt or the app iframe.
+                  page.wait_for_timeout(5_000)
+
+                  wake_button = page.get_by_role("button", name="Yes, get this app back up!")
+                  if wake_button.count() > 0 and wake_button.first.is_visible():
+                      print("App is sleeping; clicking wake button...")
+                      wake_button.first.click()
+                      page.wait_for_timeout(15_000)
+
+                  # Wait for the Streamlit app iframe to attach and connect its WebSocket.
+                  try:
+                      iframe_el = page.wait_for_selector("iframe", timeout=45_000)
+                      if iframe_el is not None:
+                          frame = iframe_el.content_frame()
+                          if frame is not None:
+                              frame.wait_for_load_state("domcontentloaded", timeout=30_000)
+                      print("Streamlit iframe connected.")
+                  except PlaywrightTimeoutError:
+                      print("No iframe selector detected within timeout; checking main page.")
+
+                  # Keep session open so Streamlit registers an active WebSocket connection.
+                  time.sleep(10)
+                  print(f"Keep-alive complete. Final URL: {page.url}")
+              finally:
+                  browser.close()
+          EOF
