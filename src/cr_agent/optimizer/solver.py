@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -74,14 +75,66 @@ class OptimizationResult(BaseModel):
     rejected_decks: dict[str, FeasibilityResult] = Field(default_factory=dict)
 
 
+def order_deck_slots(
+    card_ids: Sequence[int],
+    active_evolutions: Sequence[int] = (),
+    active_heroes: Sequence[int] = (),
+) -> tuple[int, ...]:
+    """Order 8 unique card IDs for Clash Royale copy links.
+
+    Placement matches in-game import slots:
+    - Slots 1-2 (indices 0-1): up to 2 ``active_evolutions`` (preserving order).
+    - Slots 3-4 (indices 2-3): up to 2 ``active_heroes`` not already in slots 1-2.
+    - Slots 5-8: remaining cards (filling unused Evo/Hero slots first so Heroes
+      always land at indices 2-3 even when fewer than 2 Evolutions are active).
+    """
+    if len(card_ids) != 8 or len(set(card_ids)) != 8:
+        raise ValueError(f"Expected 8 unique card IDs for copy URL, got {len(card_ids)}")
+
+    card_set = set(card_ids)
+    evo_slots: list[int] = []
+    for cid in active_evolutions:
+        if cid in card_set and cid not in evo_slots:
+            evo_slots.append(cid)
+            if len(evo_slots) == 2:
+                break
+
+    placed_evos = set(evo_slots)
+    hero_slots: list[int] = []
+    for cid in active_heroes:
+        if cid in card_set and cid not in placed_evos and cid not in hero_slots:
+            hero_slots.append(cid)
+            if len(hero_slots) == 2:
+                break
+
+    reserved = placed_evos | set(hero_slots)
+    remaining = [cid for cid in card_ids if cid not in reserved]
+
+    ordered: list[int] = []
+    ordered.extend(evo_slots)
+    # Pad Evo slots (indices 0..1) if Heroes exist so Heroes always land at slots 3-4.
+    if hero_slots:
+        while len(ordered) < 2 and remaining:
+            ordered.append(remaining.pop(0))
+        ordered.extend(hero_slots)
+    ordered.extend(remaining)
+    return tuple(ordered)
+
+
 def build_deck_copy_url(
     card_ids: Sequence[int],
     tower_troop_id: int | None = None,
+    *,
+    active_evolutions: Sequence[int] = (),
+    active_heroes: Sequence[int] = (),
 ) -> str:
-    """Generate a Clash Royale deep-link URL to import an 8-card deck in-game."""
-    if len(card_ids) != 8 or len(set(card_ids)) != 8:
-        raise ValueError(f"Expected 8 unique card IDs for copy URL, got {len(card_ids)}")
-    deck_param = ";".join(str(cid) for cid in card_ids)
+    """Generate a Clash Royale deep-link URL with Evolutions in 1-2 and Heroes in 3-4."""
+    ordered = order_deck_slots(
+        card_ids,
+        active_evolutions=active_evolutions,
+        active_heroes=active_heroes,
+    )
+    deck_param = ";".join(str(cid) for cid in ordered)
     url = f"{_DEFAULT_COPY_URL_BASE}?deck={deck_param}&l=Royals"
     if tower_troop_id is not None:
         url = f"{url}&tt={tower_troop_id}"
@@ -209,7 +262,7 @@ def solve_from_breakdowns(
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = cfg.max_time_seconds
-    solver.parameters.num_search_workers = 8
+    solver.parameters.num_search_workers = min(4, os.cpu_count() or 2)
 
     solutions: list[OptimizedDeckSet] = []
     final_status = "UNKNOWN"
@@ -232,7 +285,12 @@ def solve_from_breakdowns(
         )
         unique_cards = {cid for deck in chosen_decks for cid in deck.card_ids}
         copy_urls = {
-            deck.deck_id: build_deck_copy_url(deck.card_ids, deck.tower_troop_id)
+            deck.deck_id: build_deck_copy_url(
+                deck.card_ids,
+                deck.tower_troop_id,
+                active_evolutions=deck.active_evolutions,
+                active_heroes=deck.active_heroes,
+            )
             for deck in chosen_decks
         }
         solutions.append(
@@ -292,5 +350,6 @@ __all__ = [
     "build_deck_copy_url",
     "load_seed_meta_decks",
     "optimize_deck_sets",
+    "order_deck_slots",
     "solve_from_breakdowns",
 ]

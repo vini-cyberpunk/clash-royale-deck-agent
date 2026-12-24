@@ -237,6 +237,8 @@ def compute_upgrade_roadmap(
         new_sol = sols[0]
         new_q = new_sol.set_score.total_score
         delta = new_q - baseline_q_set
+        if delta <= 0.0:
+            continue
         affected = tuple(d.name for d in new_sol.decks if cid in d.card_ids)
         card_rois.append(
             CardUpgradeROI(
@@ -293,6 +295,8 @@ def compute_upgrade_roadmap(
         new_sol = sols[0]
         new_q = new_sol.set_score.total_score
         delta = new_q - baseline_q_set
+        if delta <= 0.0:
+            continue
         affected = tuple(
             d.name
             for d in new_sol.decks

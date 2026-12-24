@@ -19,6 +19,7 @@ from cr_agent.optimizer.solver import (
     build_deck_copy_url,
     load_seed_meta_decks,
     optimize_deck_sets,
+    order_deck_slots,
     solve_from_breakdowns,
 )
 
@@ -37,5 +38,6 @@ __all__ = [
     "generate_safe_one_card_variants",
     "load_seed_meta_decks",
     "optimize_deck_sets",
+    "order_deck_slots",
     "solve_from_breakdowns",
 ]

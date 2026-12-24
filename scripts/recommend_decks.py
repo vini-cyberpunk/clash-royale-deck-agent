@@ -19,6 +19,7 @@ from cr_agent.optimizer.solver import (
     OptimizerConfig,
     load_seed_meta_decks,
     optimize_deck_sets,
+    order_deck_slots,
 )
 from cr_agent.profiler.playstyle import profile_playstyle
 from cr_agent.scoring.evaluator import (
@@ -188,8 +189,13 @@ def format_recommendation(
             f"diversity={s.archetype_diversity:.2f}, unique_cards={sol.unique_card_count}) ==="
         )
         for idx, deck in enumerate(sol.decks, start=1):
+            ordered_ids = order_deck_slots(
+                deck.card_ids,
+                active_evolutions=deck.active_evolutions,
+                active_heroes=deck.active_heroes,
+            )
             card_names = ", ".join(
-                _format_card_label(cid, deck, player_levels) for cid in deck.card_ids
+                _format_card_label(cid, deck, player_levels) for cid in ordered_ids
             )
             tower_name = TOWER_TROOP_NAMES.get(
                 deck.tower_troop_id, f"Tower ({deck.tower_troop_id})"
