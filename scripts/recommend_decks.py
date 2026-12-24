@@ -11,6 +11,7 @@ import pandas as pd
 import typer
 
 from cr_agent.domain.cards import TOWER_TROOP_NAMES, get_card_metadata
+from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, PlayerProfile
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
@@ -20,7 +21,12 @@ from cr_agent.optimizer.solver import (
     optimize_deck_sets,
 )
 from cr_agent.profiler.playstyle import profile_playstyle
-from cr_agent.scoring.evaluator import MetaDeck, ScoringMode
+from cr_agent.scoring.evaluator import (
+    DeckScoreBreakdown,
+    MetaDeck,
+    ScoringMode,
+    SynergyScorer,
+)
 
 app = typer.Typer(
     add_completion=False,
@@ -30,6 +36,8 @@ app = typer.Typer(
 _DEFAULT_PLAYER_JSON = Path("tests/fixtures/player.json")
 _DEFAULT_BATTLELOG_JSON = Path("tests/fixtures/battlelog.json")
 _DEFAULT_META_DECKS = Path("data/meta_decks.parquet")
+_DEFAULT_SYNERGY_MODEL = Path("models/synergy_lgbm.joblib")
+_DEFAULT_VALIDITY_GATE = Path("models/validity_gate.joblib")
 
 
 def load_meta_decks(path: Path) -> list[MetaDeck]:
@@ -64,6 +72,25 @@ def load_meta_decks(path: Path) -> list[MetaDeck]:
     return decks
 
 
+def _resolve_synergy_scorer(
+    synergy_model_path: Path | None,
+    validity_gate_path: Path | None,
+) -> tuple[SynergyScorer | None, str]:
+    if synergy_model_path is None or validity_gate_path is None:
+        return None, "Using DefaultSynergyScorer (no ML model paths supplied)."
+    if synergy_model_path.exists() and validity_gate_path.exists():
+        scorer = HybridSynergyScorer.from_paths(synergy_model_path, validity_gate_path)
+        return (
+            scorer,
+            f"Using HybridSynergyScorer ({synergy_model_path} + {validity_gate_path}).",
+        )
+    missing = [str(p) for p in (synergy_model_path, validity_gate_path) if not p.exists()]
+    return (
+        None,
+        f"Using DefaultSynergyScorer fallback (missing: {', '.join(missing)}).",
+    )
+
+
 def recommend_for_player(
     player_json: Path,
     battlelog_json: Path,
@@ -73,7 +100,9 @@ def recommend_for_player(
     expand_variants: bool = False,
     top_k: int = 1,
     max_per_archetype: int = 2,
-) -> OptimizationResult:
+    synergy_model_path: Path | None = _DEFAULT_SYNERGY_MODEL,
+    validity_gate_path: Path | None = _DEFAULT_VALIDITY_GATE,
+) -> tuple[OptimizationResult, PlayerProfile, str]:
     """Profile player, optionally expand safe 1-card variants, and solve 4-deck sets."""
     player = PlayerProfile.model_validate(
         json.loads(player_json.read_text(encoding="utf-8"))
@@ -90,7 +119,11 @@ def recommend_for_player(
             target_level=playstyle.target_level,
         )
 
-    return optimize_deck_sets(
+    synergy_scorer, scorer_note = _resolve_synergy_scorer(
+        synergy_model_path,
+        validity_gate_path,
+    )
+    result = optimize_deck_sets(
         decks,
         player,
         playstyle,
@@ -99,11 +132,49 @@ def recommend_for_player(
             top_k=top_k,
             max_per_archetype=max_per_archetype,
         ),
+        synergy_scorer=synergy_scorer,
     )
+    return result, player, scorer_note
 
 
-def format_recommendation(result: OptimizationResult) -> str:
+def _format_card_label(
+    card_id: int,
+    deck: DeckScoreBreakdown,
+    player_levels: dict[int, int],
+) -> str:
+    name = get_card_metadata(card_id).name
+    tags: list[str] = []
+    if card_id in player_levels:
+        tags.append(f"Lv{player_levels[card_id]}")
+    forms: list[str] = []
+    if card_id in deck.active_evolutions:
+        forms.append("EVO")
+    if card_id in deck.active_heroes:
+        forms.append("HERO")
+    if forms:
+        tags.append("+".join(forms))
+    return f"{name} ({', '.join(tags)})" if tags else name
+
+
+def format_recommendation(
+    result: OptimizationResult,
+    profile: PlayerProfile | None = None,
+) -> str:
     """Format an ``OptimizationResult`` into a clean human-readable summary."""
+    player_levels: dict[int, int] = {}
+    tower_levels: dict[int, int] = {}
+    if profile is not None:
+        player_levels = {
+            card.id: card.normalized_level
+            for card in profile.cards
+            if card.normalized_level is not None
+        }
+        tower_levels = {
+            troop.id: troop.normalized_level
+            for troop in profile.support_cards
+            if troop.normalized_level is not None
+        }
+
     lines: list[str] = [
         f"Solver status: {result.status} "
         f"(candidates={result.candidate_count}, feasible={result.feasible_count}, "
@@ -117,10 +188,14 @@ def format_recommendation(result: OptimizationResult) -> str:
             f"diversity={s.archetype_diversity:.2f}, unique_cards={sol.unique_card_count}) ==="
         )
         for idx, deck in enumerate(sol.decks, start=1):
-            card_names = ", ".join(get_card_metadata(cid).name for cid in deck.card_ids)
+            card_names = ", ".join(
+                _format_card_label(cid, deck, player_levels) for cid in deck.card_ids
+            )
             tower_name = TOWER_TROOP_NAMES.get(
                 deck.tower_troop_id, f"Tower ({deck.tower_troop_id})"
             )
+            if deck.tower_troop_id in tower_levels:
+                tower_name = f"{tower_name} (Lv{tower_levels[deck.tower_troop_id]})"
             sub_tag = " [substituted]" if deck.is_substituted else ""
             lines.append(
                 f"  Deck {idx}: {deck.name} [{deck.archetype.value}]{sub_tag} "
@@ -169,6 +244,20 @@ def main(
         int,
         typer.Option("--top-k", min=1, help="Number of distinct 4-deck sets to return."),
     ] = 1,
+    synergy_model: Annotated[
+        Path,
+        typer.Option(
+            "--synergy-model",
+            help="Optional LightGBM synergy model (.joblib) for HybridSynergyScorer.",
+        ),
+    ] = _DEFAULT_SYNERGY_MODEL,
+    validity_gate: Annotated[
+        Path,
+        typer.Option(
+            "--validity-gate",
+            help="Optional DeckValidityGate (.joblib) for HybridSynergyScorer.",
+        ),
+    ] = _DEFAULT_VALIDITY_GATE,
 ) -> None:
     """Print Top-K optimal 32-card-disjoint 4-deck recommendations."""
     for required_path in (player_json, battlelog_json, meta_decks):
@@ -176,15 +265,18 @@ def main(
             typer.echo(f"Input file not found: {required_path}", err=True)
             raise typer.Exit(code=1)
 
-    result = recommend_for_player(
+    result, player, scorer_note = recommend_for_player(
         player_json,
         battlelog_json,
         meta_decks,
         mode=mode,
         expand_variants=expand_variants,
         top_k=top_k,
+        synergy_model_path=synergy_model,
+        validity_gate_path=validity_gate,
     )
-    typer.echo(format_recommendation(result))
+    typer.echo(scorer_note)
+    typer.echo(format_recommendation(result, profile=player))
     if not result.solutions:
         raise typer.Exit(code=1)
 
