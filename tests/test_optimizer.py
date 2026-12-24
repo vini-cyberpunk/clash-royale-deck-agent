@@ -16,6 +16,7 @@ from cr_agent.optimizer import (
     build_deck_copy_url,
     load_seed_meta_decks,
     optimize_deck_sets,
+    order_deck_slots,
     solve_from_breakdowns,
 )
 from cr_agent.profiler import profile_playstyle
@@ -131,6 +132,32 @@ def test_build_deck_copy_url_format_and_validation() -> None:
         build_deck_copy_url(ids[:7])
     with pytest.raises(ValueError, match="8 unique card IDs"):
         build_deck_copy_url([*ids[:7], ids[0]])
+
+
+def test_order_deck_slots_places_evos_1_2_and_heroes_3_4() -> None:
+    ids = [10, 20, 30, 40, 50, 60, 70, 80]
+
+    # 2 Evos + 2 Heroes
+    ordered_full = order_deck_slots(ids, active_evolutions=[70, 30], active_heroes=[80, 20])
+    assert ordered_full[:2] == (70, 30)
+    assert ordered_full[2:4] == (80, 20)
+    assert ordered_full[4:] == (10, 40, 50, 60)
+
+    # 1 Evo + 1 Hero -> filler placed in slot 2 so Hero lands in slot 3 (index 2)!
+    ordered_partial = order_deck_slots(ids, active_evolutions=[60], active_heroes=[80])
+    assert ordered_partial[0] == 60
+    assert ordered_partial[1] == 10
+    assert ordered_partial[2] == 80
+    assert set(ordered_partial) == set(ids)
+
+    # Card with both Evo+Hero placed once in Evo slot (not duplicated in Hero slot)
+    ordered_overlap = order_deck_slots(ids, active_evolutions=[50], active_heroes=[50, 70])
+    assert ordered_overlap[0] == 50
+    assert ordered_overlap[2] == 70
+    assert len(set(ordered_overlap)) == 8
+
+    url = build_deck_copy_url(ids, 159000000, active_evolutions=[70, 30], active_heroes=[80, 20])
+    assert "?deck=70;30;80;20;10;40;50;60&l=Royals&tt=159000000" in url
 
 
 def test_end_to_end_real_fixtures_and_constraints() -> None:

@@ -44,6 +44,20 @@ def test_parse_constraints_longest_card_match_and_intents() -> None:
     assert intent.wants_roadmap is True
     assert intent.top_k == 2
 
+    # Multi-card ban ("ban giant and hog") bans BOTH Giant and Hog Rider.
+    multi = parse_constraints_from_message("ban giant and hog, show decks with evo knight")
+    assert 26000003 in multi.excluded_cards  # Giant
+    assert 26000021 in multi.excluded_cards  # Hog Rider
+    assert 26000000 in multi.must_include_cards or multi.wants_roadmap is False
+    # Bare "evo" must NOT trigger full upgrade roadmap computation.
+    assert multi.wants_roadmap is False
+
+    # Multi-archetype ban ("ban siege and graveyard") bans BOTH archetypes.
+    multi_arch = parse_constraints_from_message("ban siege and graveyard, which evo next?")
+    assert DeckArchetype.SIEGE in multi_arch.excluded_archetypes
+    assert DeckArchetype.GRAVEYARD in multi_arch.excluded_archetypes
+    assert multi_arch.wants_roadmap is True
+
 
 def test_coach_agent_offline_deterministic_mode() -> None:
     agent = DeckCoachAgent(_make_tools(), force_offline=True)
