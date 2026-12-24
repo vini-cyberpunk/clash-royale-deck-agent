@@ -14,6 +14,12 @@ from cr_agent.ml.features import (
     temporal_train_val_split,
 )
 from cr_agent.ml.level_calibrator import LevelCalibratorModel
+from cr_agent.ml.matchups import (
+    ArchetypeMatchup,
+    MatchupReport,
+    analyze_lineup_coverage,
+    compute_archetype_matchups,
+)
 from cr_agent.ml.synergy_lgbm import LightGBMSynergyScorer, SynergyLightGBMModel
 from cr_agent.ml.validity_gate import (
     VALIDITY_FEATURE_NAMES,
@@ -28,17 +34,21 @@ __all__ = [
     "LEVEL_DIFF_FEATURE_NAMES",
     "TOWER_TROOP_IDS_VOCAB",
     "VALIDITY_FEATURE_NAMES",
+    "ArchetypeMatchup",
     "DeckValidityGate",
     "HybridSynergyScorer",
     "LevelCalibratorModel",
     "LightGBMSynergyScorer",
+    "MatchupReport",
     "PairwiseCooccurrenceStats",
     "PairwiseSynergyStats",
     "SynergyLightGBMModel",
+    "analyze_lineup_coverage",
     "build_anti_bullshit_benchmark",
     "build_deck_feature_vector",
     "build_matchup_features",
     "build_validity_feature_vector",
+    "compute_archetype_matchups",
     "compute_classification_metrics",
     "compute_ece",
     "compute_level_diff_features",

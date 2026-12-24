@@ -23,6 +23,7 @@ from cr_agent.domain.cards import (
     deck_average_elixir,
     get_card_metadata,
 )
+from cr_agent.domain.synergy import four_card_cycle_cost as _four_card_cycle_cost
 
 Float32Array = npt.NDArray[np.float32]
 Float64Array = npt.NDArray[np.float64]
@@ -128,21 +129,6 @@ class PairwiseSynergyStats:
             for c1, c2 in itertools.combinations(sorted_ids, 2)
         ]
         return (sum(vals) / len(vals), min(vals), max(vals))
-
-
-def _four_card_cycle_cost(card_ids: Sequence[int]) -> float:
-    costs = sorted(
-        float(cost)
-        for cid in card_ids
-        if (cost := get_card_metadata(int(cid)).elixir_cost) is not None
-    )
-    if not costs:
-        return 14.0
-    cheapest = costs[:4]
-    if len(cheapest) < 4:
-        mean_cost = sum(cheapest) / len(cheapest)
-        return sum(cheapest) + mean_cost * (4 - len(cheapest))
-    return sum(cheapest)
 
 
 def build_deck_feature_vector(

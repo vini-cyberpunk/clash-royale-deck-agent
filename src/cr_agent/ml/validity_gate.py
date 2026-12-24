@@ -21,7 +21,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from cr_agent.domain.cards import CARD_REGISTRY, CardRole, deck_average_elixir, get_card_metadata
-from cr_agent.ml.features import Float32Array, Float64Array, _four_card_cycle_cost
+from cr_agent.domain.synergy import four_card_cycle_cost as _four_card_cycle_cost
+from cr_agent.ml.features import Float32Array, Float64Array
 from cr_agent.ml.synergy_lgbm import SynergyLightGBMModel
 from cr_agent.scoring.evaluator import MetaDeck
 
