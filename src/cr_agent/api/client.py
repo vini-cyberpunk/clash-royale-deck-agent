@@ -387,6 +387,23 @@ class ClashRoyaleClient:
         )
         return LeaderboardPlayersResponse.model_validate(payload)
 
+    async def get_location_player_rankings(
+        self,
+        location_id: str | int = "global",
+        limit: int = 200,
+    ) -> LeaderboardPlayersResponse:
+        """Fetch and validate player rankings for a location (default ``global``)."""
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        loc = str(location_id).strip()
+        if not loc:
+            raise ValueError("location_id must not be empty")
+        payload = await self.request_json(
+            f"locations/{quote(loc, safe='')}/rankings/players",
+            params={"limit": limit},
+        )
+        return LeaderboardPlayersResponse.model_validate(payload)
+
 
 __all__ = [
     "DEFAULT_BASE_URL",

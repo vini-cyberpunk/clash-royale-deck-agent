@@ -1,0 +1,134 @@
+"""Controlled role-equivalent 1-card safe substitution candidate generator."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+from cr_agent.domain.cards import get_card_metadata, get_safe_substitutes
+from cr_agent.models.clash import PlayerProfile
+from cr_agent.profiler.playstyle import compute_target_level
+from cr_agent.scoring.evaluator import MetaDeck, check_deck_feasibility
+
+
+def generate_safe_one_card_variants(
+    deck: MetaDeck,
+    profile: PlayerProfile,
+    *,
+    max_deficit: float = 1.0,
+    max_variants_per_deck: int = 8,
+    target_level: float | None = None,
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> list[MetaDeck]:
+    """Generate legal, role-equivalent 1-card substitutions for under-leveled slots.
+
+    For every card in ``deck`` that is unowned or trails ``target_level`` by at
+    least ``max_deficit``, substitutes higher-level cards from the same curated
+    substitution group and validates each variant through ``check_deck_feasibility``.
+    """
+    if max_variants_per_deck < 1:
+        return []
+
+    target = target_level if target_level is not None else compute_target_level(profile)
+    owned_by_id = {
+        card.id: card for card in profile.cards if card.normalized_level is not None
+    }
+    deck_card_set = set(deck.card_ids)
+
+    candidates: list[tuple[float, int, int, MetaDeck]] = []
+    for slot_idx, old_id in enumerate(deck.card_ids):
+        owned_old = owned_by_id.get(old_id)
+        old_level = float(owned_old.normalized_level) if (
+            owned_old is not None and owned_old.normalized_level is not None
+        ) else None
+
+        if old_level is not None and (target - old_level) < max_deficit:
+            continue
+
+        old_meta = get_card_metadata(old_id)
+        for new_id in sorted(get_safe_substitutes(old_id)):
+            if new_id in deck_card_set:
+                continue
+            owned_new = owned_by_id.get(new_id)
+            if owned_new is None or owned_new.normalized_level is None:
+                continue
+            new_level = float(owned_new.normalized_level)
+            if old_level is not None and new_level <= old_level:
+                continue
+
+            swapped_cards = list(deck.card_ids)
+            swapped_cards[slot_idx] = new_id
+            new_meta = get_card_metadata(new_id)
+            req_evos = tuple(cid for cid in deck.required_evo_card_ids if cid != old_id)
+            req_heroes = tuple(cid for cid in deck.required_hero_card_ids if cid != old_id)
+            variant = MetaDeck(
+                deck_id=f"{deck.deck_id}__swap_{old_id}_{new_id}",
+                name=f"{deck.name} ({new_meta.name} for {old_meta.name})",
+                card_ids=tuple(swapped_cards),
+                tower_troop_id=deck.tower_troop_id,
+                wins=deck.wins,
+                matches=deck.matches,
+                archetype=None,
+                is_substituted=True,
+                substitutions_count=deck.substitutions_count + 1,
+                required_evo_card_ids=req_evos,
+                required_hero_card_ids=req_heroes,
+            )
+            if not check_deck_feasibility(
+                variant, profile, elixir_overrides=elixir_overrides
+            ).feasible:
+                continue
+
+            level_gain = new_level if old_level is None else (new_level - old_level)
+            # Prioritize unowned replacements and largest level gains deterministically.
+            candidates.append((level_gain, 1 if old_level is None else 0, -new_id, variant))
+
+    candidates.sort(key=lambda item: (item[1], item[0], item[2]), reverse=True)
+    seen_card_sets: set[frozenset[int]] = set()
+    results: list[MetaDeck] = []
+    for _, _, _, variant in candidates:
+        key = frozenset(variant.card_ids)
+        if key in seen_card_sets:
+            continue
+        seen_card_sets.add(key)
+        results.append(variant)
+        if len(results) >= max_variants_per_deck:
+            break
+    return results
+
+
+def expand_corpus_with_safe_variants(
+    decks: Sequence[MetaDeck],
+    profile: PlayerProfile,
+    *,
+    max_deficit: float = 1.0,
+    max_variants_per_deck: int = 4,
+    target_level: float | None = None,
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> list[MetaDeck]:
+    """Return base ``decks`` plus deduplicated safe 1-card substituted variants."""
+    target = target_level if target_level is not None else compute_target_level(profile)
+    combined: list[MetaDeck] = list(decks)
+    seen: set[tuple[frozenset[int], int]] = {
+        (frozenset(d.card_ids), d.tower_troop_id) for d in decks
+    }
+    for deck in decks:
+        for variant in generate_safe_one_card_variants(
+            deck,
+            profile,
+            max_deficit=max_deficit,
+            max_variants_per_deck=max_variants_per_deck,
+            target_level=target,
+            elixir_overrides=elixir_overrides,
+        ):
+            key = (frozenset(variant.card_ids), variant.tower_troop_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            combined.append(variant)
+    return combined
+
+
+__all__ = [
+    "expand_corpus_with_safe_variants",
+    "generate_safe_one_card_variants",
+]

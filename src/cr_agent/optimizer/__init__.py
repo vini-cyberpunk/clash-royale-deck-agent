@@ -1,5 +1,9 @@
 """OR-Tools CP-SAT 4-unique-deck (32-card disjoint) optimizer."""
 
+from cr_agent.optimizer.candidates import (
+    expand_corpus_with_safe_variants,
+    generate_safe_one_card_variants,
+)
 from cr_agent.optimizer.solver import (
     DEFAULT_SEED_CORPUS_PATH,
     OptimizationResult,
@@ -17,6 +21,8 @@ __all__ = [
     "OptimizedDeckSet",
     "OptimizerConfig",
     "build_deck_copy_url",
+    "expand_corpus_with_safe_variants",
+    "generate_safe_one_card_variants",
     "load_seed_meta_decks",
     "optimize_deck_sets",
     "solve_from_breakdowns",
