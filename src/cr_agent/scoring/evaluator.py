@@ -15,6 +15,12 @@ from cr_agent.domain.cards import (
     deck_average_elixir,
     get_card_metadata,
 )
+from cr_agent.domain.interactions import (
+    BREAKPOINT_DECAY_RATE,
+    BreakpointReport,
+    analyze_deck_breakpoints,
+)
+from cr_agent.domain.synergy import SynergyReport, analyze_deck_synergy
 from cr_agent.models.clash import CardRarity, PlayerCard, PlayerProfile, TowerTroop
 from cr_agent.profiler.playstyle import MIN_STD_ELIXIR, PlayerPlaystyle
 
@@ -177,6 +183,8 @@ class DeckScoreBreakdown(BaseModel):
     missing_evolutions: tuple[int, ...] = ()
     missing_heroes: tuple[int, ...] = ()
     is_substituted: bool = False
+    breakpoint_report: BreakpointReport | None = None
+    synergy_report: SynergyReport | None = None
 
 
 class DeckSetScore(BaseModel):
@@ -425,15 +433,17 @@ def evaluate_deck(
         else smoothed_wr
     )
 
-    # L(d, P): Role-weighted convex level deficit decay.
+    # L(d, P): Role-weighted convex level deficit decay + fatal breakpoint decay.
     total_sensitivity = 0.0
     weighted_deficit_sum = 0.0
     level_deficits: dict[int, float] = {}
+    player_card_levels: dict[int, int] = {}
     for card_id in deck.card_ids:
         owned = cards_by_id[card_id]
         norm_level = owned.normalized_level
         if norm_level is None:
             raise ValueError(f"Card {card_id} missing normalized level")
+        player_card_levels[card_id] = norm_level
         sensitivity = get_card_metadata(card_id).level_sensitivity
         delta = max(0.0, playstyle.target_level - float(norm_level))
         if delta > 0.0:
@@ -443,6 +453,17 @@ def evaluate_deck(
 
     weighted_deficit = weighted_deficit_sum / total_sensitivity if total_sensitivity > 0.0 else 0.0
     level_score = math.exp(-level_decay_lambda * weighted_deficit)
+    breakpoint_report = analyze_deck_breakpoints(
+        deck.card_ids,
+        player_card_levels,
+        playstyle.target_level,
+    )
+    if (
+        mode is not ScoringMode.LEVEL_CAPPED
+        and weights.level > 0.0
+        and breakpoint_report.total_penalty > 0.0
+    ):
+        level_score *= math.exp(-BREAKPOINT_DECAY_RATE * breakpoint_report.total_penalty)
 
     # E(d, P): 0.70 * evo/hero match ratio + 0.30 * tower troop level readiness.
     deck_card_set = set(deck.card_ids)
@@ -487,8 +508,20 @@ def evaluate_deck(
     comfort_overlap = len(deck_card_set & playstyle.comfort_card_ids) / 8.0
     affinity_score = 0.50 * archetype_sim + 0.30 * elixir_fit + 0.20 * comfort_overlap
 
-    # S(d): Pluggable synergy score.
-    synergy_score = max(0.0, min(1.0, scorer.score(deck)))
+    # S(d): Blend domain synergy graph with pluggable scorer while preserving zero-gate.
+    synergy_report = analyze_deck_synergy(
+        deck.card_ids,
+        archetype,
+        is_substituted=deck.is_substituted or deck.substitutions_count > 0,
+    )
+    raw_synergy = max(0.0, min(1.0, scorer.score(deck)))
+    if isinstance(scorer, DefaultSynergyScorer):
+        synergy_score = 0.50 * raw_synergy + 0.50 * synergy_report.domain_synergy_score
+    elif raw_synergy < 0.05:
+        synergy_score = raw_synergy
+    else:
+        synergy_score = 0.75 * raw_synergy + 0.25 * synergy_report.domain_synergy_score
+    synergy_score = max(0.0, min(1.0, synergy_score))
 
     total_score = 100.0 * (
         weights.meta * meta_score
@@ -520,6 +553,8 @@ def evaluate_deck(
         missing_evolutions=missing_evos,
         missing_heroes=missing_heroes,
         is_substituted=deck.is_substituted,
+        breakpoint_report=breakpoint_report,
+        synergy_report=synergy_report,
     )
 
 
