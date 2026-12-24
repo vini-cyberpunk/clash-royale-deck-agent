@@ -64,6 +64,7 @@ class OptimizerConfig(BaseModel):
     excluded_cards: frozenset[int] = frozenset()
     excluded_archetypes: frozenset[DeckArchetype] = frozenset()
     mode: ScoringMode | WeightPreset = ScoringMode.BALANCED
+    personalization_strength: float = Field(default=0.0, ge=0.0, le=1.0)
     top_k: int = Field(default=1, ge=1)
     max_candidates: int = Field(default=300, ge=1)
     max_time_seconds: float = Field(default=10.0, gt=0.0)
@@ -422,6 +423,7 @@ def optimize_deck_sets(
         mode=cfg.mode,
         synergy_scorer=synergy_scorer,
         elixir_overrides=elixir_overrides,
+        personalization_strength=cfg.personalization_strength,
     )
     solutions, status = solve_from_breakdowns(scored, config=cfg)
     return OptimizationResult(

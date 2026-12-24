@@ -22,7 +22,12 @@ from cr_agent.domain.interactions import (
 )
 from cr_agent.domain.synergy import SynergyReport, analyze_deck_synergy
 from cr_agent.models.clash import CardRarity, PlayerCard, PlayerProfile, TowerTroop
-from cr_agent.profiler.playstyle import MIN_STD_ELIXIR, PlayerPlaystyle
+from cr_agent.profiler.playstyle import (
+    MIN_STD_ELIXIR,
+    PlayerPlaystyle,
+    compute_debiased_mastery,
+    compute_skill_transfer,
+)
 
 DEFAULT_TOWER_TROOP_ID: Final[int] = 159000000  # Tower Princess
 DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES: Final[float] = 30.0
@@ -399,6 +404,44 @@ def _resolve_weights(mode: ScoringMode | WeightPreset) -> WeightPreset:
     return WEIGHT_PRESETS[mode]
 
 
+def _apply_personalization_weights(
+    base: WeightPreset,
+    personalization_strength: float,
+) -> tuple[WeightPreset, float, float]:
+    """Shift weight into ``A`` smoothly and return ``(weights, skill_w, mastery_w)``.
+
+    - ``0.0``: unchanged base weights (caller uses original affinity formula).
+    - ``0.5``: shift ``+0.15`` into ``A``; ``A = 0.65 * skill_transfer + 0.35 * mastery``.
+    - ``1.0``: shift ``+0.25`` into ``A``; ``A = 0.40 * skill_transfer + 0.60 * mastery``.
+    """
+    strength = max(0.0, min(1.0, personalization_strength))
+    if strength <= 0.0:
+        return base, 0.0, 0.0
+
+    if strength <= 0.5:
+        t = strength / 0.5
+        delta_a = 0.15 * t
+        skill_w = 0.65
+        mastery_w = 0.35
+    else:
+        t = (strength - 0.5) / 0.5
+        delta_a = 0.15 + 0.10 * t
+        skill_w = 0.65 - 0.25 * t
+        mastery_w = 0.35 + 0.25 * t
+
+    target_a = min(1.0, base.affinity + delta_a)
+    base_rest = 1.0 - base.affinity
+    scale = (1.0 - target_a) / base_rest if base_rest > 1e-9 else 0.0
+    adjusted = WeightPreset(
+        meta=base.meta * scale,
+        level=base.level * scale,
+        evo_tower=base.evo_tower * scale,
+        affinity=target_a,
+        synergy=base.synergy * scale,
+    )
+    return adjusted, skill_w, mastery_w
+
+
 def evaluate_deck(
     deck: MetaDeck,
     profile: PlayerProfile,
@@ -409,6 +452,7 @@ def evaluate_deck(
     synergy_scorer: SynergyScorer | None = None,
     level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
     elixir_overrides: Mapping[int, int] | None = None,
+    personalization_strength: float = 0.0,
 ) -> DeckScoreBreakdown:
     """Evaluate a feasible deck across all 5 scoring pillars."""
     feasibility = check_deck_feasibility(deck, profile, elixir_overrides=elixir_overrides)
@@ -416,7 +460,16 @@ def evaluate_deck(
         joined = "; ".join(feasibility.reasons)
         raise ValueError(f"Deck {deck.deck_id!r} failed feasibility gates: {joined}")
 
-    weights = _resolve_weights(mode)
+    if not (0.0 <= personalization_strength <= 1.0):
+        raise ValueError(
+            f"personalization_strength must be in [0, 1], got {personalization_strength}"
+        )
+
+    base_weights = _resolve_weights(mode)
+    weights, skill_w, mastery_w = _apply_personalization_weights(
+        base_weights,
+        personalization_strength,
+    )
     scorer: SynergyScorer = synergy_scorer if synergy_scorer is not None else DefaultSynergyScorer()
     cards_by_id = _card_map(profile)
     supports_by_id = _support_map(profile)
@@ -501,12 +554,18 @@ def evaluate_deck(
     tower_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
     evo_tower_score = 0.70 * evo_match_ratio + 0.30 * tower_readiness
 
-    # A(d, P): Archetype cosine similarity + Gaussian elixir fit + comfort card overlap.
-    archetype_sim = _compute_archetype_similarity(archetype, playstyle.archetype_affinity)
-    sigma = max(playstyle.std_elixir, MIN_STD_ELIXIR)
-    elixir_fit = math.exp(-0.5 * (((avg_elixir - playstyle.mean_elixir) / sigma) ** 2))
-    comfort_overlap = len(deck_card_set & playstyle.comfort_card_ids) / 8.0
-    affinity_score = 0.50 * archetype_sim + 0.30 * elixir_fit + 0.20 * comfort_overlap
+    # A(d, P): Classic battlelog affinity when personalization_strength == 0.0,
+    # or zero-propensity skill transfer + debiased mastery when opted in.
+    if personalization_strength <= 0.0:
+        archetype_sim = _compute_archetype_similarity(archetype, playstyle.archetype_affinity)
+        sigma = max(playstyle.std_elixir, MIN_STD_ELIXIR)
+        elixir_fit = math.exp(-0.5 * (((avg_elixir - playstyle.mean_elixir) / sigma) ** 2))
+        comfort_overlap = len(deck_card_set & playstyle.comfort_card_ids) / 8.0
+        affinity_score = 0.50 * archetype_sim + 0.30 * elixir_fit + 0.20 * comfort_overlap
+    else:
+        skill_score = compute_skill_transfer(deck.card_ids, playstyle)
+        mastery_score = compute_debiased_mastery(deck.card_ids, playstyle)
+        affinity_score = skill_w * skill_score + mastery_w * mastery_score
 
     # S(d): Blend domain synergy graph with pluggable scorer while preserving zero-gate.
     synergy_report = analyze_deck_synergy(
@@ -567,6 +626,7 @@ def evaluate_corpus(
     synergy_scorer: SynergyScorer | None = None,
     level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
     elixir_overrides: Mapping[int, int] | None = None,
+    personalization_strength: float = 0.0,
 ) -> tuple[list[DeckScoreBreakdown], dict[str, FeasibilityResult]]:
     """Gate and score all candidate decks in ``decks`` against corpus win-rate percentiles."""
     percentiles = compute_corpus_percentiles(decks)
@@ -588,6 +648,7 @@ def evaluate_corpus(
                 synergy_scorer=synergy_scorer,
                 level_decay_lambda=level_decay_lambda,
                 elixir_overrides=elixir_overrides,
+                personalization_strength=personalization_strength,
             )
         )
     return scored, rejected
