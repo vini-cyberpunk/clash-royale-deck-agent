@@ -276,6 +276,11 @@ class BattleParticipant(ClashBaseModel):
     global_rank: int | None = Field(default=None, alias="globalRank")
     elixir_leaked: float | None = Field(default=None, alias="elixirLeaked", ge=0)
 
+    @field_validator("princess_towers_hit_points", mode="before")
+    @classmethod
+    def _coerce_null_tower_hp_list(cls, value: object) -> object:
+        return [] if value is None else value
+
 
 class BattleLogEntry(ClashBaseModel):
     """Single battle entry returned by ``GET /players/{tag}/battlelog``."""

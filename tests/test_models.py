@@ -171,6 +171,18 @@ def test_battlelog_entry_parsing(sample_battlelog_payload: list[dict[str, Any]])
     assert entry.opponent[0].support_cards[0].normalized_level == 16
 
 
+def test_battlelog_null_princess_towers_hit_points_coerced_to_empty_list(
+    sample_battlelog_payload: list[dict[str, Any]],
+) -> None:
+    payload = dict(sample_battlelog_payload[0])
+    opponent = dict(payload["opponent"][0])
+    opponent["princessTowersHitPoints"] = None
+    payload["opponent"] = [opponent]
+
+    entry = BattleLogEntry.model_validate(payload)
+    assert entry.opponent[0].princess_towers_hit_points == []
+
+
 def test_card_catalog_parsing(sample_cards_payload: dict[str, Any]) -> None:
     catalog = CardCatalogResponse.model_validate(sample_cards_payload)
     assert len(catalog.items) == 2
