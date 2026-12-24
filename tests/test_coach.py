@@ -13,7 +13,7 @@ import respx
 from cr_agent.agent import CoachTools, DeckCoachAgent, parse_constraints_from_message
 from cr_agent.domain import DeckArchetype
 from cr_agent.models import BattleLogEntry, PlayerProfile
-from cr_agent.optimizer import load_seed_meta_decks
+from cr_agent.optimizer import GameFormat, load_seed_meta_decks
 from cr_agent.profiler import profile_playstyle
 from cr_agent.scoring import ScoringMode
 
@@ -57,6 +57,44 @@ def test_parse_constraints_longest_card_match_and_intents() -> None:
     assert DeckArchetype.SIEGE in multi_arch.excluded_archetypes
     assert DeckArchetype.GRAVEYARD in multi_arch.excluded_archetypes
     assert multi_arch.wants_roadmap is True
+
+    # Multi-format detection keywords.
+    ladder = parse_constraints_from_message("best ranked deck right now")
+    assert ladder.game_format is GameFormat.LADDER
+    assert ladder.top_k == 3
+
+    seasonal = parse_constraints_from_message("build my seasonal arena 2 lineup")
+    assert seasonal.game_format is GameFormat.SEASONAL_ARENA
+    assert seasonal.top_k == 1
+
+    two_decks = parse_constraints_from_message("give me 2 decks", default_format=GameFormat.LADDER)
+    assert two_decks.game_format is GameFormat.SEASONAL_ARENA
+
+    war = parse_constraints_from_message(
+        "crown series duel lineup", default_format=GameFormat.LADDER
+    )
+    assert war.game_format is GameFormat.CLAN_WAR
+
+
+def test_coach_tools_multi_format_ladder_and_seasonal() -> None:
+    tools = _make_tools()
+    ladder_res = tools.recommend_four_decks(game_format="ladder", mode="general")
+    assert ladder_res.status == "OPTIMAL"
+    assert len(ladder_res.solutions[0].decks) == 1
+    assert ladder_res.solutions[0].unique_card_count == 8
+
+    seasonal_res = tools.recommend_four_decks(game_format="seasonal_arena", mode="general")
+    assert seasonal_res.status == "OPTIMAL"
+    assert len(seasonal_res.solutions[0].decks) == 2
+    assert seasonal_res.solutions[0].unique_card_count == 16
+
+    agent = DeckCoachAgent(tools, force_offline=True)
+    resp = agent.chat("best ranked ladder deck, show upgrades")
+    assert resp.constraints_applied["game_format"] == "ladder"
+    assert resp.recommendation is not None
+    assert len(resp.recommendation.solutions) == 3
+    assert resp.recommendation.solutions[0].unique_card_count == 8
+    assert resp.roadmap is not None
 
 
 def test_coach_agent_offline_deterministic_mode() -> None:

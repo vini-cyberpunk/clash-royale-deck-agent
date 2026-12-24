@@ -136,3 +136,65 @@ def test_recommend_decks_cli_with_parquet_corpus(tmp_path: Path) -> None:
     assert "Using HybridSynergyScorer" in hybrid_result.output
     assert "Solver status: OPTIMAL" in hybrid_result.output
     assert "EVO" in hybrid_result.output or "HERO" in hybrid_result.output
+
+    # Multi-format CLI: Ladder (default top-3) and Seasonal Arena with --exclude-current-deck.
+    ladder_result = runner.invoke(
+        mod.app,
+        [
+            "--player-json",
+            str(_FIXTURES_DIR / "player.json"),
+            "--battlelog-json",
+            str(_FIXTURES_DIR / "battlelog.json"),
+            "--meta-decks",
+            str(parquet_path),
+            "--format",
+            "ladder",
+            "--mode",
+            "general",
+            "--no-expand-variants",
+            "--synergy-model",
+            str(tmp_path / "missing_synergy.joblib"),
+            "--validity-gate",
+            str(tmp_path / "missing_gate.joblib"),
+        ],
+    )
+    assert ladder_result.exit_code == 0, ladder_result.output
+    assert "Option #1 | Q=" in ladder_result.output
+    assert "Option #3 | Q=" in ladder_result.output
+    assert "unique_cards=8" in ladder_result.output
+
+    arena2_result = runner.invoke(
+        mod.app,
+        [
+            "--player-json",
+            str(_FIXTURES_DIR / "player.json"),
+            "--battlelog-json",
+            str(_FIXTURES_DIR / "battlelog.json"),
+            "--meta-decks",
+            str(parquet_path),
+            "--format",
+            "seasonal_arena",
+            "--exclude-current-deck",
+            "--mode",
+            "general",
+            "--no-expand-variants",
+            "--synergy-model",
+            str(tmp_path / "missing_synergy.joblib"),
+            "--validity-gate",
+            str(tmp_path / "missing_gate.joblib"),
+        ],
+    )
+    assert arena2_result.exit_code == 0, arena2_result.output
+    assert "Excluding 8 current-deck card(s)" in arena2_result.output
+    assert "unique_cards=16" in arena2_result.output
+    for excluded_name in (
+        "Goblin Drill",
+        "Knight",
+        "Giant Snowball",
+        "Goblin Demolisher",
+        "Fire Spirit",
+        "Skeletons",
+        "Poison",
+        "Tesla",
+    ):
+        assert f"{excluded_name} (Lv" not in arena2_result.output

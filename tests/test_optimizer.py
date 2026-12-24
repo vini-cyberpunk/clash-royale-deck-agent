@@ -12,6 +12,7 @@ import pytest
 from cr_agent.domain import DeckArchetype
 from cr_agent.models import BattleLogEntry, CardCatalogResponse, PlayerProfile
 from cr_agent.optimizer import (
+    GameFormat,
     OptimizerConfig,
     build_deck_copy_url,
     load_seed_meta_decks,
@@ -299,3 +300,101 @@ def test_large_candidate_pool_prunes_and_solves_fast() -> None:
     assert len(solutions) == 1
     assert solutions[0].unique_card_count == 32
     assert elapsed < 2.0
+
+
+def test_multi_format_ladder_seasonal_arena2_and_war() -> None:
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    battlelog = [
+        BattleLogEntry.model_validate(entry)
+        for entry in json.loads((_FIXTURES_DIR / "battlelog.json").read_text(encoding="utf-8"))
+    ]
+    seed_decks = load_seed_meta_decks()
+    playstyle = profile_playstyle(player, battlelog)
+
+    # 1. Ladder (1 deck, Top-3 distinct options, no cross-deck dilution).
+    ladder = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(game_format=GameFormat.LADDER, top_k=3, mode=ScoringMode.GENERAL),
+    )
+    assert ladder.status == "OPTIMAL"
+    assert len(ladder.solutions) == 3
+    seen_ladder_ids: set[str] = set()
+    prev_q = 101.0
+    for sol in ladder.solutions:
+        assert len(sol.decks) == 1
+        assert sol.unique_card_count == 8
+        assert sol.set_score.archetype_diversity == pytest.approx(1.0)
+        assert sol.set_score.total_score == pytest.approx(sol.decks[0].total_score)
+        assert sol.set_score.total_score <= prev_q + 1e-6
+        prev_q = sol.set_score.total_score
+        deck = sol.decks[0]
+        assert deck.deck_id not in seen_ladder_ids
+        seen_ladder_ids.add(deck.deck_id)
+        # Verify copy URL uses 2026 3-slot ordering (Slot 1 Evo, Slot 2 Hero/Champ, Slot 3 Wild).
+        expected_slots = order_deck_slots(
+            deck.card_ids,
+            active_evolutions=deck.active_evolutions,
+            active_heroes=deck.active_heroes,
+        )
+        assert f"?deck={';'.join(str(cid) for cid in expected_slots)}&" in sol.copy_urls[
+            deck.deck_id
+        ]
+
+    # Ladder #1 deck Q >= War #1 deck Q (no disjointness dilution).
+    war = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(game_format=GameFormat.CLAN_WAR, top_k=1, mode=ScoringMode.GENERAL),
+    )
+    assert war.status == "OPTIMAL"
+    assert war.solutions[0].unique_card_count == 32
+    assert len(war.solutions[0].decks) == 4
+    assert ladder.solutions[0].decks[0].total_score >= max(
+        d.total_score for d in war.solutions[0].decks
+    ) - 1e-6
+
+    # 2. Seasonal Arena (2 decks, 16 unique disjoint cards).
+    seasonal = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.SEASONAL_ARENA,
+            top_k=2,
+            mode=ScoringMode.GENERAL,
+        ),
+    )
+    assert seasonal.status == "OPTIMAL"
+    assert len(seasonal.solutions) == 2
+    for sol in seasonal.solutions:
+        assert len(sol.decks) == 2
+        assert sol.unique_card_count == 16
+        all_cards = [cid for d in sol.decks for cid in d.card_ids]
+        assert len(set(all_cards)) == 16
+
+    # 3. Arena-2-only mode: exclude player's Arena 1 (current_deck) cards -> zero overlap.
+    arena1_cards = frozenset(c.id for c in player.current_deck)
+    assert len(arena1_cards) == 8
+    arena2 = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.SEASONAL_ARENA,
+            num_decks=1,
+            excluded_cards=arena1_cards,
+            top_k=3,
+            mode=ScoringMode.GENERAL,
+        ),
+    )
+    assert arena2.status == "OPTIMAL"
+    assert arena2.solutions
+    for sol in arena2.solutions:
+        assert len(sol.decks) == 1
+        assert sol.unique_card_count == 8
+        assert not (set(sol.decks[0].card_ids) & arena1_cards)

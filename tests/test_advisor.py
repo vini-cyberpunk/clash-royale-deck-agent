@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from cr_agent.models import BattleLogEntry, CardCatalogResponse, PlayerProfile
-from cr_agent.optimizer import compute_upgrade_roadmap, load_seed_meta_decks
+from cr_agent.optimizer import GameFormat, compute_upgrade_roadmap, load_seed_meta_decks
 from cr_agent.profiler import profile_playstyle
 from cr_agent.scoring import ScoringMode
 
@@ -112,3 +112,45 @@ def test_upgrade_roadmap_runs_on_real_fixtures() -> None:
     assert roadmap.baseline_q_set > 0.0
     assert roadmap.elapsed_seconds < 3.0
     assert all(u.current_level < u.target_level for u in roadmap.card_upgrades)
+
+
+def test_upgrade_roadmap_supports_ladder_and_seasonal_arena() -> None:
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    battlelog = [
+        BattleLogEntry.model_validate(entry)
+        for entry in json.loads((_FIXTURES_DIR / "battlelog.json").read_text(encoding="utf-8"))
+    ]
+    playstyle = profile_playstyle(player, battlelog)
+    seed_decks = load_seed_meta_decks()
+
+    ladder_roi = compute_upgrade_roadmap(
+        seed_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.GENERAL,
+        game_format=GameFormat.LADDER,
+        top_n=3,
+        focus_limit=24,
+        max_cards_to_test=8,
+        max_forms_to_test=8,
+    )
+    assert ladder_roi.baseline_q_set > 0.0
+    assert all(u.delta_q_set > 0.0 for u in ladder_roi.card_upgrades)
+    assert all(f.delta_q_set > 0.0 for f in ladder_roi.form_unlocks)
+
+    seasonal_roi = compute_upgrade_roadmap(
+        seed_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.GENERAL,
+        game_format=GameFormat.SEASONAL_ARENA,
+        top_n=3,
+        focus_limit=24,
+        max_cards_to_test=8,
+        max_forms_to_test=8,
+    )
+    assert seasonal_roi.baseline_q_set > 0.0
+    assert all(u.delta_q_set > 0.0 for u in seasonal_roi.card_upgrades)
+    assert all(f.delta_q_set > 0.0 for f in seasonal_roi.form_unlocks)

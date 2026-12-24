@@ -87,6 +87,45 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "Q_set" in joined_md or "Best Q_set" in joined_md
 
 
+def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    # Switch to Ladder (1 deck, default top_k=3).
+    fmt_sel = next(s for s in at.selectbox if s.label == "Format")
+    fmt_sel.set_value("ladder").run()
+    assert not at.exception
+    ladder_md = "\n".join(el.value for el in at.markdown)
+    assert "#1 Powerhouse" in ladder_md
+    assert "Best Q" in ladder_md
+
+    # Switch to Seasonal Arena (2 decks together, 16 unique cards).
+    fmt_sel = next(s for s in at.selectbox if s.label == "Format")
+    fmt_sel.set_value("seasonal_arena").run()
+    assert not at.exception
+    seasonal_md = "\n".join(el.value for el in at.markdown)
+    assert "Arena 1" in seasonal_md
+    assert "Arena 2" in seasonal_md
+    assert "16 unique cards" in seasonal_md
+
+    # Switch to Arena 2 only + click "Exclude my current in-game deck".
+    seasonal_radio = next(r for r in at.radio if r.label == "Seasonal Arena Setup")
+    seasonal_radio.set_value("arena2_only").run()
+    assert not at.exception
+    _find_button(at, "Exclude my current in-game deck").click().run()
+    assert not at.exception
+    arena2_md = "\n".join(el.value for el in at.markdown)
+    assert "Arena 2 Option #1" in arena2_md
+
+    # Switch back to War / Crown Series (4 decks, 32 unique cards).
+    fmt_sel = next(s for s in at.selectbox if s.label == "Format")
+    fmt_sel.set_value("clan_war").run()
+    assert not at.exception
+    war_md = "\n".join(el.value for el in at.markdown)
+    assert "32 unique cards" in war_md
+
+
 @pytest.mark.parametrize(
     "bad_tag",
     [
@@ -104,7 +143,7 @@ def test_hostile_tag_inputs_never_crash(monkeypatch: pytest.MonkeyPatch, bad_tag
     assert not at.exception
 
     at.text_input[0].set_value(bad_tag)
-    _find_button(at, "Optimize 4 Decks").click().run()
+    _find_button(at, "Optimize Decks").click().run()
     assert not at.exception
 
 
