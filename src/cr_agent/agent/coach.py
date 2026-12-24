@@ -45,6 +45,23 @@ _ARCHETYPE_SYNONYMS: Final[dict[str, DeckArchetype]] = {
     "splashyard": DeckArchetype.GRAVEYARD,
     "hybrid": DeckArchetype.HYBRID,
 }
+_CARD_ALIASES: Final[tuple[tuple[str, int], ...]] = (
+    ("hog", 26000021),  # Hog Rider
+    ("log", 28000011),  # The Log
+    ("mk", 26000055),  # Mega Knight
+    ("rg", 26000024),  # Royal Giant
+    ("e-giant", 26000085),  # Electro Giant
+    ("egiant", 26000085),  # Electro Giant
+    ("pekka", 26000004),  # P.E.K.K.A
+    ("xbow", 27000008),  # X-Bow
+)
+_ALL_CARD_PATTERNS_DESC: Final[tuple[tuple[str, int], ...]] = tuple(
+    sorted(
+        {*_CARDS_BY_NAME_DESC, *_CARD_ALIASES},
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+)
 
 _BAN_VERBS: Final[tuple[str, ...]] = (
     "no ",
@@ -133,22 +150,28 @@ class CoachResponse(BaseModel):
     tool_calls: tuple[str, ...] = ()
 
 
-def _find_card_id_after_verbs(text: str, verbs: tuple[str, ...]) -> set[int]:
+def _extract_clause_cards(text: str, verbs: tuple[str, ...]) -> set[int]:
+    """Extract one or more card IDs following ``verbs`` (e.g., 'ban giant and hog')."""
     matched_ids: set[int] = set()
-    for verb in verbs:
-        start_idx = 0
-        while True:
-            pos = text.find(verb, start_idx)
-            if pos == -1:
-                break
-            after = text[pos + len(verb) :]
-            for card_name, card_id in _CARDS_BY_NAME_DESC:
-                if after.startswith(card_name):
+    clause_break_re = re.compile(
+        r"[.;\n]|(?:\b(?:must include|include|force|keep|with|require|use|"
+        r"no|ban|exclude|without|avoid|skip|drop|show|give|build|recommend)\b)"
+    )
+    verb_pattern = "|".join(re.escape(v.strip()) for v in verbs)
+    for match in re.finditer(rf"\b(?:{verb_pattern})\s+", text):
+        rest = text[match.end() :]
+        boundary = clause_break_re.search(rest)
+        clause = rest[: boundary.start()] if boundary is not None else rest
+        for raw_item in re.split(r",|\band\b|\bor\b", clause):
+            item = raw_item.strip()
+            if not item:
+                continue
+            for card_name, card_id in _ALL_CARD_PATTERNS_DESC:
+                if item.startswith(card_name):
                     end_pos = len(card_name)
-                    if end_pos == len(after) or not after[end_pos].isalnum():
+                    if end_pos == len(item) or not item[end_pos].isalnum():
                         matched_ids.add(card_id)
                         break
-            start_idx = pos + len(verb)
     return matched_ids
 
 
@@ -171,19 +194,34 @@ def parse_constraints_from_message(
         mode = ScoringMode.GENERAL
 
     excluded_archetypes: set[DeckArchetype] = set()
-    for synonym, archetype in _ARCHETYPE_SYNONYMS.items():
-        if any(f"{verb}{synonym}" in lowered for verb in _BAN_VERBS):
-            excluded_archetypes.add(archetype)
+    ban_verb_pattern = "|".join(re.escape(v.strip()) for v in _BAN_VERBS)
+    for match in re.finditer(rf"\b(?:{ban_verb_pattern})\s+([^.;\n]+)", lowered):
+        clause = match.group(1)
+        for synonym, archetype in _ARCHETYPE_SYNONYMS.items():
+            if re.search(rf"\b{re.escape(synonym)}\b", clause):
+                excluded_archetypes.add(archetype)
 
-    excluded_cards = _find_card_id_after_verbs(lowered, _BAN_VERBS)
-    must_include_cards = _find_card_id_after_verbs(lowered, _INCLUDE_VERBS) - excluded_cards
+    excluded_cards = _extract_clause_cards(lowered, _BAN_VERBS)
+    must_include_cards = _extract_clause_cards(lowered, _INCLUDE_VERBS) - excluded_cards
 
     expand_variants = any(
         tok in lowered for tok in ("variant", "swap", "substitute", "flex")
     )
     wants_roadmap = any(
         tok in lowered
-        for tok in ("upgrade", "evo", "unlock", "roadmap", "roi", "invest", "level up")
+        for tok in (
+            "upgrade",
+            "unlock",
+            "roadmap",
+            "roi",
+            "invest",
+            "level up",
+            "which evo",
+            "next evo",
+            "best evo",
+            "what to upgrade",
+            "should i unlock",
+        )
     )
 
     top_k = 1
@@ -458,17 +496,42 @@ class DeckCoachAgent:
         called_names: list[str] = []
         rec: OptimizationResult | None = None
         roadmap: UpgradeRoadmap | None = None
+        tool_messages: list[dict[str, Any]] = []
         for call in raw_calls:
             fn = call.get("function") or {}
             fn_name = str(fn.get("name", ""))
             fn_args = json.loads(fn.get("arguments") or "{}")
-            r_opt, r_map, _ = self._execute_tool(fn_name, fn_args, default_mode)
+            r_opt, r_map, summary = self._execute_tool(fn_name, fn_args, default_mode)
             called_names.append(fn_name)
             if r_opt is not None:
                 rec = r_opt
             if r_map is not None:
                 roadmap = r_map
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(call.get("id", fn_name)),
+                    "content": json.dumps(summary),
+                }
+            )
         reply_text = str(msg.get("content") or "").strip()
+        if raw_calls and not reply_text:
+            try:
+                followup_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": [*payload["messages"], msg, *tool_messages],
+                }
+                followup_data = self._post_json(
+                    f"{base_url}/chat/completions",
+                    followup_payload,
+                    headers,
+                )
+                f_choices = followup_data.get("choices") or []
+                if f_choices:
+                    f_msg = f_choices[0].get("message") or {}
+                    reply_text = str(f_msg.get("content") or "").strip()
+            except (httpx.HTTPError, ValueError, KeyError):
+                reply_text = ""
         if not reply_text:
             reply_text = _format_offline_reply(
                 parse_constraints_from_message(message, default_mode=default_mode),
@@ -506,6 +569,7 @@ class DeckCoachAgent:
         parts = (candidates[0].get("content") or {}).get("parts") or []
         called_names: list[str] = []
         text_chunks: list[str] = []
+        function_responses: list[dict[str, Any]] = []
         rec: OptimizationResult | None = None
         roadmap: UpgradeRoadmap | None = None
         for part in parts:
@@ -515,13 +579,39 @@ class DeckCoachAgent:
             if isinstance(fn_call, dict):
                 fn_name = str(fn_call.get("name", ""))
                 fn_args = dict(fn_call.get("args") or {})
-                r_opt, r_map, _ = self._execute_tool(fn_name, fn_args, default_mode)
+                r_opt, r_map, summary = self._execute_tool(fn_name, fn_args, default_mode)
                 called_names.append(fn_name)
                 if r_opt is not None:
                     rec = r_opt
                 if r_map is not None:
                     roadmap = r_map
+                function_responses.append(
+                    {
+                        "functionResponse": {
+                            "name": fn_name,
+                            "response": summary,
+                        }
+                    }
+                )
         reply_text = "\n".join(text_chunks).strip()
+        if function_responses and not reply_text:
+            try:
+                followup_payload = {
+                    "contents": [
+                        *payload["contents"],
+                        {"role": "model", "parts": parts},
+                        {"role": "user", "parts": function_responses},
+                    ],
+                }
+                followup_data = self._post_json(url, followup_payload, {})
+                f_cands = followup_data.get("candidates") or []
+                if f_cands:
+                    f_parts = (f_cands[0].get("content") or {}).get("parts") or []
+                    reply_text = "\n".join(
+                        str(fp["text"]) for fp in f_parts if "text" in fp
+                    ).strip()
+            except (httpx.HTTPError, ValueError, KeyError):
+                reply_text = ""
         if not reply_text:
             reply_text = _format_offline_reply(
                 parse_constraints_from_message(message, default_mode=default_mode),
