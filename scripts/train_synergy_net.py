@@ -327,8 +327,8 @@ def main(
     ] = _DEFAULT_MODELS_DIR,
     epochs: Annotated[int, typer.Option("--epochs", min=1)] = 25,
     batch_size: Annotated[int, typer.Option("--batch-size", min=8)] = 256,
-    lr: Annotated[float, typer.Option("--lr", gt=0.0)] = 1e-3,
-    weight_decay: Annotated[float, typer.Option("--weight-decay", ge=0.0)] = 1e-2,
+    lr: Annotated[float, typer.Option("--lr")] = 1e-3,
+    weight_decay: Annotated[float, typer.Option("--weight-decay", min=0.0)] = 1e-2,
     patience: Annotated[int, typer.Option("--patience", min=1)] = 6,
     val_fraction: Annotated[float, typer.Option("--val-fraction", min=0.05, max=0.5)] = 0.2,
     device: Annotated[
@@ -337,6 +337,9 @@ def main(
     ] = None,
 ) -> None:
     """Train DeckSynergyNet and report side-by-side metrics vs. LightGBM baseline."""
+    if lr <= 0.0:
+        typer.echo(f"Error: --lr must be > 0, got {lr}", err=True)
+        raise typer.Exit(code=1)
     if not matches_path.exists():
         typer.echo(f"Matches Parquet not found: {matches_path}", err=True)
         raise typer.Exit(code=1)
