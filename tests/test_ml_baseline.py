@@ -235,7 +235,14 @@ def test_model_a_symmetry_persistence_and_evaluator_plugin(tmp_path: Path) -> No
         meta_percentile=0.5,
         synergy_scorer=scorer,
     )
-    assert breakdown.synergy_score == pytest.approx(scorer.score(common_deck))
+    assert breakdown.synergy_report is not None
+    raw_s = scorer.score(common_deck)
+    expected_s = (
+        raw_s
+        if raw_s < 0.05
+        else 0.75 * raw_s + 0.25 * breakdown.synergy_report.domain_synergy_score
+    )
+    assert breakdown.synergy_score == pytest.approx(expected_s, abs=1e-4)
 
 
 @pytest.mark.parametrize("backend", ["lightgbm", "logistic"])

@@ -1,0 +1,149 @@
+"""Offline unit tests for live meta matchup and lineup hard-counter analysis."""
+
+from __future__ import annotations
+
+import random
+import time
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from cr_agent.domain import DeckArchetype
+from cr_agent.ml import (
+    ArchetypeMatchup,
+    DeckValidityGate,
+    HybridSynergyScorer,
+    MatchupReport,
+    SynergyLightGBMModel,
+    analyze_lineup_coverage,
+    compute_archetype_matchups,
+)
+from cr_agent.optimizer import load_seed_meta_decks
+
+
+class _DeterministicMatchupModel:
+    def __init__(self, scores_by_opp_card: dict[int, float]) -> None:
+        self.seen_deck_keys: set[tuple[int, ...]] = set()
+        self._scores = scores_by_opp_card
+
+    def predict_proba(self, df: pd.DataFrame) -> np.ndarray[object, np.dtype[np.float64]]:
+        out = []
+        for opp_cards in df["deck_b"].tolist():
+            opp_set = {int(c) for c in opp_cards}
+            prob = 0.50
+            for cid, target in self._scores.items():
+                if cid in opp_set:
+                    prob = target
+                    break
+            out.append(prob)
+        return np.asarray(out, dtype=np.float64)
+
+
+def test_compute_archetype_matchups_and_lineup_coverage() -> None:
+    seed_decks = load_seed_meta_decks()
+    target_deck = seed_decks[0]
+    mock_model = _DeterministicMatchupModel(
+        {
+            26000009: 0.68,  # Golem -> great matchup
+            27000008: 0.64,  # X-Bow -> great matchup
+            26000029: 0.38,  # Lava Hound -> hard counter
+            28000010: 0.41,  # Graveyard -> hard counter
+        }
+    )
+    report = compute_archetype_matchups(target_deck, seed_decks, mock_model)
+    assert report.deck_id == target_deck.deck_id
+    assert len(report.archetype_matchups) == len(DeckArchetype)
+    assert len(report.best_matchups) == 2
+    assert len(report.hardest_counters) == 2
+    assert report.best_matchups[0].win_probability >= report.best_matchups[1].win_probability
+    assert report.hardest_counters[0].win_probability <= report.hardest_counters[1].win_probability
+    assert report.best_matchups[0].win_probability >= 0.58
+    assert report.hardest_counters[0].win_probability <= 0.45
+
+    # Single-deck lineup never emits a lineup warning.
+    assert analyze_lineup_coverage([report]) == []
+
+    # 2-deck lineup where BOTH decks lose (< 0.47) to siege, but split bait.
+    r1 = MatchupReport(
+        deck_id="d1",
+        archetype_matchups=(
+            ArchetypeMatchup(
+                archetype=DeckArchetype.SIEGE,
+                win_probability=0.40,
+                sample_count=2,
+                representative_deck_name="X-Bow",
+            ),
+            ArchetypeMatchup(
+                archetype=DeckArchetype.BAIT,
+                win_probability=0.42,
+                sample_count=2,
+                representative_deck_name="Log Bait",
+            ),
+        ),
+    )
+    r2 = MatchupReport(
+        deck_id="d2",
+        archetype_matchups=(
+            ArchetypeMatchup(
+                archetype=DeckArchetype.SIEGE,
+                win_probability=0.45,
+                sample_count=2,
+                representative_deck_name="X-Bow",
+            ),
+            ArchetypeMatchup(
+                archetype=DeckArchetype.BAIT,
+                win_probability=0.58,
+                sample_count=2,
+                representative_deck_name="Log Bait",
+            ),
+        ),
+    )
+    warnings = analyze_lineup_coverage([r1, r2], counter_threshold=0.47)
+    assert len(warnings) == 1
+    assert "siege" in warnings[0]
+    assert "45.0%" in warnings[0]
+
+
+def test_compute_archetype_matchups_with_hybrid_scorer_is_fast() -> None:
+    seed_decks = load_seed_meta_decks()
+    rng = random.Random(11)
+    rows = []
+    for idx in range(50):
+        d_a, d_b = rng.sample(seed_decks, 2)
+        rows.append(
+            {
+                "match_id": f"m_{idx}",
+                "battle_time_sec": 1_766_000_000 + idx * 60,
+                "pool": "equal_level",
+                "deck_a": sorted(d_a.card_ids),
+                "deck_b": sorted(d_b.card_ids),
+                "evo_a": sorted(d_a.required_evo_card_ids),
+                "evo_b": sorted(d_b.required_evo_card_ids),
+                "hero_a": sorted(d_a.required_hero_card_ids),
+                "hero_b": sorted(d_b.required_hero_card_ids),
+                "levels_a": [16] * 8,
+                "levels_b": [16] * 8,
+                "tower_a": d_a.tower_troop_id,
+                "tower_b": d_b.tower_troop_id,
+                "tower_level_a": 16,
+                "tower_level_b": 16,
+                "winner": rng.randint(0, 1),
+            }
+        )
+    df = pd.DataFrame(rows)
+    model_a = SynergyLightGBMModel(lgbm_params={"n_estimators": 10, "num_leaves": 7})
+    train_df, _ = model_a.fit(df, val_fraction=0.2)
+    gate = DeckValidityGate().fit(train_df)
+    hybrid = HybridSynergyScorer(model_a, gate)
+
+    t0 = time.perf_counter()
+    report = compute_archetype_matchups(seed_decks[0], seed_decks, hybrid)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert len(report.archetype_matchups) == len(DeckArchetype)
+    for m in report.archetype_matchups:
+        assert 0.0 <= m.win_probability <= 1.0
+    assert report.best_matchups[0].win_probability == pytest.approx(
+        max(m.win_probability for m in report.archetype_matchups)
+    )

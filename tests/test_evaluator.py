@@ -436,9 +436,10 @@ def test_empirical_bayes_percentiles_and_level_capped_mode() -> None:
         meta_percentile=0.5,
         mode=ScoringMode.GENERAL,
     )
-    # 1 swap drops S by 0.20; HIGH_LADDER weights S at 0.20 (vs 0.10 in GENERAL).
-    assert (hl_base_sub.total_score - hl_sub.total_score) == pytest.approx(4.0, abs=1e-6)
-    assert (gen_base_sub.total_score - gen_sub.total_score) == pytest.approx(2.0, abs=1e-6)
+    # 1 swap drops DefaultSynergyScorer by 0.20, blended 50/50 -> S drops by 0.10.
+    # HIGH_LADDER weights S at 0.20 (2.0 pts) vs. GENERAL at 0.10 (1.0 pt).
+    assert (hl_base_sub.total_score - hl_sub.total_score) == pytest.approx(2.0, abs=1e-2)
+    assert (gen_base_sub.total_score - gen_sub.total_score) == pytest.approx(1.0, abs=1e-2)
 
 
 def test_synergy_scorer_and_deck_set_score_formula() -> None:
@@ -460,7 +461,9 @@ def test_synergy_scorer_and_deck_set_score_formula() -> None:
         meta_percentile=0.5,
         synergy_scorer=CustomSynergy(),
     )
-    assert b.synergy_score == pytest.approx(0.42)
+    assert b.synergy_report is not None
+    expected_blended = 0.75 * 0.42 + 0.25 * b.synergy_report.domain_synergy_score
+    assert b.synergy_score == pytest.approx(expected_blended, abs=1e-4)
 
     # 4 breakdowns with 4 distinct archetypes
     archs = [

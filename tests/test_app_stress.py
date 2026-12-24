@@ -90,6 +90,7 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     assert at.session_state["selected_mode"] == "high_ladder"
     assert at.session_state["expand_variants"] is False
     assert "High-ladder mode: pure standard meta decks" in joined_captions
+    assert any("Interactions, Synergies & Matchups" in ex.label for ex in at.expander)
 
     # User override must stick on the same player (no forced reset on rerun).
     mode_sel = next(s for s in at.selectbox if s.label == "Mode")
@@ -110,6 +111,7 @@ def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyP
     ladder_md = "\n".join(el.value for el in at.markdown)
     assert "#1 Powerhouse" in ladder_md
     assert "Best Q" in ladder_md
+    assert any("Interactions, Synergies & Matchups" in ex.label for ex in at.expander)
 
     # Switch to Seasonal Arena (2 decks together, 16 unique cards).
     fmt_sel = next(s for s in at.selectbox if s.label == "Format")
@@ -119,6 +121,7 @@ def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyP
     assert "Arena 1" in seasonal_md
     assert "Arena 2" in seasonal_md
     assert "16 unique cards" in seasonal_md
+    assert sum(1 for ex in at.expander if "Interactions, Synergies & Matchups" in ex.label) >= 2
 
     # Switch to Arena 2 only + click "Exclude my current in-game deck".
     seasonal_radio = next(r for r in at.radio if r.label == "Seasonal Arena Setup")
