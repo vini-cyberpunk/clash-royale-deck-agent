@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import random
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import pandas as pd
 from typer.testing import CliRunner
 
+from cr_agent.ml import DeckValidityGate, SynergyLightGBMModel
 from cr_agent.optimizer import load_seed_meta_decks
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -63,12 +65,74 @@ def test_recommend_decks_cli_with_parquet_corpus(tmp_path: Path) -> None:
             "--no-expand-variants",
             "--top-k",
             "2",
+            "--synergy-model",
+            str(tmp_path / "missing_synergy.joblib"),
+            "--validity-gate",
+            str(tmp_path / "missing_gate.joblib"),
         ],
     )
     assert cli_result.exit_code == 0, cli_result.output
+    assert "Using DefaultSynergyScorer fallback" in cli_result.output
     assert "Solver status: OPTIMAL" in cli_result.output
     assert "Set #1 | Q_set=" in cli_result.output
     assert "Set #2 | Q_set=" in cli_result.output
     assert "unique_cards=32" in cli_result.output
     assert "Pillars: M=" in cli_result.output
+    assert "(Lv" in cli_result.output
     assert "https://link.clashroyale.com/en?clashroyale://copyDeck?deck=" in cli_result.output
+
+    # When both artifacts exist, CLI automatically uses HybridSynergyScorer.
+    rng = random.Random(5)
+    match_rows = []
+    for idx in range(60):
+        d_a, d_b = rng.sample(seed_decks, 2)
+        match_rows.append(
+            {
+                "match_id": f"m_{idx}",
+                "battle_time_sec": 1_766_000_000 + idx * 60,
+                "pool": "equal_level",
+                "deck_a": sorted(d_a.card_ids),
+                "deck_b": sorted(d_b.card_ids),
+                "evo_a": sorted(d_a.required_evo_card_ids),
+                "evo_b": sorted(d_b.required_evo_card_ids),
+                "hero_a": sorted(d_a.required_hero_card_ids),
+                "hero_b": sorted(d_b.required_hero_card_ids),
+                "levels_a": [16] * 8,
+                "levels_b": [16] * 8,
+                "tower_a": d_a.tower_troop_id,
+                "tower_b": d_b.tower_troop_id,
+                "tower_level_a": 16,
+                "tower_level_b": 16,
+                "winner": rng.randint(0, 1),
+            }
+        )
+    equal_df = pd.DataFrame(match_rows)
+    model_a = SynergyLightGBMModel(lgbm_params={"n_estimators": 15, "num_leaves": 15})
+    train_df, _ = model_a.fit(equal_df, val_fraction=0.2)
+    gate = DeckValidityGate().fit(train_df)
+    model_path = tmp_path / "synergy_lgbm.joblib"
+    gate_path = tmp_path / "validity_gate.joblib"
+    model_a.save(model_path)
+    gate.save(gate_path)
+
+    hybrid_result = runner.invoke(
+        mod.app,
+        [
+            "--player-json",
+            str(_FIXTURES_DIR / "player.json"),
+            "--battlelog-json",
+            str(_FIXTURES_DIR / "battlelog.json"),
+            "--meta-decks",
+            str(parquet_path),
+            "--mode",
+            "general",
+            "--synergy-model",
+            str(model_path),
+            "--validity-gate",
+            str(gate_path),
+        ],
+    )
+    assert hybrid_result.exit_code == 0, hybrid_result.output
+    assert "Using HybridSynergyScorer" in hybrid_result.output
+    assert "Solver status: OPTIMAL" in hybrid_result.output
+    assert "EVO" in hybrid_result.output or "HERO" in hybrid_result.output

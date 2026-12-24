@@ -311,6 +311,7 @@ def test_train_baseline_script_end_to_end(tmp_path: Path) -> None:
         models_dir=tmp_path / "models",
     )
     assert (tmp_path / "models" / "synergy_lgbm.joblib").exists()
+    assert (tmp_path / "models" / "validity_gate.joblib").exists()
     assert (tmp_path / "models" / "level_calibrator.joblib").exists()
     assert (tmp_path / "models" / "error_analysis.json").exists()
     assert report["anti_bullshit"]["n_broken"] == 50
