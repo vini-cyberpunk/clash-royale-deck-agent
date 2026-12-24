@@ -51,7 +51,7 @@ from cr_agent.optimizer.solver import (
     optimize_deck_sets,
     order_deck_slots,
 )
-from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
+from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle, top_skill_labels
 from cr_agent.scoring.evaluator import (
     DeckScoreBreakdown,
     MetaDeck,
@@ -97,6 +97,11 @@ _MODE_LABELS: dict[str, str] = {
     ScoringMode.LADDER_PUSH.value: "Ladder Push (Levels)",
     ScoringMode.BALANCED.value: "Balanced (Personal)",
     ScoringMode.LEVEL_CAPPED.value: "Level-Capped (Tournament)",
+}
+_PERSONALIZATION_LABELS: dict[float, str] = {
+    0.0: "Pure Meta (0%)",
+    0.5: "Skill Transfer (50%)",
+    1.0: "Comfort (100%)",
 }
 _RATING_OPTIONS: dict[str, Literal["solid", "decent", "weak"]] = {
     "Solid": "solid",
@@ -500,6 +505,7 @@ def _render_deck_card_html(
     icon_map: dict[int, dict[str, str]],
     mode: ScoringMode,
     slot_label: str | None = None,
+    personalization_strength: float = 0.0,
 ) -> str:
     safe_name = html.escape(deck.name)
     safe_arch = html.escape(deck.archetype.value)
@@ -519,7 +525,7 @@ def _render_deck_card_html(
         f"L {deck.level_score:.2f}",
         f"E {deck.evo_tower_score:.2f}",
     ]
-    if mode not in (ScoringMode.GENERAL, ScoringMode.HIGH_LADDER):
+    if mode not in (ScoringMode.GENERAL, ScoringMode.HIGH_LADDER) or personalization_strength > 0.0:
         pillar_parts.append(f"A {deck.affinity_score:.2f}")
     pillar_parts.append(f"S {deck.synergy_score:.2f}")
     pillar_strip = " · ".join(pillar_parts)
@@ -690,6 +696,7 @@ def _render_single_deck_tile(
     mode: ScoringMode,
     slot_label: str | None = None,
     matchup_report: MatchupReport | None = None,
+    personalization_strength: float = 0.0,
 ) -> None:
     ordered_ids = order_deck_slots(
         deck.card_ids,
@@ -706,6 +713,7 @@ def _render_single_deck_tile(
             icon_map,
             mode,
             slot_label=slot_label,
+            personalization_strength=personalization_strength,
         ),
         unsafe_allow_html=True,
     )
@@ -731,6 +739,7 @@ def main() -> None:
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
     st.session_state.setdefault("selected_format", GameFormat.CLAN_WAR.value)
     st.session_state.setdefault("selected_mode", ScoringMode.GENERAL.value)
+    st.session_state.setdefault("personalization_strength", 0.0)
     st.session_state.setdefault("expand_variants", False)
     st.session_state.setdefault("seasonal_mode", "together")
     if st.session_state.pop("_apply_high_ladder_defaults", False):
@@ -800,7 +809,7 @@ def main() -> None:
             elif not st.session_state["use_demo"]:
                 st.warning("Enter a valid Clash Royale #TAG (or tap **Try Demo** below).")
 
-    c_fmt, c_mode, c_demo = st.columns([1.8, 1.5, 1.0])
+    c_fmt, c_mode, c_pers, c_demo = st.columns([1.6, 1.4, 1.3, 0.9])
     with c_fmt:
         format_options = list(_FORMAT_LABELS.keys())
         cur_fmt_val = str(st.session_state["selected_format"])
@@ -823,6 +832,17 @@ def main() -> None:
             format_func=lambda m: _MODE_LABELS[m],
             key="selected_mode",
         )
+    with c_pers:
+        pers_options = list(_PERSONALIZATION_LABELS.keys())
+        cur_pers = float(st.session_state["personalization_strength"])
+        if cur_pers not in pers_options:
+            st.session_state["personalization_strength"] = 0.0
+        st.selectbox(
+            "Personalization",
+            options=pers_options,
+            format_func=lambda v: _PERSONALIZATION_LABELS[v],
+            key="personalization_strength",
+        )
     with c_demo:
         st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
         if st.button("🎮 Try Demo", width="stretch"):
@@ -836,6 +856,7 @@ def main() -> None:
 
     game_format = GameFormat(str(st.session_state["selected_format"]))
     mode = ScoringMode(str(st.session_state["selected_mode"]))
+    personalization_strength = float(st.session_state["personalization_strength"])
 
     seasonal_mode = "together"
     if game_format is GameFormat.SEASONAL_ARENA:
@@ -1020,6 +1041,7 @@ def main() -> None:
         game_format.value,
         effective_num_decks,
         mode.value,
+        personalization_strength,
         expand_variants,
         must_include_ids,
         effective_excluded_ids,
@@ -1050,6 +1072,7 @@ def main() -> None:
                         game_format=game_format,
                         num_decks=effective_num_decks,
                         mode=mode,
+                        personalization_strength=personalization_strength,
                         must_include_cards=frozenset(must_include_ids),
                         excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
@@ -1067,6 +1090,13 @@ def main() -> None:
         if result.solutions
         else "Infeasible"
     )
+    skill_chip_html = ""
+    if playstyle.card_mastery_scores or not playstyle.is_neutral_fallback:
+        skill_str = html.escape(" · ".join(top_skill_labels(playstyle, top_n=3)))
+        skill_chip_html = (
+            f'<span class="cr-kpi-chip">🧠 Top Skill Profile '
+            f"<strong>{skill_str}</strong></span>"
+        )
     st.markdown(
         '<div class="cr-kpi-strip">'
         f'<span class="cr-kpi-chip">👤 <strong>{safe_player}</strong></span>'
@@ -1075,6 +1105,7 @@ def main() -> None:
         f'<span class="cr-kpi-chip">🃏 Unlocked <strong>{len(player_levels)}</strong></span>'
         f'<span class="cr-kpi-chip">⚙️ <strong>{html.escape(result.status)}</strong></span>'
         f'<span class="cr-kpi-chip">🏆 {q_metric_name} <strong>{best_q_label}</strong></span>'
+        f"{skill_chip_html}"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -1156,6 +1187,7 @@ def main() -> None:
                             mode,
                             slot_label=slot_label,
                             matchup_report=matchup_reports.get(deck.deck_id),
+                            personalization_strength=personalization_strength,
                         )
                 else:
                     st.markdown(
@@ -1183,6 +1215,7 @@ def main() -> None:
                                 mode,
                                 slot_label=label,
                                 matchup_report=matchup_reports.get(deck.deck_id),
+                                personalization_strength=personalization_strength,
                             )
 
             # --- 5-Second Feedback Card ---
@@ -1244,6 +1277,7 @@ def main() -> None:
                             player_tag_hash=hash_player_tag(player.tag),
                             mode=mode.value,
                             game_format=game_format.value,
+                            personalization_strength=personalization_strength,
                             q_set=round(best_sol.set_score.total_score, 4),
                             deck_ids=tuple(d.deck_id for d in best_sol.decks),
                             pillar_summary=pillar_summary,

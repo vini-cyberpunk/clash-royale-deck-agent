@@ -41,6 +41,7 @@ class DeckFeedback(BaseModel):
     player_tag_hash: str
     mode: str
     game_format: str = "clan_war"
+    personalization_strength: float = 0.0
     q_set: float
     deck_ids: tuple[str, ...]
     pillar_summary: dict[str, float] = Field(default_factory=dict)
