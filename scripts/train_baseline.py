@@ -14,6 +14,7 @@ import typer
 from cr_agent.ml.evaluation import run_error_analysis
 from cr_agent.ml.level_calibrator import CalibratorBackend, LevelCalibratorModel
 from cr_agent.ml.synergy_lgbm import CalibrationMethod, SynergyLightGBMModel
+from cr_agent.ml.validity_gate import DeckValidityGate, HybridSynergyScorer
 from cr_agent.optimizer.solver import load_seed_meta_decks
 from cr_agent.scoring.evaluator import MetaDeck
 
@@ -110,8 +111,13 @@ def train_and_evaluate(
         raise ValueError("No equal_level matches found; cannot train Model A")
 
     model_a = SynergyLightGBMModel(calibration_method=calibration_method)
-    _, val_equal_df = model_a.fit(equal_df, val_fraction=val_fraction)
+    train_equal_df, val_equal_df = model_a.fit(equal_df, val_fraction=val_fraction)
     model_a.save(models_dir / "synergy_lgbm.joblib")
+
+    validity_gate = DeckValidityGate()
+    validity_gate.fit(train_equal_df)
+    validity_gate.save(models_dir / "validity_gate.joblib")
+    hybrid_scorer = HybridSynergyScorer(model_a, validity_gate)
 
     model_b: LevelCalibratorModel | None = None
     val_unequal_df = pd.DataFrame()
@@ -121,7 +127,7 @@ def train_and_evaluate(
         model_b.save(models_dir / "level_calibrator.joblib")
 
     report = run_error_analysis(
-        model_a,
+        hybrid_scorer,
         model_b,
         val_equal_df,
         val_unequal_df,
