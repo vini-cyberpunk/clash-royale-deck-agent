@@ -113,6 +113,29 @@ async def test_leaderboard_limit_must_be_positive(api_settings: ClashRoyaleSetti
     async with ClashRoyaleClient(api_settings) as client:
         with pytest.raises(ValueError, match="limit must be >= 1"):
             await client.get_leaderboard_players(170000008, limit=0)
+        with pytest.raises(ValueError, match="limit must be >= 1"):
+            await client.get_location_player_rankings("global", limit=0)
+        with pytest.raises(ValueError, match="location_id must not be empty"):
+            await client.get_location_player_rankings("   ", limit=10)
+
+
+async def test_get_location_player_rankings(api_settings: ClashRoyaleSettings) -> None:
+    payload = {
+        "items": [
+            {"tag": "#2PP", "name": "GlobalOne", "rank": 1, "trophies": 9000, "expLevel": 65}
+        ]
+    }
+    with respx.mock(assert_all_called=True) as mock_router:
+        route = mock_router.get(
+            "https://proxy.royaleapi.dev/v1/locations/global/rankings/players",
+            params={"limit": "25"},
+        ).mock(return_value=httpx.Response(200, json=payload))
+        async with ClashRoyaleClient(api_settings) as client:
+            rankings = await client.get_location_player_rankings("global", limit=25)
+
+    assert route.call_count == 1
+    assert len(rankings.items) == 1
+    assert rankings.items[0].tag == "#2PP"
 
 
 async def test_retry_backoff_on_429_and_5xx_then_success(

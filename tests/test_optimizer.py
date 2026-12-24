@@ -143,9 +143,10 @@ def test_end_to_end_real_fixtures_and_constraints() -> None:
 
     playstyle = profile_playstyle(player, battlelog)
     assert playstyle.target_level == 16.0
-    assert playstyle.matches_analyzed == 28
-    assert playstyle.wins_analyzed > 0
-    assert playstyle.is_neutral_fallback is False
+    # Real fixture contains only Crazy_Arena_Legendary (eventDeck + modifiers), boatBattle, and 2v2;
+    # strict competitive filtering excludes all of them and triggers neutral fallback.
+    assert playstyle.matches_analyzed == 0
+    assert playstyle.is_neutral_fallback is True
 
     # Top-3 distinct 4-deck sets
     result = optimize_deck_sets(

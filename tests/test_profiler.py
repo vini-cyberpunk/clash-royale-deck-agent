@@ -81,6 +81,15 @@ def _make_battle(
                 }
                 for cid in cids
             ],
+            "supportCards": [
+                {
+                    "id": 159000000,
+                    "name": "Tower Princess",
+                    "level": 15,
+                    "maxLevel": 16,
+                    "rarity": "common",
+                }
+            ],
         }
 
     team = [_part(team_tag, team_crowns, team_cards)]
@@ -92,6 +101,8 @@ def _make_battle(
         {
             "type": battle_type,
             "battleTime": battle_time,
+            "deckSelection": "collection",
+            "gameMode": {"id": 72000006, "name": "Ladder"},
             "team": team,
             "opponent": opp,
         }
