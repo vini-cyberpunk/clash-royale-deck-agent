@@ -301,6 +301,23 @@ def test_empirical_bayes_percentiles_and_level_capped_mode() -> None:
     )
     assert ladder_max.total_score > ladder_under.total_score
 
+    # GENERAL mode must be completely invariant to playstyle affinity (A = 0.0).
+    biased_ps = ps.model_copy(
+        update={
+            "archetype_affinity": {
+                arch: (1.0 if arch is DeckArchetype.CYCLE else 0.0) for arch in DeckArchetype
+            },
+            "mean_elixir": 4.8,
+        }
+    )
+    gen_neutral = evaluate_deck(
+        d_mid, maxed, ps, meta_percentile=0.5, mode=ScoringMode.GENERAL
+    )
+    gen_biased = evaluate_deck(
+        d_mid, maxed, biased_ps, meta_percentile=0.5, mode=ScoringMode.GENERAL
+    )
+    assert gen_neutral.total_score == pytest.approx(gen_biased.total_score)
+
 
 def test_synergy_scorer_and_deck_set_score_formula() -> None:
     scorer = DefaultSynergyScorer(penalty_per_swap=0.20)
