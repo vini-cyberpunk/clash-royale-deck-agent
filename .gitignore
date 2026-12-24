@@ -10,6 +10,7 @@ venv/
 # Raw API data captures & trained ML artifacts
 data/raw/
 data/meta_decks.parquet
+data/feedback/
 /models/
 
 # Python caches & build artifacts

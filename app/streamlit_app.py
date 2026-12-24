@@ -5,18 +5,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+from typing import Any, Literal, cast
 
 import pandas as pd
 import streamlit as st
+from pydantic import SecretStr
 
 from cr_agent.agent.coach import CoachTools, DeckCoachAgent
-from cr_agent.api.client import ClashRoyaleClient, ClashRoyaleSettings
+from cr_agent.api.client import DEFAULT_BASE_URL, ClashRoyaleClient, ClashRoyaleSettings
 from cr_agent.domain.cards import (
     CARD_REGISTRY,
     TOWER_TROOP_NAMES,
     DeckArchetype,
     get_card_metadata,
+)
+from cr_agent.feedback.store import (
+    FEEDBACK_REASON_TAGS,
+    DeckFeedback,
+    hash_player_tag,
+    submit_feedback,
 )
 from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, PlayerProfile
@@ -37,10 +46,51 @@ from cr_agent.scoring.evaluator import (
 
 _FIXTURE_PLAYER = Path("tests/fixtures/player.json")
 _FIXTURE_BATTLELOG = Path("tests/fixtures/battlelog.json")
+_ARTIFACTS_DIR = Path("artifacts")
 _LIVE_META_PARQUET = Path("data/meta_decks.parquet")
 _SEED_META_JSON = Path("data/seed_meta_decks.json")
-_SYNERGY_MODEL_PATH = Path("models/synergy_lgbm.joblib")
-_VALIDITY_GATE_PATH = Path("models/validity_gate.joblib")
+_MODELS_DIR = Path("models")
+
+_RATING_OPTIONS: dict[str, Literal["solid", "decent", "weak"]] = {
+    "Solid": "solid",
+    "Decent": "decent",
+    "Weak": "weak",
+}
+
+
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.environ.get(key, default).strip()
+
+
+def _hydrate_env_from_secrets() -> None:
+    """Propagate optional secrets (e.g., GEMINI_API_KEY) to process env for agent tools."""
+    for key in ("GEMINI_API_KEY", "OPENAI_API_KEY", "FEEDBACK_WEBHOOK_URL"):
+        val = _get_secret_or_env(key)
+        if val and not os.environ.get(key):
+            os.environ[key] = val
+
+
+def _discover_meta_corpus_options() -> list[Path]:
+    candidates = [
+        _ARTIFACTS_DIR / "meta_decks.parquet",
+        _LIVE_META_PARQUET,
+        _SEED_META_JSON,
+    ]
+    return [path for path in candidates if path.exists()]
+
+
+def _discover_ml_artifact_pair() -> tuple[Path, Path] | None:
+    for base_dir in (_ARTIFACTS_DIR, _MODELS_DIR):
+        syn = base_dir / "synergy_lgbm.joblib"
+        gate = base_dir / "validity_gate.joblib"
+        if syn.exists() and gate.exists():
+            return syn, gate
+    return None
 
 
 def _load_meta_corpus(path: Path) -> list[MetaDeck]:
@@ -71,23 +121,49 @@ def _load_meta_corpus(path: Path) -> list[MetaDeck]:
 
 @st.cache_resource
 def _load_scorer() -> tuple[SynergyScorer | None, str]:
-    if _SYNERGY_MODEL_PATH.exists() and _VALIDITY_GATE_PATH.exists():
-        scorer = HybridSynergyScorer.from_paths(_SYNERGY_MODEL_PATH, _VALIDITY_GATE_PATH)
-        return scorer, "HybridSynergyScorer (LightGBM + DeckValidityGate)"
-    return None, "DefaultSynergyScorer (train baseline to enable ML scoring)"
+    pair = _discover_ml_artifact_pair()
+    if pair is not None:
+        syn_path, gate_path = pair
+        scorer = HybridSynergyScorer.from_paths(syn_path, gate_path)
+        return scorer, f"HybridSynergyScorer ({syn_path.parent.name}/)"
+    return None, "DefaultSynergyScorer (no trained artifacts found)"
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _fetch_live_player_raw(
+    tag: str,
+    api_token: str,
+    base_url: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Cache raw Supercell API player & battlelog payloads for 5 minutes per tag."""
+
+    async def _fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        settings = ClashRoyaleSettings(
+            _env_file=None,
+            api_token=SecretStr(api_token),
+            base_url=base_url or DEFAULT_BASE_URL,
+        )
+        async with ClashRoyaleClient(settings) as client:
+            return await client.get_player_raw(tag), await client.get_battlelog_raw(tag)
+
+    return asyncio.run(_fetch())
 
 
 def _load_player_data(
-    source: str,
+    use_demo: bool,
     tag_input: str,
 ) -> tuple[PlayerProfile, PlayerPlaystyle]:
-    if source == "Live API (#TAG)":
-
-        async def _fetch() -> tuple[PlayerProfile, list[BattleLogEntry]]:
-            async with ClashRoyaleClient(ClashRoyaleSettings()) as client:
-                return await client.get_player(tag_input), await client.get_battlelog(tag_input)
-
-        player, battlelog = asyncio.run(_fetch())
+    if not use_demo:
+        token = _get_secret_or_env("CR_API_TOKEN")
+        if not token:
+            raise ValueError(
+                "CR_API_TOKEN is not configured. Add it to Streamlit secrets / .env, "
+                "or click 'Try Demo Account'."
+            )
+        base_url = _get_secret_or_env("CR_API_BASE_URL", DEFAULT_BASE_URL)
+        player_raw, battlelog_raw = _fetch_live_player_raw(tag_input, token, base_url)
+        player = PlayerProfile.model_validate(player_raw)
+        battlelog = [BattleLogEntry.model_validate(item) for item in battlelog_raw]
     else:
         player = PlayerProfile.model_validate(
             json.loads(_FIXTURE_PLAYER.read_text(encoding="utf-8"))
@@ -119,28 +195,36 @@ def _format_card_badge(
 
 
 def main() -> None:
-    """Render the interactive Streamlit optimizer and AI strategist dashboard."""
+    """Render the interactive Streamlit optimizer, feedback widget, and strategist chat."""
     st.set_page_config(
         page_title="Clash Royale 4-Deck Optimizer",
         layout="wide",
     )
+    _hydrate_env_from_secrets()
+
     st.title("Clash Royale 4-Unique-Deck Optimizer")
-    st.caption("32-card disjoint CP-SAT solver · 5-pillar evaluator · Counterfactual ROI advisor")
+    st.caption(
+        "32-card disjoint CP-SAT solver · 5-pillar evaluator · Counterfactual ROI advisor"
+    )
+
+    if "use_demo" not in st.session_state:
+        st.session_state["use_demo"] = False
 
     scorer, scorer_label = _load_scorer()
     st.sidebar.header("Player & Solver Settings")
     st.sidebar.caption(f"Synergy scorer: {scorer_label}")
 
-    source = st.sidebar.radio("Player source", ["Local Fixture", "Live API (#TAG)"])
+    if st.sidebar.button("Try Demo Account", use_container_width=True):
+        st.session_state["use_demo"] = True
     tag_input = st.sidebar.text_input(
-        "Player tag",
+        "Clash Royale #TAG",
         value="#2PP",
-        disabled=source != "Live API (#TAG)",
+        help="Enter your player tag to fetch live levels & Evolutions (cached 5 min).",
     )
+    if st.sidebar.button("Load Live #TAG", type="primary", use_container_width=True):
+        st.session_state["use_demo"] = False
 
-    corpus_options = [
-        str(p) for p in (_LIVE_META_PARQUET, _SEED_META_JSON) if p.exists()
-    ]
+    corpus_options = [str(p) for p in _discover_meta_corpus_options()]
     selected_corpus = st.sidebar.selectbox("Meta corpus", options=corpus_options)
 
     mode_str = st.sidebar.selectbox(
@@ -167,10 +251,13 @@ def main() -> None:
     )
 
     try:
-        player, playstyle = _load_player_data(source, tag_input)
+        player, playstyle = _load_player_data(bool(st.session_state["use_demo"]), tag_input)
         meta_decks = _load_meta_corpus(Path(selected_corpus))
     except Exception as exc:  # pragma: no cover - interactive UI boundary
-        st.error(f"Failed to load data: {exc}")
+        st.error(f"Could not load player data: {exc}")
+        if st.button("Switch to Demo Account"):
+            st.session_state["use_demo"] = True
+            st.rerun()
         st.stop()
 
     player_levels = {
@@ -245,6 +332,61 @@ def main() -> None:
                     )
                 )
                 st.link_button("Copy Deck to Clash Royale", sol.copy_urls[deck.deck_id])
+
+    # --- 5-Second Feedback Card ---
+    if result.solutions:
+        best_sol = result.solutions[0]
+        st.divider()
+        with st.container(border=True):
+            st.subheader("5-Second Feedback")
+            st.caption("How do these 4 decks feel for your account? (Player tag is SHA-256 hashed)")
+            selected_rating = st.pills(
+                "Rating",
+                options=list(_RATING_OPTIONS.keys()),
+                selection_mode="single",
+                key="fb_rating",
+            )
+            selected_reasons = st.pills(
+                "Quick tags (optional)",
+                options=list(FEEDBACK_REASON_TAGS),
+                selection_mode="multi",
+                key="fb_reasons",
+            )
+            comment = st.text_input(
+                "Optional 1-line note",
+                placeholder="e.g., Deck 2 feels great, wish Mortar was higher level",
+                key="fb_comment",
+            )
+            if st.button("Submit Feedback"):
+                if not selected_rating:
+                    st.warning("Pick a quick rating first (Solid, Decent, or Weak).")
+                else:
+                    n_decks = len(best_sol.decks)
+                    pillar_summary = {
+                        "M": round(sum(d.meta_score for d in best_sol.decks) / n_decks, 4),
+                        "L": round(sum(d.level_score for d in best_sol.decks) / n_decks, 4),
+                        "E": round(sum(d.evo_tower_score for d in best_sol.decks) / n_decks, 4),
+                        "A": round(sum(d.affinity_score for d in best_sol.decks) / n_decks, 4),
+                        "S": round(sum(d.synergy_score for d in best_sol.decks) / n_decks, 4),
+                    }
+                    fb = DeckFeedback(
+                        player_tag_hash=hash_player_tag(player.tag),
+                        mode=mode.value,
+                        q_set=round(best_sol.set_score.total_score, 4),
+                        deck_ids=tuple(d.deck_id for d in best_sol.decks),
+                        pillar_summary=pillar_summary,
+                        rating=_RATING_OPTIONS[str(selected_rating)],
+                        reason_tags=list(cast(list[str], selected_reasons or [])),
+                        comment=comment.strip() or None,
+                    )
+                    outcome = submit_feedback(
+                        fb,
+                        webhook_url=_get_secret_or_env("FEEDBACK_WEBHOOK_URL") or None,
+                    )
+                    if outcome.posted_webhook or outcome.saved_local:
+                        st.toast("Thanks! Feedback saved.", icon="✅")
+                    else:
+                        st.warning("Could not persist feedback right now.")
 
     st.divider()
     st.subheader("Counterfactual Upgrade & Evo/Hero ROI Advisor")

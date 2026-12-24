@@ -1,0 +1,14 @@
+# Lightweight CPU-only runtime dependencies for Streamlit Community Cloud (no torch).
+httpx>=0.27,<1.0
+joblib>=1.4,<2.0
+lightgbm>=4.5,<5.0
+numpy>=2.0,<4.0
+ortools>=9.11,<10.0
+pandas>=2.2,<4.0
+pyarrow>=18.0,<24.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+scikit-learn>=1.5,<2.0
+streamlit>=1.36,<2.0
+typer>=0.12,<1.0
+-e . --no-deps
