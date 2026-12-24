@@ -1,0 +1,207 @@
+"""Offline unit and integration tests for the OR-Tools CP-SAT 4-deck optimizer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cr_agent.domain import DeckArchetype
+from cr_agent.models import BattleLogEntry, CardCatalogResponse, PlayerProfile
+from cr_agent.optimizer import (
+    OptimizerConfig,
+    build_deck_copy_url,
+    load_seed_meta_decks,
+    optimize_deck_sets,
+    solve_from_breakdowns,
+)
+from cr_agent.profiler import profile_playstyle
+from cr_agent.scoring import DeckScoreBreakdown, ScoringMode, score_deck_set
+
+_FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+
+def _synthetic_breakdown(
+    deck_id: str,
+    card_ids: tuple[int, ...],
+    archetype: DeckArchetype,
+    score: float,
+) -> DeckScoreBreakdown:
+    return DeckScoreBreakdown(
+        deck_id=deck_id,
+        name=deck_id,
+        archetype=archetype,
+        card_ids=card_ids,
+        tower_troop_id=159000000,
+        avg_elixir=3.5,
+        meta_score=score / 100.0,
+        level_score=score / 100.0,
+        evo_tower_score=score / 100.0,
+        affinity_score=score / 100.0,
+        synergy_score=1.0,
+        total_score=score,
+        smoothed_win_rate=0.5,
+        weighted_deficit=0.0,
+    )
+
+
+def test_anti_greedy_global_optimum() -> None:
+    """CP-SAT must beat greedy when grabbing the top deck forces a weak Deck 4."""
+    # Disjoint globally optimal 4-deck set (32 unique cards, 4 distinct archetypes, all score 80):
+    #   opt_1: 1..8, opt_2: 9..16, opt_3: 17..24, opt_4: 25..32
+    # Trap greedy deck:
+    #   trap_top: overlaps card 1, 9, 17, 25 across ALL 4 optimal decks, score 86!
+    # Greedy picks trap_top (86), blocking opt_1..opt_4, leaving only weak_1..weak_3 (score 30)!
+    candidates = [
+        _synthetic_breakdown(
+            "trap_top",
+            (1, 9, 17, 25, 101, 102, 103, 104),
+            DeckArchetype.CYCLE,
+            86.0,
+        ),
+        _synthetic_breakdown("opt_1", tuple(range(1, 9)), DeckArchetype.CYCLE, 80.0),
+        _synthetic_breakdown("opt_2", tuple(range(9, 17)), DeckArchetype.BEATDOWN, 80.0),
+        _synthetic_breakdown("opt_3", tuple(range(17, 25)), DeckArchetype.BAIT, 80.0),
+        _synthetic_breakdown("opt_4", tuple(range(25, 33)), DeckArchetype.SIEGE, 80.0),
+        _synthetic_breakdown("weak_1", tuple(range(201, 209)), DeckArchetype.BEATDOWN, 30.0),
+        _synthetic_breakdown("weak_2", tuple(range(209, 217)), DeckArchetype.BAIT, 30.0),
+        _synthetic_breakdown("weak_3", tuple(range(217, 225)), DeckArchetype.SIEGE, 30.0),
+    ]
+
+    # Simulate naive greedy selection sorted by descending Q(d | P).
+    greedy_chosen: list[DeckScoreBreakdown] = []
+    used: set[int] = set()
+    for deck in sorted(candidates, key=lambda b: b.total_score, reverse=True):
+        if len(greedy_chosen) == 4:
+            break
+        if not (used & set(deck.card_ids)):
+            greedy_chosen.append(deck)
+            used.update(deck.card_ids)
+    assert [d.deck_id for d in greedy_chosen] == ["trap_top", "weak_1", "weak_2", "weak_3"]
+    greedy_score = score_deck_set(greedy_chosen).total_score
+
+    solutions, status = solve_from_breakdowns(candidates, OptimizerConfig(max_per_archetype=1))
+    assert status == "OPTIMAL"
+    assert len(solutions) == 1
+    best = solutions[0]
+    assert {d.deck_id for d in best.decks} == {"opt_1", "opt_2", "opt_3", "opt_4"}
+    assert best.unique_card_count == 32
+    assert best.set_score.total_score > greedy_score
+    assert best.set_score.total_score == pytest.approx(82.0)
+
+
+def test_seed_corpus_validity_against_card_catalog() -> None:
+    catalog = CardCatalogResponse.model_validate(
+        json.loads((_FIXTURES_DIR / "cards.json").read_text(encoding="utf-8"))
+    )
+    cards_by_id = {item.id: item for item in catalog.items}
+    support_ids = {item.id for item in catalog.support_items}
+
+    seed_decks = load_seed_meta_decks()
+    assert 24 <= len(seed_decks) <= 40
+    for deck in seed_decks:
+        assert len(deck.card_ids) == 8
+        assert len(set(deck.card_ids)) == 8
+        assert deck.tower_troop_id in support_ids
+        for cid in deck.card_ids:
+            assert cid in cards_by_id
+        for cid in deck.required_evo_card_ids:
+            assert cid in deck.card_ids
+            assert cards_by_id[cid].supports_evolution, f"{deck.deck_id}: {cid} has no Evo"
+        for cid in deck.required_hero_card_ids:
+            assert cid in deck.card_ids
+            assert cards_by_id[cid].supports_hero, f"{deck.deck_id}: {cid} has no Hero"
+
+
+def test_build_deck_copy_url_format_and_validation() -> None:
+    ids = [26000021, 26000014, 27000000, 26000038, 26000030, 26000010, 28000000, 28000011]
+    url = build_deck_copy_url(ids, 159000000)
+    assert url == (
+        "https://link.clashroyale.com/en?clashroyale://copyDeck"
+        "?deck=26000021;26000014;27000000;26000038;26000030;26000010;28000000;28000011"
+        "&l=Royals&tt=159000000"
+    )
+    no_tt = build_deck_copy_url(ids)
+    assert "&tt=" not in no_tt
+
+    with pytest.raises(ValueError, match="8 unique card IDs"):
+        build_deck_copy_url(ids[:7])
+    with pytest.raises(ValueError, match="8 unique card IDs"):
+        build_deck_copy_url([*ids[:7], ids[0]])
+
+
+def test_end_to_end_real_fixtures_and_constraints() -> None:
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    battlelog = [
+        BattleLogEntry.model_validate(entry)
+        for entry in json.loads((_FIXTURES_DIR / "battlelog.json").read_text(encoding="utf-8"))
+    ]
+    seed_decks = load_seed_meta_decks()
+
+    playstyle = profile_playstyle(player, battlelog)
+    assert playstyle.target_level == 16.0
+    assert playstyle.matches_analyzed == 28
+    assert playstyle.wins_analyzed > 0
+    assert playstyle.is_neutral_fallback is False
+
+    # Top-3 distinct 4-deck sets
+    result = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(top_k=3, max_per_archetype=2, mode=ScoringMode.BALANCED),
+    )
+    assert result.status == "OPTIMAL"
+    assert result.feasible_count == len(seed_decks)
+    assert len(result.solutions) == 3
+
+    seen_sets: set[frozenset[str]] = set()
+    prev_score = 101.0
+    for sol in result.solutions:
+        assert len(sol.decks) == 4
+        assert sol.unique_card_count == 32
+        all_cards = [cid for deck in sol.decks for cid in deck.card_ids]
+        assert len(set(all_cards)) == 32
+        assert sol.set_score.total_score <= prev_score + 1e-6
+        prev_score = sol.set_score.total_score
+        key = frozenset(deck.deck_id for deck in sol.decks)
+        assert key not in seen_sets
+        seen_sets.add(key)
+        assert set(sol.copy_urls.keys()) == key
+        for url in sol.copy_urls.values():
+            assert url.startswith("https://link.clashroyale.com/en?clashroyale://copyDeck?deck=")
+
+    # Constraints: must_include, excluded_cards, excluded_archetypes, max_per_archetype=1
+    constrained = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            max_per_archetype=1,
+            must_include_cards=frozenset({26000021}),  # Hog Rider
+            excluded_cards=frozenset({26000009}),  # Golem
+            excluded_archetypes=frozenset({DeckArchetype.SIEGE}),
+            mode=ScoringMode.LEVEL_CAPPED,
+        ),
+    )
+    assert constrained.status == "OPTIMAL"
+    chosen = constrained.solutions[0].decks
+    chosen_cards = {cid for d in chosen for cid in d.card_ids}
+    assert len(chosen_cards) == 32
+    assert 26000021 in chosen_cards
+    assert 26000009 not in chosen_cards
+    assert DeckArchetype.SIEGE not in {d.archetype for d in chosen}
+    assert len({d.archetype for d in chosen}) == 4
+
+    # Infeasible must_include returns empty solutions cleanly
+    infeasible = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(must_include_cards=frozenset({99999999})),
+    )
+    assert infeasible.status == "INFEASIBLE"
+    assert infeasible.solutions == ()
