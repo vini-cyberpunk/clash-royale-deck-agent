@@ -17,13 +17,15 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv pip install --system -e ".[dev]"
+        run: |
+          uv venv
+          uv pip install -e ".[dev]"
 
       - name: Lint
-        run: ruff check
+        run: uv run --no-sync ruff check
 
       - name: Typecheck
-        run: mypy src
+        run: uv run --no-sync mypy src
 
       - name: Test
-        run: pytest
+        run: uv run --no-sync pytest
