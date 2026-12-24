@@ -19,6 +19,7 @@ from cr_agent.scoring.evaluator import (
     empirical_bayes_win_rate,
     evaluate_corpus,
     evaluate_deck,
+    get_form_slot_limits,
     score_deck_set,
 )
 
@@ -41,5 +42,6 @@ __all__ = [
     "empirical_bayes_win_rate",
     "evaluate_corpus",
     "evaluate_deck",
+    "get_form_slot_limits",
     "score_deck_set",
 ]

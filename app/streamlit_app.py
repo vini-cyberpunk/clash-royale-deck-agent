@@ -523,15 +523,15 @@ def _render_deck_card_html(
             pill_html = '<span class="cr-form-pill hero">CHAMP</span>'
         elif slot_idx == 2 and is_evo:
             tile_cls += " evo"
-            pill_html = '<span class="cr-form-pill evo">WILD</span>'
+            pill_html = '<span class="cr-form-pill evo">WILD · EVO</span>'
             img_url = urls.get("evo") or img_url
         elif slot_idx == 2 and is_hero:
             tile_cls += " hero"
-            pill_html = '<span class="cr-form-pill hero">WILD</span>'
+            pill_html = '<span class="cr-form-pill hero">WILD · HERO</span>'
             img_url = urls.get("hero") or img_url
         elif slot_idx == 2 and is_champ:
             tile_cls += " hero"
-            pill_html = '<span class="cr-form-pill hero">WILD</span>'
+            pill_html = '<span class="cr-form-pill hero">WILD · CHAMP</span>'
 
         if img_url and _is_safe_http_url(img_url):
             media_html = (

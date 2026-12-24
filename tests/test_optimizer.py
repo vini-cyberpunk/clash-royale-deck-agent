@@ -165,6 +165,16 @@ def test_order_deck_slots_places_evo_hero_wild_layout() -> None:
     assert ordered_champ[:2] == (50, 70)
     assert set(ordered_champ) == set(ids)
 
+    # 1 Evo + 1 Hero + 1 Champion -> (Slot 1 = Evo1, Slot 2 = Hero1, Slot 3 = Champion Wild)
+    ordered_all_three = order_deck_slots(
+        ids,
+        active_evolutions=[50],
+        active_heroes=[60],
+        champion_ids=[70],
+    )
+    assert ordered_all_three[:3] == (50, 60, 70)
+    assert set(ordered_all_three) == set(ids)
+
     # 0 Evos + 0 Heroes + 0 Champions -> original order preserved
     assert order_deck_slots(ids) == tuple(ids)
 

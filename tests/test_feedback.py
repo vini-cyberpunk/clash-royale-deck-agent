@@ -87,3 +87,26 @@ def test_submit_feedback_posts_webhook_and_falls_back_on_error(tmp_path: Path) -
     assert fail_res.saved_local is True
     assert fail_res.webhook_error is not None
     assert len(fb_path.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+
+def test_submit_feedback_follows_302_redirect(tmp_path: Path) -> None:
+    fb_path = tmp_path / "feedback_redirect.jsonl"
+    fb = _sample_feedback()
+    webhook = "https://script.google.com/macros/s/test/exec"
+    target = "https://script.googleusercontent.com/macros/echo?key=abc"
+
+    with (
+        respx.mock(assert_all_called=True) as mock_router,
+        httpx.Client(follow_redirects=True) as client,
+    ):
+        r1 = mock_router.post(webhook).mock(
+            return_value=httpx.Response(302, headers={"Location": target})
+        )
+        r2 = mock_router.get(target).mock(return_value=httpx.Response(200, json={"ok": True}))
+        res = submit_feedback(fb, webhook_url=webhook, local_path=fb_path, http_client=client)
+
+    assert r1.call_count == 1
+    assert r2.call_count == 1
+    assert res.posted_webhook is True
+    assert res.saved_local is True
+    assert res.webhook_error is None

@@ -233,6 +233,70 @@ def _elixir_lookup(
     return merged
 
 
+def get_form_slot_limits(trophies: int | None) -> tuple[int, int, int]:
+    """Return 2026 Clash Royale ``(max_evos, max_heroes_champs, max_total)`` slot limits."""
+    if trophies is None or trophies >= 3000:
+        return (2, 2, 3)  # Arena 10+: 1 Evo + 1 Hero/Champion + 1 Wild slot
+    if trophies >= 1300:
+        return (1, 1, 2)  # Arena 5-9: 1 Evo + 1 Hero/Champion slot
+    if trophies >= 600:
+        return (1, 0, 1)  # Arena 3-4: 1 Evo slot
+    return (0, 0, 0)  # Arena 1-2: no special form slots
+
+
+def _cap_active_forms(
+    active_evos_raw: Sequence[int],
+    active_heroes_raw: Sequence[int],
+    champion_ids: set[int],
+    limits: tuple[int, int, int],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Prioritize and cap active Evo/Hero forms to legal 2026 slot limits.
+
+    A Champion Evolution (e.g., Evolved Archer Queen) consumes both an Evo slot
+    and a Hero/Champion slot.
+    """
+    max_evos, max_hc, max_total = limits
+    rem_evo = max_evos
+    rem_hc = max_hc
+    rem_total = max_total
+
+    # Base Champions occupy Hero/Champion slots first.
+    champ_count = len(champion_ids)
+    rem_hc = max(0, rem_hc - champ_count)
+    rem_total = max(0, rem_total - champ_count)
+
+    kept_evos: list[int] = []
+    kept_heroes: list[int] = []
+    placed_evos: set[int] = set()
+
+    # Champion Evolutions consume an Evo slot (Champion already reserved its Hero/Champ slot).
+    for cid in active_evos_raw:
+        if cid in champion_ids and rem_evo >= 1 and rem_total >= 1:
+            kept_evos.append(cid)
+            placed_evos.add(cid)
+            rem_evo -= 1
+            rem_total -= 1
+
+    # Remaining non-Champion Evolutions consume 1 Evo slot.
+    for cid in active_evos_raw:
+        if cid not in placed_evos and rem_evo >= 1 and rem_total >= 1:
+            kept_evos.append(cid)
+            placed_evos.add(cid)
+            rem_evo -= 1
+            rem_total -= 1
+
+    # Active Heroes consume 1 Hero/Champion slot (skip cards already slotted as Champion).
+    for cid in active_heroes_raw:
+        if cid in champion_ids:
+            continue
+        if rem_hc >= 1 and rem_total >= 1:
+            kept_heroes.append(cid)
+            rem_hc -= 1
+            rem_total -= 1
+
+    return tuple(kept_evos), tuple(kept_heroes)
+
+
 def check_deck_feasibility(
     deck: MetaDeck,
     profile: PlayerProfile,
@@ -269,8 +333,12 @@ def check_deck_feasibility(
         if meta.is_champion or owned.rarity is CardRarity.CHAMPION:
             champion_count += 1
 
-    if champion_count > 1:
-        reasons.append(f"Deck contains {champion_count} Champions (max 1 allowed)")
+    _, max_hc, _ = get_form_slot_limits(profile.trophies)
+    if champion_count > max_hc:
+        reasons.append(
+            f"Deck contains {champion_count} Champions "
+            f"(max {max_hc} allowed for {profile.trophies} trophies)"
+        )
 
     if deck.is_substituted or deck.substitutions_count > 0:
         metas = [get_card_metadata(cid) for cid in deck.card_ids]
@@ -373,10 +441,22 @@ def evaluate_deck(
     req_evos = tuple(cid for cid in deck.required_evo_card_ids if cid in deck_card_set)
     req_heroes = tuple(cid for cid in deck.required_hero_card_ids if cid in deck_card_set)
 
-    active_evos = tuple(cid for cid in req_evos if cards_by_id[cid].has_evolution)
-    missing_evos = tuple(cid for cid in req_evos if not cards_by_id[cid].has_evolution)
-    active_heroes = tuple(cid for cid in req_heroes if cards_by_id[cid].has_hero)
-    missing_heroes = tuple(cid for cid in req_heroes if not cards_by_id[cid].has_hero)
+    champ_ids = {
+        cid
+        for cid in deck.card_ids
+        if get_card_metadata(cid).is_champion or cards_by_id[cid].rarity is CardRarity.CHAMPION
+    }
+    raw_active_evos = tuple(cid for cid in req_evos if cards_by_id[cid].has_evolution)
+    raw_active_heroes = tuple(cid for cid in req_heroes if cards_by_id[cid].has_hero)
+    slot_limits = get_form_slot_limits(profile.trophies)
+    active_evos, active_heroes = _cap_active_forms(
+        raw_active_evos,
+        raw_active_heroes,
+        champ_ids,
+        slot_limits,
+    )
+    missing_evos = tuple(cid for cid in req_evos if cid not in active_evos)
+    missing_heroes = tuple(cid for cid in req_heroes if cid not in active_heroes)
 
     total_required_forms = len(req_evos) + len(req_heroes)
     if total_required_forms == 0:
@@ -507,5 +587,6 @@ __all__ = [
     "empirical_bayes_win_rate",
     "evaluate_corpus",
     "evaluate_deck",
+    "get_form_slot_limits",
     "score_deck_set",
 ]

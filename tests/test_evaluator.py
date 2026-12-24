@@ -145,12 +145,46 @@ def test_feasibility_gates_fail_closed() -> None:
     no_tt_profile = _make_profile(include_tt=False)
     assert check_deck_feasibility(_base_hog_deck(), no_tt_profile).feasible is False
 
-    # Two Champions rejected
+    # Arena 10+ allows up to 2 Champions (using Hero/Champion + Wild slots).
     two_champ_cards = (*_HOG_26[:6], 26000065, 26000093)
     champ_profile = _make_profile(card_ids=two_champ_cards)
     champ_res = check_deck_feasibility(_base_hog_deck(card_ids=two_champ_cards), champ_profile)
-    assert champ_res.feasible is False
-    assert any("Champions" in r for r in champ_res.reasons)
+    assert champ_res.feasible is True
+
+    # Arena 5-9 (1300-2999 trophies) caps Hero/Champion slots at 1.
+    mid_arena_profile = champ_profile.model_copy(update={"trophies": 2000})
+    mid_res = check_deck_feasibility(_base_hog_deck(card_ids=two_champ_cards), mid_arena_profile)
+    assert mid_res.feasible is False
+    assert any("Champions" in r for r in mid_res.reasons)
+
+    # Arena 3-4 (600-1299 trophies) allows 0 Champions.
+    one_champ_cards = (*_HOG_26[:7], 26000065)
+    low_arena_profile = _make_profile(card_ids=one_champ_cards).model_copy(
+        update={"trophies": 900}
+    )
+    low_res = check_deck_feasibility(_base_hog_deck(card_ids=one_champ_cards), low_arena_profile)
+    assert low_res.feasible is False
+    assert any("max 0 allowed" in r for r in low_res.reasons)
+
+    # 2 Evos + 1 Hero + 1 Champion caps active forms to 3 total slots (Champion + 2 Evos).
+    over_cap_cards = (*_HOG_26[:7], 26000065)  # 26000065 = Mighty Miner (Champion)
+    over_cap_profile = _make_profile(
+        card_ids=over_cap_cards,
+        evo_levels={27000000: 1, 26000010: 1, 26000014: 2},
+    )
+    over_cap_deck = _base_hog_deck(
+        card_ids=over_cap_cards,
+        required_evo_card_ids=(27000000, 26000010),
+        required_hero_card_ids=(26000014,),
+    )
+    over_b = evaluate_deck(
+        over_cap_deck,
+        over_cap_profile,
+        _neutral_playstyle(target_level=16.0),
+        meta_percentile=0.5,
+    )
+    assert len(over_b.active_evolutions) == 2
+    assert len(over_b.active_heroes) == 0  # Champion reserved Hero/Champ slot, Wild used by Evo2.
 
 
 def test_feasibility_structural_sanity_for_substituted_decks() -> None:
