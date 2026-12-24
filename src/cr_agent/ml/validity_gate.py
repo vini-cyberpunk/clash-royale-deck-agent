@@ -86,13 +86,15 @@ class PairwiseCooccurrenceStats:
         self,
         card_ids: Sequence[int],
     ) -> tuple[float, float, float, float, float]:
-        """Return ``(zero_frac, mean_log_sup, min_log_sup, mean_pmi, min_pmi)``."""
+        """Return scale-invariant ``(zero_frac, mean_log_sup, min_log_sup, mean_pmi, min_pmi)``."""
         unique_sorted = sorted({int(c) for c in card_ids})
         if self.num_decks <= 0 or len(unique_sorted) < 2:
             return (1.0, 0.0, 0.0, 0.0, 0.0)
 
         eps = self.smoothing_eps
         denom_n = float(self.num_decks) + 2.0 * eps
+        # Scale pair counts per 1,000 decks so support stays invariant across corpus sizes.
+        support_scale = 1000.0 / float(self.num_decks)
         zero_count = 0
         log_supports: list[float] = []
         pmis: list[float] = []
@@ -100,7 +102,7 @@ class PairwiseCooccurrenceStats:
             pair_c = self.pair_counts.get((c1, c2), 0)
             if pair_c == 0:
                 zero_count += 1
-            log_supports.append(math.log1p(float(pair_c)))
+            log_supports.append(math.log1p(float(pair_c) * support_scale))
             c1_c = float(self.card_counts.get(c1, 0)) + eps
             c2_c = float(self.card_counts.get(c2, 0)) + eps
             pmi = math.log(((float(pair_c) + eps) * denom_n) / (c1_c * c2_c))
@@ -262,28 +264,34 @@ class DeckValidityGate:
         neg_count = max(len(unique_real) * max(1, neg_per_pos), 30)
         neg_decks = _sample_negative_decks(unique_real, neg_count, rng)
 
-        # Out-of-fold co-occurrence stats for positive real decks (zero memorization leakage).
+        # Out-of-fold co-occurrence stats for BOTH positives and negatives so they share
+        # the exact same distribution at every corpus size (no memorization or OOF skew).
         n_pos = len(unique_real)
+        n_neg = len(neg_decks)
         x_pos = np.zeros((n_pos, len(VALIDITY_FEATURE_NAMES)), dtype=np.float32)
+        x_neg = np.zeros((n_neg, len(VALIDITY_FEATURE_NAMES)), dtype=np.float32)
         if n_pos >= 10:
             n_splits = min(n_oof_folds, n_pos)
             kf = KFold(n_splits=n_splits, shuffle=True, random_state=self.random_state)
-            for fold_train_idx, fold_val_idx in kf.split(np.arange(n_pos)):
+            for fold_id, (fold_train_idx, fold_val_idx) in enumerate(kf.split(np.arange(n_pos))):
                 fold_decks = [unique_real[int(i)] for i in fold_train_idx]
                 fold_stats = PairwiseCooccurrenceStats.fit_from_decks(fold_decks)
                 for idx in fold_val_idx:
                     x_pos[int(idx)] = build_validity_feature_vector(
                         unique_real[int(idx)], fold_stats
                     )
+                for neg_idx in range(fold_id, n_neg, n_splits):
+                    x_neg[neg_idx] = build_validity_feature_vector(
+                        neg_decks[neg_idx], fold_stats
+                    )
         else:
             full_stats = PairwiseCooccurrenceStats.fit_from_decks(unique_real)
             for idx, deck in enumerate(unique_real):
                 x_pos[idx] = build_validity_feature_vector(deck, full_stats)
+            for neg_idx, deck in enumerate(neg_decks):
+                x_neg[neg_idx] = build_validity_feature_vector(deck, full_stats)
 
-        self.cooccur_stats = PairwiseCooccurrenceStats.fit_from_decks(real_decks)
-        x_neg = np.vstack(
-            [build_validity_feature_vector(deck, self.cooccur_stats) for deck in neg_decks]
-        )
+        self.cooccur_stats = PairwiseCooccurrenceStats.fit_from_decks(unique_real)
 
         x_all = np.vstack([x_pos, x_neg])
         y_all = np.concatenate(
