@@ -41,12 +41,12 @@ class DeckSynergyNetConfig:
 
     num_cards: int
     num_towers: int
-    d_model: int = 128
+    d_model: int = 64
     nhead: int = 4
-    dim_feedforward: int = 256
-    num_layers: int = 2
-    dropout: float = 0.15
-    d_embed: int = 64
+    dim_feedforward: int = 128
+    num_layers: int = 1
+    dropout: float = 0.25
+    d_embed: int = 32
 
 
 class DeckSynergyNet(nn.Module):
@@ -68,6 +68,16 @@ class DeckSynergyNet(nn.Module):
         nn.init.zeros_(self.hero_delta_emb.weight)
         nn.init.normal_(self.tower_emb.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.role_type_emb.weight, mean=0.0, std=0.02)
+
+        # Bradley-Terry linear skip embeddings added to intrinsic strength g(d).
+        self.card_bias = nn.Embedding(config.num_cards, 1)
+        self.evo_bias = nn.Embedding(config.num_cards, 1)
+        self.hero_bias = nn.Embedding(config.num_cards, 1)
+        self.tower_bias = nn.Embedding(config.num_towers, 1)
+        nn.init.zeros_(self.card_bias.weight)
+        nn.init.zeros_(self.evo_bias.weight)
+        nn.init.zeros_(self.hero_bias.weight)
+        nn.init.zeros_(self.tower_bias.weight)
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=config.d_model,
@@ -162,8 +172,36 @@ class DeckSynergyNet(nn.Module):
         pooled_vec = self.pool_norm(pooled.squeeze(1))
         return cast(Tensor, self.embed_norm(self.embed_proj(pooled_vec)))
 
+    def linear_strength_bias(
+        self,
+        card_ids: Tensor,
+        evo_flags: Tensor,
+        hero_flags: Tensor,
+        tower_ids: Tensor,
+    ) -> Tensor:
+        """Compute Bradley-Terry additive strength skip over 8 cards + Tower Troop."""
+        dtype = self.card_bias.weight.dtype
+        card_terms = (
+            self.card_bias(card_ids).squeeze(-1)
+            + evo_flags.to(dtype=dtype) * self.evo_bias(card_ids).squeeze(-1)
+            + hero_flags.to(dtype=dtype) * self.hero_bias(card_ids).squeeze(-1)
+        )
+        return cast(Tensor, card_terms.sum(dim=1) + self.tower_bias(tower_ids).squeeze(-1))
+
+    def encode_deck_with_bias(
+        self,
+        card_ids: Tensor,
+        evo_flags: Tensor,
+        hero_flags: Tensor,
+        tower_ids: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Return ``(u_d, linear_bias)`` for a batch of decks."""
+        u_embed = self.encode_deck(card_ids, evo_flags, hero_flags, tower_ids)
+        bias = self.linear_strength_bias(card_ids, evo_flags, hero_flags, tower_ids)
+        return u_embed, bias
+
     def intrinsic_strength(self, u_embed: Tensor) -> Tensor:
-        """Compute scalar deck strength ``g(u_d)`` with shape ``[B]``."""
+        """Compute nonlinear scalar deck strength ``g_mlp(u_d)`` with shape ``[B]``."""
         return cast(Tensor, self.strength_head(u_embed).squeeze(-1))
 
     def validity_logit(self, u_embed: Tensor) -> Tensor:
@@ -175,12 +213,19 @@ class DeckSynergyNet(nn.Module):
         u_a: Tensor,
         u_b: Tensor,
         *,
+        bias_a: Tensor | None = None,
+        bias_b: Tensor | None = None,
         apply_temperature: bool = False,
     ) -> Tensor:
-        """Compute anti-symmetric matchup logit ``g(u_A) - g(u_B) + u_A^T S u_B``."""
-        g_diff = self.intrinsic_strength(u_a) - self.intrinsic_strength(u_b)
+        """Compute anti-symmetric matchup logit ``g(d_A) - g(d_B) + u_A^T S u_B``."""
+        g_a = self.intrinsic_strength(u_a)
+        g_b = self.intrinsic_strength(u_b)
+        if bias_a is not None:
+            g_a = g_a + bias_a
+        if bias_b is not None:
+            g_b = g_b + bias_b
         bilinear = torch.sum((u_a @ self.skew_matrix) * u_b, dim=-1)
-        logits = g_diff + bilinear
+        logits = (g_a - g_b) + bilinear
         if apply_temperature:
             return logits / self.temperature
         return logits
@@ -199,11 +244,13 @@ class DeckSynergyNet(nn.Module):
         apply_temperature: bool = False,
     ) -> Tensor:
         """Predict anti-symmetric equal-level matchup logit ``logit(P(A beats B))``."""
-        u_a = self.encode_deck(cards_a, evos_a, heroes_a, tower_a)
-        u_b = self.encode_deck(cards_b, evos_b, heroes_b, tower_b)
+        u_a, bias_a = self.encode_deck_with_bias(cards_a, evos_a, heroes_a, tower_a)
+        u_b, bias_b = self.encode_deck_with_bias(cards_b, evos_b, heroes_b, tower_b)
         return self.matchup_logit_from_embeddings(
             u_a,
             u_b,
+            bias_a=bias_a,
+            bias_b=bias_b,
             apply_temperature=apply_temperature,
         )
 
@@ -458,13 +505,13 @@ class SynergyNetBundle:
             heroes[i] = h_fl
             towers[i] = t_idx
 
-        u_mat = self.model.encode_deck(
+        u_mat, linear_bias = self.model.encode_deck_with_bias(
             torch.from_numpy(cards).to(self.device),
             torch.from_numpy(evos).to(self.device),
             torch.from_numpy(heroes).to(self.device),
             torch.from_numpy(towers).to(self.device),
         )
-        g_vec = self.model.intrinsic_strength(u_mat)
+        g_vec = self.model.intrinsic_strength(u_mat) + linear_bias
         v_probs = torch.sigmoid(self.model.validity_logit(u_mat))
         return u_mat, g_vec, v_probs
 

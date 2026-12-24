@@ -123,15 +123,26 @@ def test_permutation_invariance_and_zero_init_deltas() -> None:
         )
 
     assert torch.max(torch.abs(emb_orig - emb_perm)).item() < 1e-5
-    # Freshly initialized Evo/Hero delta embeddings are identically zero.
+    # Freshly initialized Evo/Hero delta embeddings and BT biases are identically zero.
     assert torch.max(torch.abs(emb_orig - emb_no_delta)).item() < 1e-6
+    assert torch.all(model.evo_bias.weight == 0.0)
+    assert torch.all(model.hero_bias.weight == 0.0)
+    with torch.no_grad():
+        model.card_bias.weight.uniform_(-0.2, 0.2)
+        model.evo_bias.weight.uniform_(-0.1, 0.1)
+        b_orig = model.linear_strength_bias(cards, evos, heroes, tower)
+        b_perm = model.linear_strength_bias(cards[:, perm], evos[:, perm], heroes[:, perm], tower)
+    assert torch.max(torch.abs(b_orig - b_perm)).item() < 1e-5
 
 
 def test_exact_antisymmetry_and_mirror_match_identity() -> None:
     model, _, _ = _make_model()
-    # Non-trivial temperature to confirm scaled logits preserve invariants too.
+    # Non-trivial temperature and non-zero BT biases to confirm invariants hold generally.
     with torch.no_grad():
         model.log_temp.fill_(0.4)
+        model.card_bias.weight.uniform_(-0.2, 0.2)
+        model.evo_bias.weight.uniform_(-0.1, 0.1)
+        model.tower_bias.weight.uniform_(-0.1, 0.1)
 
     cards_a = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
     cards_b = torch.tensor([[10, 20, 30, 40, 50, 60, 70, 80]], dtype=torch.long)
