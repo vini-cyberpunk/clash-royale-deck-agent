@@ -9,9 +9,11 @@ import pytest
 
 from cr_agent.domain import (
     CARD_REGISTRY,
+    LEVEL_SENSITIVITY_BREAKPOINT,
     LEVEL_SENSITIVITY_CORE,
     LEVEL_SENSITIVITY_CYCLE,
-    LEVEL_SENSITIVITY_HIGH,
+    LEVEL_SENSITIVITY_SPELL,
+    LEVEL_SENSITIVITY_WIN_CON,
     CardRole,
     DeckArchetype,
     classify_deck_archetype,
@@ -37,29 +39,63 @@ def test_card_registry_covers_full_catalog_fixture() -> None:
 
 
 def test_level_sensitivity_weights_match_domain_tiers() -> None:
-    high_ids = [
-        26000021,  # Hog Rider
-        28000004,  # Goblin Barrel
+    spell_ids = [
         28000011,  # The Log
         28000000,  # Fireball
         28000009,  # Poison
         28000008,  # Zap
         28000001,  # Arrows
+        28000017,  # Giant Snowball
+        28000015,  # Barbarian Barrel
+        28000023,  # Void
+        28000014,  # Earthquake
+        28000003,  # Rocket
+    ]
+    breakpoint_ids = [
+        26000014,  # Musketeer
+        26000042,  # Electro Wizard
+        26000017,  # Wizard
+        26000023,  # Ice Wizard
+        26000028,  # Three Musketeers
+        26000007,  # Witch
+        26000048,  # Night Witch
+        26000083,  # Mother Witch
+        26000062,  # Magic Archer
+        26000057,  # Flying Machine
+        26000052,  # Zappies
+        26000026,  # Princess
+        26000040,  # Dart Goblin
+        28000004,  # Goblin Barrel
+    ]
+    win_con_ids = [
+        26000021,  # Hog Rider
+        26000024,  # Royal Giant
+        26000006,  # Balloon
+        27000008,  # X-Bow
     ]
     core_ids = [
         26000000,  # Knight
-        26000014,  # Musketeer
-        27000000,  # Cannon
+        26000011,  # Valkyrie
+        26000027,  # Dark Prince
+        26000046,  # Bandit
         26000004,  # P.E.K.K.A
+        26000003,  # Giant
+        27000000,  # Cannon
     ]
     cycle_ids = [
         26000010,  # Skeletons
         26000030,  # Ice Spirit
         26000084,  # Electro Spirit
         28000012,  # Tornado
+        28000005,  # Freeze
+        28000002,  # Rage
     ]
-    for cid in high_ids:
-        assert get_card_metadata(cid).level_sensitivity == LEVEL_SENSITIVITY_HIGH
+    for cid in spell_ids:
+        assert get_card_metadata(cid).level_sensitivity == LEVEL_SENSITIVITY_SPELL
+    for cid in breakpoint_ids:
+        assert get_card_metadata(cid).level_sensitivity == LEVEL_SENSITIVITY_BREAKPOINT
+    for cid in win_con_ids:
+        assert get_card_metadata(cid).level_sensitivity == LEVEL_SENSITIVITY_WIN_CON
     for cid in core_ids:
         assert get_card_metadata(cid).level_sensitivity == LEVEL_SENSITIVITY_CORE
     for cid in cycle_ids:

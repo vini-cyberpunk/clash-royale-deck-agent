@@ -87,6 +87,7 @@ _SEASONAL_MODES: dict[str, str] = {
     "arena2_only": "Build Arena 2 only (exclude Arena 1 cards)",
 }
 _MODE_LABELS: dict[str, str] = {
+    ScoringMode.HIGH_LADDER.value: "High Ladder (Pure Meta)",
     ScoringMode.GENERAL.value: "General (Unbiased)",
     ScoringMode.LADDER_PUSH.value: "Ladder Push (Levels)",
     ScoringMode.BALANCED.value: "Balanced (Personal)",
@@ -513,7 +514,7 @@ def _render_deck_card_html(
         f"L {deck.level_score:.2f}",
         f"E {deck.evo_tower_score:.2f}",
     ]
-    if mode is not ScoringMode.GENERAL:
+    if mode not in (ScoringMode.GENERAL, ScoringMode.HIGH_LADDER):
         pillar_parts.append(f"A {deck.affinity_score:.2f}")
     pillar_parts.append(f"S {deck.synergy_score:.2f}")
     pillar_strip = " · ".join(pillar_parts)
@@ -668,7 +669,11 @@ def main() -> None:
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
     st.session_state.setdefault("selected_format", GameFormat.CLAN_WAR.value)
     st.session_state.setdefault("selected_mode", ScoringMode.GENERAL.value)
+    st.session_state.setdefault("expand_variants", False)
     st.session_state.setdefault("seasonal_mode", "together")
+    if st.session_state.pop("_apply_high_ladder_defaults", False):
+        st.session_state["selected_mode"] = ScoringMode.HIGH_LADDER.value
+        st.session_state["expand_variants"] = False
     st.session_state.setdefault("arena1_default_names", [])
     st.session_state.setdefault("arena1_nonce", 0)
     st.session_state.setdefault("fb_nonce", 0)
@@ -788,6 +793,11 @@ def main() -> None:
     )
 
     st.caption(f"Scorer: `{scorer_label}` · Live API lookups cached 5 min.")
+    if mode is ScoringMode.HIGH_LADDER:
+        st.caption(
+            "High-ladder mode: pure standard meta decks, protecting maxed spells & "
+            "Fireball-check troops"
+        )
 
     corpus_options = [str(p) for p in _discover_meta_corpus_options()]
     if not corpus_options:
@@ -804,7 +814,7 @@ def main() -> None:
         with x1:
             selected_corpus = st.selectbox("Meta corpus", options=corpus_options)
         with x2:
-            expand_variants = st.toggle("Allow 1-Card Swaps", value=False)
+            expand_variants = st.toggle("Allow 1-Card Swaps", key="expand_variants")
         with x3:
             top_k = st.slider(
                 top_k_label,
@@ -851,6 +861,19 @@ def main() -> None:
             st.session_state["active_tag"] = "DEMO"
             st.rerun()
         st.stop()
+
+    player_key = (use_demo, active_tag)
+    if st.session_state.get("auto_mode_applied_for") != player_key:
+        st.session_state["auto_mode_applied_for"] = player_key
+        is_high_ladder_player = player.trophies >= 9000 or (
+            player.king_tower_level is not None and player.king_tower_level >= 15
+        )
+        if is_high_ladder_player and (
+            st.session_state["selected_mode"] != ScoringMode.HIGH_LADDER.value
+            or bool(st.session_state["expand_variants"])
+        ):
+            st.session_state["_apply_high_ladder_defaults"] = True
+            st.rerun()
 
     arena1_excluded_names: list[str] = []
     if is_arena2_only:

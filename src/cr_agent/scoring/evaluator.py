@@ -32,6 +32,7 @@ class ScoringMode(StrEnum):
 
     BALANCED = "balanced"
     GENERAL = "general"
+    HIGH_LADDER = "high_ladder"
     LADDER_PUSH = "ladder_push"
     LEVEL_CAPPED = "level_capped"
 
@@ -69,6 +70,13 @@ WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
         evo_tower=0.20,
         affinity=0.00,
         synergy=0.10,
+    ),
+    ScoringMode.HIGH_LADDER: WeightPreset(
+        meta=0.40,
+        level=0.20,
+        evo_tower=0.20,
+        affinity=0.00,
+        synergy=0.20,
     ),
     ScoringMode.LADDER_PUSH: WeightPreset(
         meta=0.25,

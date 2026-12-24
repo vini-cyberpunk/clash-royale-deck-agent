@@ -27,13 +27,13 @@ _HOG_26 = (26000021, 26000014, 27000000, 26000038, 26000030, 26000010, 28000000,
 
 
 def _rarity_and_max(card_id: int) -> tuple[str, int]:
-    if card_id in {28000011, 26000032}:
+    if card_id in {28000011, 26000032, 26000042}:
         return "legendary", 8
     if card_id in {26000065, 26000093}:
         return "champion", 6
     if card_id in {26000021, 26000014, 26000038, 28000000}:
         return "rare", 14
-    if card_id in {28000004, 26000006}:
+    if card_id in {28000004, 26000006, 26000027}:
         return "epic", 11
     return "common", 16
 
@@ -239,7 +239,7 @@ def test_feasibility_structural_sanity_for_substituted_decks() -> None:
 
 
 def test_level_sensitivity_monotonicity() -> None:
-    """A -2 deficit on win-con/Fireball must penalize L(d, P) strictly more than cycle cards."""
+    """5-tier breakpoint weights: spells > Fireball-check troops > win-cons > bruisers > cycle."""
     deck = _base_hog_deck()
     ps = _neutral_playstyle(target_level=16.0)
 
@@ -247,16 +247,45 @@ def test_level_sensitivity_monotonicity() -> None:
         profile = _make_profile(norm_levels={deficit_card_id: 14})
         return evaluate_deck(deck, profile, ps, meta_percentile=0.5).level_score
 
-    score_hog = _level_score(26000021)  # Hog Rider (r=1.5)
-    score_fireball = _level_score(28000000)  # Fireball (r=1.5)
-    score_musk = _level_score(26000014)  # Musketeer (r=1.0)
-    score_skeletons = _level_score(26000010)  # Skeletons (r=0.5)
-    score_ice_spirit = _level_score(26000030)  # Ice Spirit (r=0.5)
+    score_fireball = _level_score(28000000)  # Fireball (r=1.6)
+    score_musk = _level_score(26000014)  # Musketeer (r=1.5)
+    score_hog = _level_score(26000021)  # Hog Rider (r=1.3)
+    score_cannon = _level_score(27000000)  # Cannon (r=0.85)
+    score_skeletons = _level_score(26000010)  # Skeletons (r=0.4)
+    score_ice_spirit = _level_score(26000030)  # Ice Spirit (r=0.4)
 
-    assert score_hog == pytest.approx(score_fireball)
     assert score_skeletons == pytest.approx(score_ice_spirit)
-    assert score_hog < score_musk < score_skeletons
-    assert score_fireball < score_musk < score_ice_spirit
+    assert score_fireball < score_musk < score_hog < score_cannon < score_skeletons
+
+    # Explicit -1 level breakpoint check: Fireball / Musketeer / Electro Wizard
+    # must penalize L(d, P) strictly more than Knight / Dark Prince / Skeletons.
+    bp_cards = (
+        28000000,  # Fireball (1.6)
+        26000014,  # Musketeer (1.5)
+        26000042,  # Electro Wizard (1.5)
+        26000000,  # Knight (0.85)
+        26000027,  # Dark Prince (0.85)
+        26000010,  # Skeletons (0.4)
+        26000021,  # Hog Rider (1.3)
+        28000011,  # The Log (1.6)
+    )
+    bp_deck = _base_hog_deck(deck_id="breakpoint_check", card_ids=bp_cards)
+
+    def _minus_one_score(deficit_card_id: int) -> float:
+        profile = _make_profile(card_ids=bp_cards, norm_levels={deficit_card_id: 15})
+        return evaluate_deck(bp_deck, profile, ps, meta_percentile=0.5).level_score
+
+    s_fireball = _minus_one_score(28000000)
+    s_musk = _minus_one_score(26000014)
+    s_ewiz = _minus_one_score(26000042)
+    s_knight = _minus_one_score(26000000)
+    s_dark_prince = _minus_one_score(26000027)
+    s_skeletons = _minus_one_score(26000010)
+
+    assert s_musk == pytest.approx(s_ewiz)
+    assert s_knight == pytest.approx(s_dark_prince)
+    assert s_fireball < s_musk < s_knight < s_skeletons
+    assert s_ewiz < s_dark_prince < s_skeletons
 
 
 def test_evolution_and_hero_bitmask_monotonicity() -> None:
@@ -351,6 +380,65 @@ def test_empirical_bayes_percentiles_and_level_capped_mode() -> None:
         d_mid, maxed, biased_ps, meta_percentile=0.5, mode=ScoringMode.GENERAL
     )
     assert gen_neutral.total_score == pytest.approx(gen_biased.total_score)
+
+    # HIGH_LADDER mode: M=0.40, L=0.20, E=0.20, A=0.00, S=0.20 (also playstyle-invariant).
+    hl_neutral = evaluate_deck(
+        d_mid, maxed, ps, meta_percentile=0.5, mode=ScoringMode.HIGH_LADDER
+    )
+    hl_biased = evaluate_deck(
+        d_mid, maxed, biased_ps, meta_percentile=0.5, mode=ScoringMode.HIGH_LADDER
+    )
+    assert hl_neutral.total_score == pytest.approx(hl_biased.total_score)
+    # Compare unmodified vs. 1-swap substituted deck (2 air defenses: Musketeer + Archers).
+    valid_sub_cards = (
+        26000021, 26000014, 27000000, 26000001, 26000030, 26000010, 28000000, 28000011
+    )
+    sub_profile = _make_profile(card_ids=valid_sub_cards)
+    hl_base_sub = evaluate_deck(
+        _base_hog_deck(deck_id="mid_sub_base", card_ids=valid_sub_cards, wins=250, matches=500),
+        sub_profile,
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.HIGH_LADDER,
+    )
+    hl_sub = evaluate_deck(
+        _base_hog_deck(
+            deck_id="mid_sub",
+            card_ids=valid_sub_cards,
+            wins=250,
+            matches=500,
+            is_substituted=True,
+            substitutions_count=1,
+        ),
+        sub_profile,
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.HIGH_LADDER,
+    )
+    gen_base_sub = evaluate_deck(
+        _base_hog_deck(deck_id="mid_sub_base", card_ids=valid_sub_cards, wins=250, matches=500),
+        sub_profile,
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.GENERAL,
+    )
+    gen_sub = evaluate_deck(
+        _base_hog_deck(
+            deck_id="mid_sub",
+            card_ids=valid_sub_cards,
+            wins=250,
+            matches=500,
+            is_substituted=True,
+            substitutions_count=1,
+        ),
+        sub_profile,
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.GENERAL,
+    )
+    # 1 swap drops S by 0.20; HIGH_LADDER weights S at 0.20 (vs 0.10 in GENERAL).
+    assert (hl_base_sub.total_score - hl_sub.total_score) == pytest.approx(4.0, abs=1e-6)
+    assert (gen_base_sub.total_score - gen_sub.total_score) == pytest.approx(2.0, abs=1e-6)
 
 
 def test_synergy_scorer_and_deck_set_score_formula() -> None:

@@ -83,8 +83,19 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     _find_button(at, "Try Demo").click().run()
     assert not at.exception
     joined_md = "\n".join(el.value for el in at.markdown)
+    joined_captions = "\n".join(el.value for el in at.caption)
     assert "cr-card-grid" in joined_md
     assert "Q_set" in joined_md or "Best Q_set" in joined_md
+    # Demo player has trophies=14000 / kingTowerLevel=16 -> auto-defaults to high_ladder.
+    assert at.session_state["selected_mode"] == "high_ladder"
+    assert at.session_state["expand_variants"] is False
+    assert "High-ladder mode: pure standard meta decks" in joined_captions
+
+    # User override must stick on the same player (no forced reset on rerun).
+    mode_sel = next(s for s in at.selectbox if s.label == "Mode")
+    mode_sel.set_value("balanced").run()
+    assert not at.exception
+    assert at.session_state["selected_mode"] == "balanced"
 
 
 def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
