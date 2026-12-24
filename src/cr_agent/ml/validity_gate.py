@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import math
 import random
@@ -292,17 +293,20 @@ class DeckValidityGate:
             ]
         )
 
+        lr_params: dict[str, Any] = {
+            "class_weight": "balanced",
+            "max_iter": 1000,
+            "random_state": self.random_state,
+        }
+        if "alpha" in inspect.signature(LogisticRegression.__init__).parameters:
+            lr_params["alpha"] = 1.0 / max(self.c_reg, 1e-9)
+        else:
+            lr_params["C"] = self.c_reg
+
         pipe = Pipeline(
             [
                 ("scaler", StandardScaler()),
-                (
-                    "clf",
-                    LogisticRegression(
-                        C=self.c_reg,
-                        max_iter=1000,
-                        random_state=self.random_state,
-                    ),
-                ),
+                ("clf", LogisticRegression(**lr_params)),
             ]
         )
         pipe.fit(x_all, y_all)

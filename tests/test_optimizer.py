@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import random
+import time
 from pathlib import Path
 
 import pytest
@@ -206,3 +208,40 @@ def test_end_to_end_real_fixtures_and_constraints() -> None:
     )
     assert infeasible.status == "INFEASIBLE"
     assert infeasible.solutions == ()
+
+
+def test_large_candidate_pool_prunes_and_solves_fast() -> None:
+    rng = random.Random(21)
+    archetypes = list(DeckArchetype)
+    candidates: list[DeckScoreBreakdown] = []
+    # Guarantee at least one disjoint 4-archetype set across 1,600 overlapping candidates.
+    for i in range(4):
+        candidates.append(
+            _synthetic_breakdown(
+                f"anchor_{i}",
+                tuple(range(1000 + i * 8, 1000 + (i + 1) * 8)),
+                archetypes[i],
+                95.0 - i,
+            )
+        )
+    for i in range(1596):
+        card_ids = tuple(sorted(rng.sample(range(1, 125), 8)))
+        candidates.append(
+            _synthetic_breakdown(
+                f"pool_{i}",
+                card_ids,
+                archetypes[i % len(archetypes)],
+                rng.uniform(40.0, 90.0),
+            )
+        )
+
+    t0 = time.perf_counter()
+    solutions, status = solve_from_breakdowns(
+        candidates,
+        OptimizerConfig(max_candidates=300, max_per_archetype=2),
+    )
+    elapsed = time.perf_counter() - t0
+    assert status in ("OPTIMAL", "FEASIBLE")
+    assert len(solutions) == 1
+    assert solutions[0].unique_card_count == 32
+    assert elapsed < 2.0

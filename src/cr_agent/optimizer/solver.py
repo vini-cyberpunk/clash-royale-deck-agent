@@ -46,7 +46,8 @@ class OptimizerConfig(BaseModel):
     excluded_archetypes: frozenset[DeckArchetype] = frozenset()
     mode: ScoringMode | WeightPreset = ScoringMode.BALANCED
     top_k: int = Field(default=1, ge=1)
-    max_time_seconds: float = Field(default=5.0, gt=0.0)
+    max_candidates: int = Field(default=300, ge=_NUM_DECKS)
+    max_time_seconds: float = Field(default=10.0, gt=0.0)
 
 
 class OptimizedDeckSet(BaseModel):
@@ -108,13 +109,54 @@ def _filter_candidates(
     ]
 
 
+def _prune_candidates_stratified(
+    candidates: list[DeckScoreBreakdown],
+    max_candidates: int,
+) -> list[DeckScoreBreakdown]:
+    """Keep top-scoring candidates stratified across archetypes for fast CP-SAT solves."""
+    if len(candidates) <= max_candidates:
+        return candidates
+
+    by_archetype: dict[DeckArchetype, list[DeckScoreBreakdown]] = defaultdict(list)
+    for deck in candidates:
+        by_archetype[deck.archetype].append(deck)
+    for group in by_archetype.values():
+        group.sort(key=lambda b: (b.total_score, b.deck_id), reverse=True)
+
+    n_groups = max(1, len(by_archetype))
+    per_arch_quota = max(1, max_candidates // n_groups)
+
+    selected: list[DeckScoreBreakdown] = []
+    selected_ids: set[str] = set()
+    for archetype in sorted(by_archetype.keys(), key=lambda a: a.value):
+        for deck in by_archetype[archetype][:per_arch_quota]:
+            if len(selected) >= max_candidates:
+                return selected
+            selected.append(deck)
+            selected_ids.add(deck.deck_id)
+
+    remaining = sorted(
+        (d for d in candidates if d.deck_id not in selected_ids),
+        key=lambda b: (b.total_score, b.deck_id),
+        reverse=True,
+    )
+    for deck in remaining:
+        if len(selected) >= max_candidates:
+            break
+        selected.append(deck)
+    return selected
+
+
 def solve_from_breakdowns(
     breakdowns: Sequence[DeckScoreBreakdown],
     config: OptimizerConfig | None = None,
 ) -> tuple[list[OptimizedDeckSet], str]:
     """Solve for Top-K disjoint 4-deck sets directly from pre-scored breakdowns."""
     cfg = config if config is not None else OptimizerConfig()
-    candidates = _filter_candidates(breakdowns, cfg)
+    candidates = _prune_candidates_stratified(
+        _filter_candidates(breakdowns, cfg),
+        cfg.max_candidates,
+    )
     if len(candidates) < _NUM_DECKS:
         return [], "INFEASIBLE"
 
@@ -167,7 +209,7 @@ def solve_from_breakdowns(
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = cfg.max_time_seconds
-    solver.parameters.num_search_workers = 1  # Deterministic single-thread solve.
+    solver.parameters.num_search_workers = 8
 
     solutions: list[OptimizedDeckSet] = []
     final_status = "UNKNOWN"
