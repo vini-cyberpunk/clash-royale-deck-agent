@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -194,3 +196,33 @@ def test_card_catalog_parsing(sample_cards_payload: dict[str, Any]) -> None:
     fireball = catalog.items[1]
     assert fireball.supports_evolution is False
     assert fireball.supports_hero is False
+
+
+def test_fixtures_smoke_validation() -> None:
+    fixtures_dir = Path(__file__).parent / "fixtures"
+
+    player_raw = json.loads((fixtures_dir / "player.json").read_text(encoding="utf-8"))
+    battlelog_raw = json.loads((fixtures_dir / "battlelog.json").read_text(encoding="utf-8"))
+    cards_raw = json.loads((fixtures_dir / "cards.json").read_text(encoding="utf-8"))
+
+    profile = PlayerProfile.model_validate(player_raw)
+    assert profile.king_tower_level is not None
+    assert profile.cards
+    for card in [*profile.cards, *profile.support_cards]:
+        level = card.normalized_level
+        assert level is not None
+        assert 1 <= level <= 16
+
+    catalog = CardCatalogResponse.model_validate(cards_raw)
+    assert catalog.items
+
+    assert isinstance(battlelog_raw, list)
+    assert battlelog_raw
+    for entry_raw in battlelog_raw:
+        entry = BattleLogEntry.model_validate(entry_raw)
+        for participant in [*entry.team, *entry.opponent]:
+            assert participant.cards
+            for card in [*participant.cards, *participant.support_cards]:
+                level = card.normalized_level
+                assert level is not None
+                assert 1 <= level <= 16
