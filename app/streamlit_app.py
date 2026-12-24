@@ -503,20 +503,35 @@ def _render_deck_card_html(
         meta = get_card_metadata(cid)
         safe_card = html.escape(meta.name)
         urls = icon_map.get(cid, {})
-        is_evo_slot = slot_idx < 2 and cid in deck.active_evolutions
-        is_hero_slot = 2 <= slot_idx < 4 and cid in deck.active_heroes
+        is_evo = cid in deck.active_evolutions
+        is_hero = cid in deck.active_heroes
+        is_champ = meta.is_champion
 
         tile_cls = "cr-card-tile"
         pill_html = ""
         img_url = urls.get("medium", "")
-        if is_evo_slot:
+        if slot_idx == 0 and is_evo:
             tile_cls += " evo"
             pill_html = '<span class="cr-form-pill evo">EVO</span>'
             img_url = urls.get("evo") or img_url
-        elif is_hero_slot:
+        elif slot_idx == 1 and is_hero:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">HERO</span>'
             img_url = urls.get("hero") or img_url
+        elif slot_idx == 1 and is_champ:
+            tile_cls += " hero"
+            pill_html = '<span class="cr-form-pill hero">CHAMP</span>'
+        elif slot_idx == 2 and is_evo:
+            tile_cls += " evo"
+            pill_html = '<span class="cr-form-pill evo">WILD</span>'
+            img_url = urls.get("evo") or img_url
+        elif slot_idx == 2 and is_hero:
+            tile_cls += " hero"
+            pill_html = '<span class="cr-form-pill hero">WILD</span>'
+            img_url = urls.get("hero") or img_url
+        elif slot_idx == 2 and is_champ:
+            tile_cls += " hero"
+            pill_html = '<span class="cr-form-pill hero">WILD</span>'
 
         if img_url and _is_safe_http_url(img_url):
             media_html = (
@@ -818,6 +833,11 @@ def main() -> None:
                         deck.card_ids,
                         active_evolutions=deck.active_evolutions,
                         active_heroes=deck.active_heroes,
+                        champion_ids=[
+                            cid
+                            for cid in deck.card_ids
+                            if get_card_metadata(cid).is_champion
+                        ],
                     )
                     with grid_cols[idx % 2]:
                         st.markdown(

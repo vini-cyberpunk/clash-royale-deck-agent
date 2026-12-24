@@ -134,30 +134,47 @@ def test_build_deck_copy_url_format_and_validation() -> None:
         build_deck_copy_url([*ids[:7], ids[0]])
 
 
-def test_order_deck_slots_places_evos_1_2_and_heroes_3_4() -> None:
+def test_order_deck_slots_places_evo_hero_wild_layout() -> None:
     ids = [10, 20, 30, 40, 50, 60, 70, 80]
 
-    # 2 Evos + 2 Heroes
-    ordered_full = order_deck_slots(ids, active_evolutions=[70, 30], active_heroes=[80, 20])
-    assert ordered_full[:2] == (70, 30)
-    assert ordered_full[2:4] == (80, 20)
-    assert ordered_full[4:] == (10, 40, 50, 60)
+    # 2 Evos + 1 Hero -> (Slot 1 = Evo1, Slot 2 = Hero1, Slot 3 = Evo2)
+    ordered_2e_1h = order_deck_slots(ids, active_evolutions=[70, 30], active_heroes=[80])
+    assert ordered_2e_1h[:3] == (70, 80, 30)
+    assert ordered_2e_1h[3:] == (10, 20, 40, 50, 60)
 
-    # 1 Evo + 1 Hero -> filler placed in slot 2 so Hero lands in slot 3 (index 2)!
-    ordered_partial = order_deck_slots(ids, active_evolutions=[60], active_heroes=[80])
-    assert ordered_partial[0] == 60
-    assert ordered_partial[1] == 10
-    assert ordered_partial[2] == 80
-    assert set(ordered_partial) == set(ids)
+    # 2 Evos + 0 Heroes -> (Slot 1 = Evo1, Slot 2 = filler, Slot 3 = Evo2)
+    ordered_2e_0h = order_deck_slots(ids, active_evolutions=[70, 30])
+    assert ordered_2e_0h[0] == 70
+    assert ordered_2e_0h[1] == 10
+    assert ordered_2e_0h[2] == 30
+    assert set(ordered_2e_0h) == set(ids)
 
-    # Card with both Evo+Hero placed once in Evo slot (not duplicated in Hero slot)
+    # 1 Evo + 1 Hero -> (Slot 1 = Evo1, Slot 2 = Hero1, Slot 3 = remaining)
+    ordered_1e_1h = order_deck_slots(ids, active_evolutions=[60], active_heroes=[80])
+    assert ordered_1e_1h[:2] == (60, 80)
+    assert set(ordered_1e_1h) == set(ids)
+
+    # 0 Evos + 1 Hero -> (Slot 1 = filler, Slot 2 = Hero1)
+    ordered_0e_1h = order_deck_slots(ids, active_heroes=[80])
+    assert ordered_0e_1h[0] == 10
+    assert ordered_0e_1h[1] == 80
+    assert set(ordered_0e_1h) == set(ids)
+
+    # 1 Evo + 0 Heroes + 1 Champion -> Champion fills Slot 2
+    ordered_champ = order_deck_slots(ids, active_evolutions=[50], champion_ids=[70])
+    assert ordered_champ[:2] == (50, 70)
+    assert set(ordered_champ) == set(ids)
+
+    # 0 Evos + 0 Heroes + 0 Champions -> original order preserved
+    assert order_deck_slots(ids) == tuple(ids)
+
+    # Dual Evo+Hero card placed once in Slot 1, second Hero in Slot 2
     ordered_overlap = order_deck_slots(ids, active_evolutions=[50], active_heroes=[50, 70])
-    assert ordered_overlap[0] == 50
-    assert ordered_overlap[2] == 70
+    assert ordered_overlap[:2] == (50, 70)
     assert len(set(ordered_overlap)) == 8
 
-    url = build_deck_copy_url(ids, 159000000, active_evolutions=[70, 30], active_heroes=[80, 20])
-    assert "?deck=70;30;80;20;10;40;50;60&l=Royals&tt=159000000" in url
+    url = build_deck_copy_url(ids, 159000000, active_evolutions=[70, 30], active_heroes=[80])
+    assert "?deck=70;80;30;10;20;40;50;60&l=Royals&tt=159000000" in url
 
 
 def test_end_to_end_real_fixtures_and_constraints() -> None:

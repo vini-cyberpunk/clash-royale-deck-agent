@@ -87,7 +87,7 @@ def submit_feedback(
                     timeout=timeout_seconds,
                 )
             else:
-                with httpx.Client(timeout=timeout_seconds) as client:
+                with httpx.Client(timeout=timeout_seconds, follow_redirects=True) as client:
                     resp = client.post(resolved_webhook, json=payload)
             resp.raise_for_status()
             posted_webhook = True

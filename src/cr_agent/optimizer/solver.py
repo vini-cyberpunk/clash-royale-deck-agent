@@ -12,7 +12,7 @@ from typing import Final
 from ortools.sat.python import cp_model
 from pydantic import BaseModel, ConfigDict, Field
 
-from cr_agent.domain.cards import DeckArchetype
+from cr_agent.domain.cards import DeckArchetype, get_card_metadata
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
 from cr_agent.scoring.evaluator import (
@@ -79,45 +79,61 @@ def order_deck_slots(
     card_ids: Sequence[int],
     active_evolutions: Sequence[int] = (),
     active_heroes: Sequence[int] = (),
+    champion_ids: Sequence[int] = (),
 ) -> tuple[int, ...]:
-    """Order 8 unique card IDs for Clash Royale copy links.
+    """Order 8 unique card IDs for Clash Royale's 3-form import slot layout.
 
     Placement matches in-game import slots:
-    - Slots 1-2 (indices 0-1): up to 2 ``active_evolutions`` (preserving order).
-    - Slots 3-4 (indices 2-3): up to 2 ``active_heroes`` not already in slots 1-2.
-    - Slots 5-8: remaining cards (filling unused Evo/Hero slots first so Heroes
-      always land at indices 2-3 even when fewer than 2 Evolutions are active).
+    - Slot 1 (index 0 - Evo slot): 1st active Evolution (or non-form filler).
+    - Slot 2 (index 1 - Hero/Champion slot): 1st active Hero or Champion not in Slot 1
+      (or non-form filler).
+    - Slot 3 (index 2 - Wild slot): next unplaced active Evolution, active Hero, or
+      Champion (or remaining card).
+    - Slots 4-8 (indices 3-7): remaining cards in original order.
     """
     if len(card_ids) != 8 or len(set(card_ids)) != 8:
         raise ValueError(f"Expected 8 unique card IDs for copy URL, got {len(card_ids)}")
 
     card_set = set(card_ids)
-    evo_slots: list[int] = []
-    for cid in active_evolutions:
-        if cid in card_set and cid not in evo_slots:
-            evo_slots.append(cid)
-            if len(evo_slots) == 2:
-                break
+    evos = list(dict.fromkeys(cid for cid in active_evolutions if cid in card_set))
+    heroes = list(dict.fromkeys(cid for cid in active_heroes if cid in card_set))
+    champs = list(dict.fromkeys(cid for cid in champion_ids if cid in card_set))
+    if not evos and not heroes and not champs:
+        return tuple(card_ids)
 
-    placed_evos = set(evo_slots)
-    hero_slots: list[int] = []
-    for cid in active_heroes:
-        if cid in card_set and cid not in placed_evos and cid not in hero_slots:
-            hero_slots.append(cid)
-            if len(hero_slots) == 2:
-                break
+    form_set = set(evos) | set(heroes) | set(champs)
+    used: set[int] = set()
 
-    reserved = placed_evos | set(hero_slots)
-    remaining = [cid for cid in card_ids if cid not in reserved]
+    def _pick(pool: Sequence[int]) -> int | None:
+        for cid in pool:
+            if cid not in used:
+                used.add(cid)
+                return cid
+        return None
 
-    ordered: list[int] = []
-    ordered.extend(evo_slots)
-    # Pad Evo slots (indices 0..1) if Heroes exist so Heroes always land at slots 3-4.
-    if hero_slots:
-        while len(ordered) < 2 and remaining:
-            ordered.append(remaining.pop(0))
-        ordered.extend(hero_slots)
-    ordered.extend(remaining)
+    def _pick_filler() -> int:
+        for cid in card_ids:
+            if cid not in used and cid not in form_set:
+                used.add(cid)
+                return cid
+        for cid in card_ids:
+            if cid not in used:
+                used.add(cid)
+                return cid
+        raise AssertionError("Expected 8 unique card IDs")
+
+    slot_1 = _pick(evos)
+    slot_2 = _pick(heroes) or _pick(champs)
+    slot_3 = _pick(evos) or _pick(heroes) or _pick(champs)
+
+    # Pad any empty special slot before an occupied later slot so indices stay aligned.
+    if slot_1 is None and (slot_2 is not None or slot_3 is not None):
+        slot_1 = _pick_filler()
+    if slot_2 is None and slot_3 is not None:
+        slot_2 = _pick_filler()
+
+    ordered: list[int] = [s for s in (slot_1, slot_2, slot_3) if s is not None]
+    ordered.extend(cid for cid in card_ids if cid not in used)
     return tuple(ordered)
 
 
@@ -127,12 +143,19 @@ def build_deck_copy_url(
     *,
     active_evolutions: Sequence[int] = (),
     active_heroes: Sequence[int] = (),
+    champion_ids: Sequence[int] = (),
 ) -> str:
-    """Generate a Clash Royale deep-link URL with Evolutions in 1-2 and Heroes in 3-4."""
+    """Generate a Clash Royale copy URL aligned to Evo (1), Hero/Champ (2), Wild (3)."""
+    resolved_champs = (
+        champion_ids
+        if champion_ids
+        else tuple(cid for cid in card_ids if get_card_metadata(cid).is_champion)
+    )
     ordered = order_deck_slots(
         card_ids,
         active_evolutions=active_evolutions,
         active_heroes=active_heroes,
+        champion_ids=resolved_champs,
     )
     deck_param = ";".join(str(cid) for cid in ordered)
     url = f"{_DEFAULT_COPY_URL_BASE}?deck={deck_param}&l=Royals"
