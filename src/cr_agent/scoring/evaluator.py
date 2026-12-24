@@ -1,0 +1,503 @@
+"""Hard feasibility gates and 5-pillar player-deck evaluation metric."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from enum import StrEnum
+from typing import Final, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from cr_agent.domain.cards import (
+    DeckArchetype,
+    classify_deck_archetype,
+    deck_average_elixir,
+    get_card_metadata,
+)
+from cr_agent.models.clash import CardRarity, PlayerCard, PlayerProfile, TowerTroop
+from cr_agent.profiler.playstyle import MIN_STD_ELIXIR, PlayerPlaystyle
+
+DEFAULT_TOWER_TROOP_ID: Final[int] = 159000000  # Tower Princess
+DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES: Final[float] = 30.0
+DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE: Final[float] = 0.50
+DEFAULT_LEVEL_DECAY_LAMBDA: Final[float] = 0.35
+
+_SUB_MIN_ELIXIR: Final[float] = 2.4
+_SUB_MAX_ELIXIR: Final[float] = 4.6
+
+
+class ScoringMode(StrEnum):
+    """Named weight presets for scoring candidate decks."""
+
+    BALANCED = "balanced"
+    LADDER_PUSH = "ladder_push"
+    LEVEL_CAPPED = "level_capped"
+
+
+class WeightPreset(BaseModel):
+    """Normalized pillar weights summing to 1.0."""
+
+    model_config = ConfigDict(frozen=True)
+
+    meta: float = Field(ge=0.0, le=1.0)
+    level: float = Field(ge=0.0, le=1.0)
+    evo_tower: float = Field(ge=0.0, le=1.0)
+    affinity: float = Field(ge=0.0, le=1.0)
+    synergy: float = Field(ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_sum(self) -> WeightPreset:
+        total = self.meta + self.level + self.evo_tower + self.affinity + self.synergy
+        if not math.isclose(total, 1.0, abs_tol=1e-6):
+            raise ValueError(f"WeightPreset weights must sum to 1.0, got {total:.6f}")
+        return self
+
+
+WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
+    ScoringMode.BALANCED: WeightPreset(
+        meta=0.30,
+        level=0.30,
+        evo_tower=0.15,
+        affinity=0.15,
+        synergy=0.10,
+    ),
+    ScoringMode.LADDER_PUSH: WeightPreset(
+        meta=0.25,
+        level=0.40,
+        evo_tower=0.15,
+        affinity=0.10,
+        synergy=0.10,
+    ),
+    ScoringMode.LEVEL_CAPPED: WeightPreset(
+        meta=0.45,
+        level=0.00,
+        evo_tower=0.20,
+        affinity=0.20,
+        synergy=0.15,
+    ),
+}
+
+
+class MetaDeck(BaseModel):
+    """Candidate meta deck (or controlled role-equivalent substitution variant)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    deck_id: str
+    name: str
+    card_ids: tuple[int, ...]
+    tower_troop_id: int = DEFAULT_TOWER_TROOP_ID
+    wins: int = Field(ge=0)
+    matches: int = Field(ge=0)
+    archetype: DeckArchetype | None = None
+    is_substituted: bool = False
+    substitutions_count: int = Field(default=0, ge=0)
+    required_evo_card_ids: tuple[int, ...] = ()
+    required_hero_card_ids: tuple[int, ...] = ()
+
+    @property
+    def resolved_archetype(self) -> DeckArchetype:
+        """Return explicit archetype or classify dynamically from ``card_ids``."""
+        if self.archetype is not None:
+            return self.archetype
+        return classify_deck_archetype(self.card_ids)
+
+
+class SynergyScorer(Protocol):
+    """Pluggable synergy scoring interface (Phase 3 ML Synergy Net drop-in)."""
+
+    def score(self, deck: MetaDeck) -> float:
+        """Return synergy score in ``[0.0, 1.0]`` for ``deck``."""
+
+
+class DefaultSynergyScorer:
+    """Rule-based synergy baseline: 1.0 for unmodified meta decks, penalized per swap."""
+
+    def __init__(self, penalty_per_swap: float = 0.20) -> None:
+        if not (0.0 <= penalty_per_swap <= 1.0):
+            raise ValueError(f"penalty_per_swap must be in [0, 1], got {penalty_per_swap}")
+        self._penalty_per_swap = penalty_per_swap
+
+    def score(self, deck: MetaDeck) -> float:
+        """Return ``1.0`` for unmodified meta decks, decaying cleanly for substitutions."""
+        if not deck.is_substituted and deck.substitutions_count == 0:
+            return 1.0
+        swaps = max(1, deck.substitutions_count)
+        return max(0.0, 1.0 - self._penalty_per_swap * swaps)
+
+
+class FeasibilityResult(BaseModel):
+    """Outcome of hard feasibility gating for a candidate deck."""
+
+    model_config = ConfigDict(frozen=True)
+
+    feasible: bool
+    reasons: tuple[str, ...] = ()
+
+
+class DeckScoreBreakdown(BaseModel):
+    """Full 5-pillar explanation of a single deck's score for a player."""
+
+    model_config = ConfigDict(frozen=True)
+
+    deck_id: str
+    name: str
+    archetype: DeckArchetype
+    card_ids: tuple[int, ...]
+    tower_troop_id: int
+    avg_elixir: float
+    meta_score: float = Field(ge=0.0, le=1.0)
+    level_score: float = Field(ge=0.0, le=1.0)
+    evo_tower_score: float = Field(ge=0.0, le=1.0)
+    affinity_score: float = Field(ge=0.0, le=1.0)
+    synergy_score: float = Field(ge=0.0, le=1.0)
+    total_score: float = Field(ge=0.0, le=100.0)
+    smoothed_win_rate: float = Field(ge=0.0, le=1.0)
+    weighted_deficit: float = Field(ge=0.0)
+    level_deficits: dict[int, float] = Field(default_factory=dict)
+    active_evolutions: tuple[int, ...] = ()
+    active_heroes: tuple[int, ...] = ()
+    missing_evolutions: tuple[int, ...] = ()
+    missing_heroes: tuple[int, ...] = ()
+    is_substituted: bool = False
+
+
+class DeckSetScore(BaseModel):
+    """Aggregate score breakdown for a 4-deck set ``Q_set(D | P)``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    mean_score: float = Field(ge=0.0, le=100.0)
+    min_score: float = Field(ge=0.0, le=100.0)
+    archetype_diversity: float = Field(ge=0.0, le=1.0)
+    total_score: float = Field(ge=0.0, le=100.0)
+
+
+def empirical_bayes_win_rate(
+    wins: int,
+    matches: int,
+    *,
+    prior_matches: float = DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES,
+    prior_winrate: float = DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE,
+) -> float:
+    """Compute Empirical Bayes smoothed win rate ``(W + m*p0) / (N + m)``."""
+    return (wins + prior_matches * prior_winrate) / (matches + prior_matches)
+
+
+def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
+    """Map each ``deck_id`` to its smoothed win-rate percentile across ``decks``."""
+    if not decks:
+        return {}
+    if len(decks) == 1:
+        return {decks[0].deck_id: 0.5}
+
+    rates = {deck.deck_id: empirical_bayes_win_rate(deck.wins, deck.matches) for deck in decks}
+    all_values = list(rates.values())
+    denom = float(len(all_values) - 1)
+    percentiles: dict[str, float] = {}
+    for deck_id, rate in rates.items():
+        below = sum(1 for value in all_values if value < rate)
+        equal = sum(1 for value in all_values if math.isclose(value, rate, abs_tol=1e-12))
+        percentiles[deck_id] = (below + 0.5 * (equal - 1)) / denom
+    return percentiles
+
+
+def _card_map(profile: PlayerProfile) -> dict[int, PlayerCard]:
+    return {card.id: card for card in profile.cards}
+
+
+def _support_map(profile: PlayerProfile) -> dict[int, TowerTroop]:
+    return {troop.id: troop for troop in profile.support_cards}
+
+
+def _elixir_lookup(
+    profile: PlayerProfile,
+    elixir_overrides: Mapping[int, int] | None,
+) -> dict[int, int]:
+    merged = {
+        card.id: card.elixir_cost
+        for card in profile.cards
+        if card.elixir_cost is not None
+    }
+    if elixir_overrides is not None:
+        merged.update(elixir_overrides)
+    return merged
+
+
+def check_deck_feasibility(
+    deck: MetaDeck,
+    profile: PlayerProfile,
+    *,
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> FeasibilityResult:
+    """Apply fail-closed hard feasibility gates before scoring ``deck``."""
+    reasons: list[str] = []
+    cards_by_id = _card_map(profile)
+    supports_by_id = _support_map(profile)
+
+    if len(deck.card_ids) != 8:
+        reasons.append(f"Expected 8 cards, got {len(deck.card_ids)}")
+    elif len(set(deck.card_ids)) != 8:
+        reasons.append("Deck contains duplicate card IDs")
+
+    tower_troop = supports_by_id.get(deck.tower_troop_id)
+    if tower_troop is None:
+        reasons.append(f"Tower troop {deck.tower_troop_id} is not unlocked")
+    elif tower_troop.normalized_level is None:
+        reasons.append(
+            f"Tower troop {deck.tower_troop_id} is missing rarity for level normalization"
+        )
+
+    champion_count = 0
+    for card_id in deck.card_ids:
+        owned = cards_by_id.get(card_id)
+        if owned is None:
+            reasons.append(f"Card {card_id} is not unlocked")
+            continue
+        if owned.normalized_level is None:
+            reasons.append(f"Card {card_id} is missing rarity for level normalization")
+        meta = get_card_metadata(card_id)
+        if meta.is_champion or owned.rarity is CardRarity.CHAMPION:
+            champion_count += 1
+
+    if champion_count > 1:
+        reasons.append(f"Deck contains {champion_count} Champions (max 1 allowed)")
+
+    if deck.is_substituted or deck.substitutions_count > 0:
+        metas = [get_card_metadata(cid) for cid in deck.card_ids]
+        win_cons = sum(1 for m in metas if m.is_win_condition)
+        spells = sum(1 for m in metas if m.is_spell)
+        air_defenses = sum(1 for m in metas if m.is_air_defense)
+        avg_elixir = deck_average_elixir(
+            deck.card_ids,
+            elixir_overrides=_elixir_lookup(profile, elixir_overrides),
+        )
+        if win_cons < 1:
+            reasons.append("Substituted deck must contain at least 1 win condition")
+        if spells < 1:
+            reasons.append("Substituted deck must contain at least 1 spell")
+        if air_defenses < 2:
+            reasons.append(
+                f"Substituted deck must contain at least 2 air defenses, got {air_defenses}"
+            )
+        if not (_SUB_MIN_ELIXIR <= avg_elixir <= _SUB_MAX_ELIXIR):
+            reasons.append(
+                f"Substituted deck average elixir {avg_elixir:.2f} outside "
+                f"[{_SUB_MIN_ELIXIR}, {_SUB_MAX_ELIXIR}]"
+            )
+
+    return FeasibilityResult(feasible=not reasons, reasons=tuple(reasons))
+
+
+def _compute_archetype_similarity(
+    archetype: DeckArchetype,
+    affinity: Mapping[DeckArchetype, float],
+) -> float:
+    values = [max(0.0, affinity.get(arch, 0.0)) for arch in DeckArchetype]
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm <= 0.0:
+        return 0.0
+    return max(0.0, affinity.get(archetype, 0.0)) / norm
+
+
+def _resolve_weights(mode: ScoringMode | WeightPreset) -> WeightPreset:
+    if isinstance(mode, WeightPreset):
+        return mode
+    return WEIGHT_PRESETS[mode]
+
+
+def evaluate_deck(
+    deck: MetaDeck,
+    profile: PlayerProfile,
+    playstyle: PlayerPlaystyle,
+    *,
+    meta_percentile: float | None = None,
+    mode: ScoringMode | WeightPreset = ScoringMode.BALANCED,
+    synergy_scorer: SynergyScorer | None = None,
+    level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> DeckScoreBreakdown:
+    """Evaluate a feasible deck across all 5 scoring pillars."""
+    feasibility = check_deck_feasibility(deck, profile, elixir_overrides=elixir_overrides)
+    if not feasibility.feasible:
+        joined = "; ".join(feasibility.reasons)
+        raise ValueError(f"Deck {deck.deck_id!r} failed feasibility gates: {joined}")
+
+    weights = _resolve_weights(mode)
+    scorer: SynergyScorer = synergy_scorer if synergy_scorer is not None else DefaultSynergyScorer()
+    cards_by_id = _card_map(profile)
+    supports_by_id = _support_map(profile)
+    merged_elixir = _elixir_lookup(profile, elixir_overrides)
+
+    archetype = deck.resolved_archetype
+    avg_elixir = deck_average_elixir(deck.card_ids, elixir_overrides=merged_elixir)
+
+    # M(d): Empirical Bayes smoothed win rate normalized via corpus percentile.
+    smoothed_wr = empirical_bayes_win_rate(deck.wins, deck.matches)
+    meta_score = (
+        max(0.0, min(1.0, meta_percentile))
+        if meta_percentile is not None
+        else smoothed_wr
+    )
+
+    # L(d, P): Role-weighted convex level deficit decay.
+    total_sensitivity = 0.0
+    weighted_deficit_sum = 0.0
+    level_deficits: dict[int, float] = {}
+    for card_id in deck.card_ids:
+        owned = cards_by_id[card_id]
+        norm_level = owned.normalized_level
+        if norm_level is None:
+            raise ValueError(f"Card {card_id} missing normalized level")
+        sensitivity = get_card_metadata(card_id).level_sensitivity
+        delta = max(0.0, playstyle.target_level - float(norm_level))
+        if delta > 0.0:
+            level_deficits[card_id] = round(delta, 4)
+        total_sensitivity += sensitivity
+        weighted_deficit_sum += sensitivity * (delta**1.5)
+
+    weighted_deficit = weighted_deficit_sum / total_sensitivity if total_sensitivity > 0.0 else 0.0
+    level_score = math.exp(-level_decay_lambda * weighted_deficit)
+
+    # E(d, P): 0.70 * evo/hero match ratio + 0.30 * tower troop level readiness.
+    deck_card_set = set(deck.card_ids)
+    req_evos = tuple(cid for cid in deck.required_evo_card_ids if cid in deck_card_set)
+    req_heroes = tuple(cid for cid in deck.required_hero_card_ids if cid in deck_card_set)
+
+    active_evos = tuple(cid for cid in req_evos if cards_by_id[cid].has_evolution)
+    missing_evos = tuple(cid for cid in req_evos if not cards_by_id[cid].has_evolution)
+    active_heroes = tuple(cid for cid in req_heroes if cards_by_id[cid].has_hero)
+    missing_heroes = tuple(cid for cid in req_heroes if not cards_by_id[cid].has_hero)
+
+    total_required_forms = len(req_evos) + len(req_heroes)
+    if total_required_forms == 0:
+        evo_match_ratio = 1.0
+    else:
+        evo_match_ratio = (len(active_evos) + len(active_heroes)) / total_required_forms
+
+    tower_troop = supports_by_id[deck.tower_troop_id]
+    tt_norm_level = tower_troop.normalized_level
+    if tt_norm_level is None:
+        raise ValueError(f"Tower troop {deck.tower_troop_id} missing normalized level")
+    tt_delta = max(0.0, playstyle.target_level - float(tt_norm_level))
+    tower_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
+    evo_tower_score = 0.70 * evo_match_ratio + 0.30 * tower_readiness
+
+    # A(d, P): Archetype cosine similarity + Gaussian elixir fit + comfort card overlap.
+    archetype_sim = _compute_archetype_similarity(archetype, playstyle.archetype_affinity)
+    sigma = max(playstyle.std_elixir, MIN_STD_ELIXIR)
+    elixir_fit = math.exp(-0.5 * (((avg_elixir - playstyle.mean_elixir) / sigma) ** 2))
+    comfort_overlap = len(deck_card_set & playstyle.comfort_card_ids) / 8.0
+    affinity_score = 0.50 * archetype_sim + 0.30 * elixir_fit + 0.20 * comfort_overlap
+
+    # S(d): Pluggable synergy score.
+    synergy_score = max(0.0, min(1.0, scorer.score(deck)))
+
+    total_score = 100.0 * (
+        weights.meta * meta_score
+        + weights.level * level_score
+        + weights.evo_tower * evo_tower_score
+        + weights.affinity * affinity_score
+        + weights.synergy * synergy_score
+    )
+    total_score = max(0.0, min(100.0, total_score))
+
+    return DeckScoreBreakdown(
+        deck_id=deck.deck_id,
+        name=deck.name,
+        archetype=archetype,
+        card_ids=deck.card_ids,
+        tower_troop_id=deck.tower_troop_id,
+        avg_elixir=round(avg_elixir, 2),
+        meta_score=meta_score,
+        level_score=level_score,
+        evo_tower_score=evo_tower_score,
+        affinity_score=affinity_score,
+        synergy_score=synergy_score,
+        total_score=total_score,
+        smoothed_win_rate=smoothed_wr,
+        weighted_deficit=weighted_deficit,
+        level_deficits=level_deficits,
+        active_evolutions=active_evos,
+        active_heroes=active_heroes,
+        missing_evolutions=missing_evos,
+        missing_heroes=missing_heroes,
+        is_substituted=deck.is_substituted,
+    )
+
+
+def evaluate_corpus(
+    decks: Sequence[MetaDeck],
+    profile: PlayerProfile,
+    playstyle: PlayerPlaystyle,
+    *,
+    mode: ScoringMode | WeightPreset = ScoringMode.BALANCED,
+    synergy_scorer: SynergyScorer | None = None,
+    level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> tuple[list[DeckScoreBreakdown], dict[str, FeasibilityResult]]:
+    """Gate and score all candidate decks in ``decks`` against corpus win-rate percentiles."""
+    percentiles = compute_corpus_percentiles(decks)
+    scored: list[DeckScoreBreakdown] = []
+    rejected: dict[str, FeasibilityResult] = {}
+
+    for deck in decks:
+        result = check_deck_feasibility(deck, profile, elixir_overrides=elixir_overrides)
+        if not result.feasible:
+            rejected[deck.deck_id] = result
+            continue
+        scored.append(
+            evaluate_deck(
+                deck,
+                profile,
+                playstyle,
+                meta_percentile=percentiles[deck.deck_id],
+                mode=mode,
+                synergy_scorer=synergy_scorer,
+                level_decay_lambda=level_decay_lambda,
+                elixir_overrides=elixir_overrides,
+            )
+        )
+    return scored, rejected
+
+
+def score_deck_set(breakdowns: Sequence[DeckScoreBreakdown]) -> DeckSetScore:
+    """Compute ``Q_set(D | P) = 0.70 * mean(Q_i) + 0.20 * min(Q_i) + 0.10 * diversity(D)``."""
+    if not breakdowns:
+        raise ValueError("Cannot score an empty deck set")
+    scores = [b.total_score for b in breakdowns]
+    mean_score = sum(scores) / len(scores)
+    min_score = min(scores)
+    unique_archetypes = len({b.archetype for b in breakdowns})
+    diversity = unique_archetypes / len(breakdowns)
+    total = 0.70 * mean_score + 0.20 * min_score + 0.10 * (100.0 * diversity)
+    return DeckSetScore(
+        mean_score=mean_score,
+        min_score=min_score,
+        archetype_diversity=diversity,
+        total_score=max(0.0, min(100.0, total)),
+    )
+
+
+__all__ = [
+    "DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES",
+    "DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE",
+    "DEFAULT_LEVEL_DECAY_LAMBDA",
+    "DEFAULT_TOWER_TROOP_ID",
+    "WEIGHT_PRESETS",
+    "DeckScoreBreakdown",
+    "DeckSetScore",
+    "DefaultSynergyScorer",
+    "FeasibilityResult",
+    "MetaDeck",
+    "ScoringMode",
+    "SynergyScorer",
+    "WeightPreset",
+    "check_deck_feasibility",
+    "compute_corpus_percentiles",
+    "empirical_bayes_win_rate",
+    "evaluate_corpus",
+    "evaluate_deck",
+    "score_deck_set",
+]
