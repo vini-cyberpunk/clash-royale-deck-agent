@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ml = [
+    "joblib>=1.4,<2.0",
+    "lightgbm>=4.5,<5.0",
+    "numpy>=2.0,<4.0",
+    "pandas>=2.2,<4.0",
+    "pyarrow>=18.0,<24.0",
+    "scikit-learn>=1.5,<2.0",
+]
 dev = [
     "mypy>=1.13,<2.0",
     "pytest>=8.3,<9.0",
@@ -47,6 +55,16 @@ warn_unused_configs = true
 init_forbid_extra = true
 init_typed = true
 warn_required_dynamic_aliases = true
+
+[[tool.mypy.overrides]]
+module = [
+    "joblib.*",
+    "pandas",
+    "pandas.*",
+    "scipy.*",
+    "sklearn.*",
+]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
