@@ -408,6 +408,17 @@ def _format_offline_reply(
                 f"E={deck.evo_tower_score:.2f}, A={deck.affinity_score:.2f}, "
                 f"S={deck.synergy_score:.2f})"
             )
+            if deck.breakpoint_report is not None and deck.breakpoint_report.critical_count > 0:
+                bp_text = "; ".join(
+                    alert.summary for alert in deck.breakpoint_report.alerts[:2]
+                )
+                parts.append(f"   - Critical breakpoints: {bp_text}")
+            if deck.synergy_report is not None and deck.synergy_report.motifs:
+                syn_text = ", ".join(deck.synergy_report.motifs[:3])
+                parts.append(
+                    f"   - Synergies: {syn_text} "
+                    f"({len(deck.synergy_report.checks_passed)}/7 checks)"
+                )
     elif result is not None:
         parts.append(
             "\nNo feasible disjoint deck set matched those constraints. "
@@ -503,6 +514,27 @@ class DeckCoachAgent:
                 "game_format": game_fmt.value,
                 "q_set": best.set_score.total_score if best else None,
                 "decks": [d.name for d in best.decks] if best else [],
+                "critical_breakpoints": (
+                    [
+                        {"deck": d.name, "alerts": [a.summary for a in d.breakpoint_report.alerts]}
+                        for d in best.decks
+                        if (
+                            d.breakpoint_report is not None
+                            and d.breakpoint_report.critical_count > 0
+                        )
+                    ]
+                    if best
+                    else []
+                ),
+                "synergy_motifs": (
+                    {
+                        d.name: list(d.synergy_report.motifs)
+                        for d in best.decks
+                        if d.synergy_report is not None and d.synergy_report.motifs
+                    }
+                    if best
+                    else {}
+                ),
             }
             return res, None, summary
         if name == "compute_upgrade_roadmap":

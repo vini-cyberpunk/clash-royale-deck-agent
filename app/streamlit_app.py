@@ -33,6 +33,11 @@ from cr_agent.feedback.store import (
     hash_player_tag,
     submit_feedback,
 )
+from cr_agent.ml.matchups import (
+    MatchupReport,
+    analyze_lineup_coverage,
+    compute_archetype_matchups,
+)
 from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, PlayerProfile
 from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
@@ -621,6 +626,61 @@ def _render_recovery_hint(
         )
 
 
+def _render_deck_audit_expander(
+    deck: DeckScoreBreakdown,
+    matchup_report: MatchupReport | None,
+) -> None:
+    with st.expander("🔍 Interactions, Synergies & Matchups", expanded=False):
+        st.markdown("**⚠️ Fatal Breakpoints**")
+        bp = deck.breakpoint_report
+        if bp is not None and bp.alerts:
+            for alert in bp.alerts:
+                st.markdown(f"- **{alert.severity.upper()}:** {alert.summary}")
+        else:
+            st.markdown("✅ Zero fatal level breakpoints")
+
+        st.markdown("**✨ Synergies & 7-Check Audit**")
+        syn = deck.synergy_report
+        if syn is not None:
+            st.caption(
+                f"4-card cycle: **{syn.four_card_cycle_cost:.1f} elixir** · "
+                f"Checks: **{len(syn.checks_passed)}/7** · "
+                f"Domain synergy: **{syn.domain_synergy_score:.2f}**"
+            )
+            if syn.motifs:
+                st.markdown("Motifs: " + " · ".join(f"`{m}`" for m in syn.motifs))
+            else:
+                st.markdown("Motifs: *none detected*")
+            if syn.anti_synergies:
+                for anti in syn.anti_synergies:
+                    st.warning(anti)
+            if syn.checks_passed:
+                st.markdown(
+                    "Passed: " + " · ".join(f"✅ `{chk}`" for chk in syn.checks_passed)
+                )
+            if syn.checks_missing:
+                st.markdown(
+                    "Missing: " + " · ".join(f"❌ `{chk}`" for chk in syn.checks_missing)
+                )
+        else:
+            st.caption("No synergy report available.")
+
+        st.markdown("**⚔️ Meta Matchups**")
+        if matchup_report is not None and matchup_report.archetype_matchups:
+            best_str = ", ".join(
+                f"`{m.archetype.value}` ({m.win_probability:.0%})"
+                for m in matchup_report.best_matchups
+            )
+            worst_str = ", ".join(
+                f"`{m.archetype.value}` ({m.win_probability:.0%})"
+                for m in matchup_report.hardest_counters
+            )
+            st.markdown(f"Best: {best_str}")
+            st.markdown(f"Hardest counters: {worst_str}")
+        else:
+            st.caption("Load the LightGBM synergy artifact to view live matchup spreads.")
+
+
 def _render_single_deck_tile(
     deck: DeckScoreBreakdown,
     copy_url: str,
@@ -629,6 +689,7 @@ def _render_single_deck_tile(
     icon_map: dict[int, dict[str, str]],
     mode: ScoringMode,
     slot_label: str | None = None,
+    matchup_report: MatchupReport | None = None,
 ) -> None:
     ordered_ids = order_deck_slots(
         deck.card_ids,
@@ -653,6 +714,7 @@ def _render_single_deck_tile(
         copy_url,
         width="stretch",
     )
+    _render_deck_audit_expander(deck, matchup_report)
 
 
 def main() -> None:
@@ -679,6 +741,7 @@ def main() -> None:
     st.session_state.setdefault("fb_nonce", 0)
     st.session_state.setdefault("opt_cache", {})
     st.session_state.setdefault("roadmap_cache", {})
+    st.session_state.setdefault("matchup_cache", {})
     st.session_state.setdefault("chat_history", [])
     if "fb_toast" in st.session_state:
         toast_msg, toast_icon = st.session_state.pop("fb_toast")
@@ -1042,8 +1105,29 @@ def main() -> None:
                 format_label=format_label,
             )
         else:
+            matchup_cache: dict[tuple[Any, ...], MatchupReport] = st.session_state[
+                "matchup_cache"
+            ]
             for sol in result.solutions:
                 s = sol.set_score
+                matchup_reports: dict[str, MatchupReport] = {}
+                if isinstance(scorer, HybridSynergyScorer):
+                    for d_item in sol.decks:
+                        m_key = (
+                            selected_corpus,
+                            d_item.deck_id,
+                            d_item.active_evolutions,
+                            d_item.active_heroes,
+                            d_item.tower_troop_id,
+                        )
+                        if m_key not in matchup_cache:
+                            _cache_set(
+                                matchup_cache,
+                                m_key,
+                                compute_archetype_matchups(d_item, meta_decks, scorer),
+                            )
+                        matchup_reports[d_item.deck_id] = matchup_cache[m_key]
+
                 if effective_num_decks == 1:
                     deck = sol.decks[0]
                     if is_arena2_only:
@@ -1071,6 +1155,7 @@ def main() -> None:
                             icon_map,
                             mode,
                             slot_label=slot_label,
+                            matchup_report=matchup_reports.get(deck.deck_id),
                         )
                 else:
                     st.markdown(
@@ -1078,6 +1163,9 @@ def main() -> None:
                         f"*(mean {s.mean_score:.1f} · min {s.min_score:.1f} · "
                         f"{sol.unique_card_count} unique cards)*"
                     )
+                    if matchup_reports:
+                        for cov_warn in analyze_lineup_coverage(list(matchup_reports.values())):
+                            st.warning(f"Lineup counter alert: {cov_warn}")
                     grid_cols = st.columns(2)
                     for idx, deck in enumerate(sol.decks):
                         label = (
@@ -1094,6 +1182,7 @@ def main() -> None:
                                 icon_map,
                                 mode,
                                 slot_label=label,
+                                matchup_report=matchup_reports.get(deck.deck_id),
                             )
 
             # --- 5-Second Feedback Card ---
