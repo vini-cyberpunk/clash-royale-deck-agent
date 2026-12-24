@@ -22,19 +22,20 @@ from cr_agent.domain.cards import (
     get_card_metadata,
 )
 from cr_agent.feedback.store import (
-    FEEDBACK_REASON_TAGS,
     DeckFeedback,
     hash_player_tag,
     submit_feedback,
 )
 from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, PlayerProfile
-from cr_agent.optimizer.advisor import compute_upgrade_roadmap
+from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
+    OptimizationResult,
     OptimizerConfig,
     load_seed_meta_decks,
     optimize_deck_sets,
+    order_deck_slots,
 )
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
 from cr_agent.scoring.evaluator import (
@@ -55,6 +56,13 @@ _RATING_OPTIONS: dict[str, Literal["solid", "decent", "weak"]] = {
     "Solid": "solid",
     "Decent": "decent",
     "Weak": "weak",
+}
+_REASON_LABELS: dict[str, str] = {
+    "Spot on!": "spot_on",
+    "Card levels too low": "underleveled_cards",
+    "Missing Evo/Hero": "missing_evos",
+    "Don't like archetype": "dislike_archetype",
+    "Weird swap": "awkward_deck",
 }
 
 
@@ -132,15 +140,18 @@ def _load_scorer() -> tuple[SynergyScorer | None, str]:
 @st.cache_data(ttl=300, show_spinner=False)
 def _fetch_live_player_raw(
     tag: str,
-    api_token: str,
+    _api_token: str,
     base_url: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Cache raw Supercell API player & battlelog payloads for 5 minutes per tag."""
+    """Cache raw Supercell API player & battlelog payloads for 5 minutes per tag.
+
+    ``_api_token`` uses a leading underscore so Streamlit excludes it from cache hashing.
+    """
 
     async def _fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         settings = ClashRoyaleSettings(
             _env_file=None,
-            api_token=SecretStr(api_token),
+            api_token=SecretStr(_api_token),
             base_url=base_url or DEFAULT_BASE_URL,
         )
         async with ClashRoyaleClient(settings) as client:
@@ -202,13 +213,24 @@ def main() -> None:
     )
     _hydrate_env_from_secrets()
 
+    if "use_demo" not in st.session_state:
+        st.session_state["use_demo"] = False
+    if "active_tag" not in st.session_state:
+        st.session_state["active_tag"] = "#2PP"
+    if "fb_nonce" not in st.session_state:
+        st.session_state["fb_nonce"] = 0
+    if "opt_cache" not in st.session_state:
+        st.session_state["opt_cache"] = {}
+    if "roadmap_cache" not in st.session_state:
+        st.session_state["roadmap_cache"] = {}
+    if "fb_toast" in st.session_state:
+        toast_msg, toast_icon = st.session_state.pop("fb_toast")
+        st.toast(toast_msg, icon=toast_icon)
+
     st.title("Clash Royale 4-Unique-Deck Optimizer")
     st.caption(
         "32-card disjoint CP-SAT solver · 5-pillar evaluator · Counterfactual ROI advisor"
     )
-
-    if "use_demo" not in st.session_state:
-        st.session_state["use_demo"] = False
 
     scorer, scorer_label = _load_scorer()
     st.sidebar.header("Player & Solver Settings")
@@ -216,13 +238,24 @@ def main() -> None:
 
     if st.sidebar.button("Try Demo Account", use_container_width=True):
         st.session_state["use_demo"] = True
-    tag_input = st.sidebar.text_input(
-        "Clash Royale #TAG",
-        value="#2PP",
-        help="Enter your player tag to fetch live levels & Evolutions (cached 5 min).",
-    )
-    if st.sidebar.button("Load Live #TAG", type="primary", use_container_width=True):
-        st.session_state["use_demo"] = False
+        st.session_state["active_tag"] = "DEMO"
+
+    # Commit #TAG only when form is submitted so partial typing never hits the API.
+    with st.sidebar.form("player_tag_form"):
+        tag_draft = st.text_input(
+            "Clash Royale #TAG",
+            value=(
+                ""
+                if st.session_state["active_tag"] == "DEMO"
+                else str(st.session_state["active_tag"])
+            ),
+            placeholder="#2PP",
+            help="Enter your player tag and click Load Live #TAG (cached 5 min).",
+        )
+        submitted_tag = st.form_submit_button("Load Live #TAG", type="primary")
+        if submitted_tag and tag_draft.strip():
+            st.session_state["active_tag"] = tag_draft.strip()
+            st.session_state["use_demo"] = False
 
     corpus_options = [str(p) for p in _discover_meta_corpus_options()]
     selected_corpus = st.sidebar.selectbox("Meta corpus", options=corpus_options)
@@ -250,13 +283,21 @@ def main() -> None:
         options=[arch.value for arch in DeckArchetype],
     )
 
+    must_include_ids = tuple(sorted(name_to_id[n] for n in must_include_names))
+    excluded_ids = tuple(sorted(name_to_id[n] for n in excluded_names))
+    excluded_archs = tuple(sorted(excluded_arch_names))
+    use_demo = bool(st.session_state["use_demo"])
+    active_tag = str(st.session_state["active_tag"])
+
     try:
-        player, playstyle = _load_player_data(bool(st.session_state["use_demo"]), tag_input)
-        meta_decks = _load_meta_corpus(Path(selected_corpus))
+        with st.spinner("Loading player profile and meta corpus..."):
+            player, playstyle = _load_player_data(use_demo, active_tag)
+            meta_decks = _load_meta_corpus(Path(selected_corpus))
     except Exception as exc:  # pragma: no cover - interactive UI boundary
         st.error(f"Could not load player data: {exc}")
         if st.button("Switch to Demo Account"):
             st.session_state["use_demo"] = True
+            st.session_state["active_tag"] = "DEMO"
             st.rerun()
         st.stop()
 
@@ -280,19 +321,34 @@ def main() -> None:
         if expand_variants
         else meta_decks
     )
-    result = optimize_deck_sets(
-        candidates,
-        player,
-        playstyle,
-        config=OptimizerConfig(
-            mode=mode,
-            must_include_cards=frozenset(name_to_id[n] for n in must_include_names),
-            excluded_cards=frozenset(name_to_id[n] for n in excluded_names),
-            excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_arch_names),
-            top_k=top_k,
-        ),
-        synergy_scorer=scorer,
+
+    opt_key = (
+        active_tag,
+        selected_corpus,
+        mode.value,
+        expand_variants,
+        must_include_ids,
+        excluded_ids,
+        excluded_archs,
+        top_k,
     )
+    opt_cache: dict[tuple[Any, ...], OptimizationResult] = st.session_state["opt_cache"]
+    if opt_key not in opt_cache:
+        with st.spinner("Solving optimal 32-card-disjoint 4-deck lineup..."):
+            opt_cache[opt_key] = optimize_deck_sets(
+                candidates,
+                player,
+                playstyle,
+                config=OptimizerConfig(
+                    mode=mode,
+                    must_include_cards=frozenset(must_include_ids),
+                    excluded_cards=frozenset(excluded_ids),
+                    excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
+                    top_k=top_k,
+                ),
+                synergy_scorer=scorer,
+            )
+    result = opt_cache[opt_key]
 
     col_a, col_b, col_c, col_d = st.columns(4)
     col_a.metric("Player", f"{player.name} ({player.tag})")
@@ -316,26 +372,30 @@ def main() -> None:
                 tower_name = TOWER_TROOP_NAMES.get(deck.tower_troop_id, str(deck.tower_troop_id))
                 if deck.tower_troop_id in tower_levels:
                     tower_name = f"{tower_name} (Lv{tower_levels[deck.tower_troop_id]})"
+                ordered_ids = order_deck_slots(
+                    deck.card_ids,
+                    active_evolutions=deck.active_evolutions,
+                    active_heroes=deck.active_heroes,
+                )
                 st.markdown(
                     f"#### {deck.name} `{deck.archetype.value}` — **Q={deck.total_score:.2f}**"
                 )
                 st.caption(f"Avg Elixir: {deck.avg_elixir:.2f} · Tower: {tower_name}")
-                p1, p2, p3, p4, p5 = st.columns(5)
-                p1.metric("M", f"{deck.meta_score:.2f}")
-                p2.metric("L", f"{deck.level_score:.2f}")
-                p3.metric("E", f"{deck.evo_tower_score:.2f}")
-                p4.metric("A", f"{deck.affinity_score:.2f}")
-                p5.metric("S", f"{deck.synergy_score:.2f}")
+                # Mobile-friendly single inline pillar strip instead of nested 5-column grid.
                 st.markdown(
-                    " · ".join(
-                        _format_card_badge(cid, deck, player_levels) for cid in deck.card_ids
-                    )
+                    f"`M {deck.meta_score:.2f}` · `L {deck.level_score:.2f}` · "
+                    f"`E {deck.evo_tower_score:.2f}` · `A {deck.affinity_score:.2f}` · "
+                    f"`S {deck.synergy_score:.2f}`"
+                )
+                st.markdown(
+                    " · ".join(_format_card_badge(cid, deck, player_levels) for cid in ordered_ids)
                 )
                 st.link_button("Copy Deck to Clash Royale", sol.copy_urls[deck.deck_id])
 
     # --- 5-Second Feedback Card ---
     if result.solutions:
         best_sol = result.solutions[0]
+        nonce = int(st.session_state["fb_nonce"])
         st.divider()
         with st.container(border=True):
             st.subheader("5-Second Feedback")
@@ -344,18 +404,19 @@ def main() -> None:
                 "Rating",
                 options=list(_RATING_OPTIONS.keys()),
                 selection_mode="single",
-                key="fb_rating",
+                key=f"fb_rating_{nonce}",
             )
-            selected_reasons = st.pills(
+            selected_reason_labels = st.pills(
                 "Quick tags (optional)",
-                options=list(FEEDBACK_REASON_TAGS),
+                options=list(_REASON_LABELS.keys()),
                 selection_mode="multi",
-                key="fb_reasons",
+                key=f"fb_reasons_{nonce}",
             )
             comment = st.text_input(
-                "Optional 1-line note",
+                "Optional 1-line note (max 280 chars)",
                 placeholder="e.g., Deck 2 feels great, wish Mortar was higher level",
-                key="fb_comment",
+                max_chars=280,
+                key=f"fb_comment_{nonce}",
             )
             if st.button("Submit Feedback"):
                 if not selected_rating:
@@ -369,6 +430,7 @@ def main() -> None:
                         "A": round(sum(d.affinity_score for d in best_sol.decks) / n_decks, 4),
                         "S": round(sum(d.synergy_score for d in best_sol.decks) / n_decks, 4),
                     }
+                    reason_labels = list(cast(list[str], selected_reason_labels or []))
                     fb = DeckFeedback(
                         player_tag_hash=hash_player_tag(player.tag),
                         mode=mode.value,
@@ -376,29 +438,51 @@ def main() -> None:
                         deck_ids=tuple(d.deck_id for d in best_sol.decks),
                         pillar_summary=pillar_summary,
                         rating=_RATING_OPTIONS[str(selected_rating)],
-                        reason_tags=list(cast(list[str], selected_reasons or [])),
-                        comment=comment.strip() or None,
+                        reason_tags=[_REASON_LABELS[lbl] for lbl in reason_labels],
+                        comment=(comment.strip()[:280] or None),
                     )
-                    outcome = submit_feedback(
-                        fb,
-                        webhook_url=_get_secret_or_env("FEEDBACK_WEBHOOK_URL") or None,
-                    )
-                    if outcome.posted_webhook or outcome.saved_local:
-                        st.toast("Thanks! Feedback saved.", icon="✅")
+                    webhook_url = _get_secret_or_env("FEEDBACK_WEBHOOK_URL") or None
+                    outcome = submit_feedback(fb, webhook_url=webhook_url)
+                    if webhook_url and not outcome.posted_webhook:
+                        st.warning(
+                            f"Webhook delivery failed ({outcome.webhook_error}); "
+                            "feedback was saved locally instead."
+                        )
+                    elif outcome.posted_webhook or outcome.saved_local:
+                        st.session_state["fb_nonce"] = nonce + 1
+                        st.session_state["fb_toast"] = ("Thanks! Feedback saved.", "✅")
+                        st.rerun()
                     else:
                         st.warning("Could not persist feedback right now.")
 
     st.divider()
     st.subheader("Counterfactual Upgrade & Evo/Hero ROI Advisor")
+    roadmap_key = (
+        active_tag,
+        selected_corpus,
+        mode.value,
+        expand_variants,
+        must_include_ids,
+        excluded_ids,
+        excluded_archs,
+    )
+    roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
     if st.button("Compute Upgrade Roadmap (Top 5)"):
-        roadmap = compute_upgrade_roadmap(
-            meta_decks,
-            player,
-            playstyle,
-            mode=mode,
-            synergy_scorer=scorer,
-            top_n=5,
-        )
+        with st.spinner("Running counterfactual upgrade & Evo/Hero simulations..."):
+            roadmap_cache[roadmap_key] = compute_upgrade_roadmap(
+                candidates,
+                player,
+                playstyle,
+                mode=mode,
+                synergy_scorer=scorer,
+                top_n=5,
+                must_include_cards=frozenset(must_include_ids),
+                excluded_cards=frozenset(excluded_ids),
+                excluded_archetypes=frozenset(excluded_archs),
+            )
+
+    roadmap = roadmap_cache.get(roadmap_key)
+    if roadmap is not None:
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("**Top Card Upgrades**")
@@ -432,10 +516,11 @@ def main() -> None:
     )
     if prompt:
         st.session_state["chat_history"].append(("user", prompt))
-        agent = DeckCoachAgent(
-            CoachTools(player, playstyle, meta_decks, synergy_scorer=scorer)
-        )
-        response = agent.chat(prompt, default_mode=mode)
+        with st.spinner("Thinking through constraints and optimizing..."):
+            agent = DeckCoachAgent(
+                CoachTools(player, playstyle, meta_decks, synergy_scorer=scorer)
+            )
+            response = agent.chat(prompt, default_mode=mode)
         reply_md = f"{response.reply}\n\n*Provider: `{response.provider_used}`*"
         st.session_state["chat_history"].append(("assistant", reply_md))
         st.rerun()
