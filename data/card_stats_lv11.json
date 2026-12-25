@@ -137,8 +137,7 @@
     "28000016": {
       "name": "Heal Spirit",
       "hp": 215,
-      "shield_hp": 0,
-      "tower_sensitive": true
+      "shield_hp": 0
     },
     "26000005": {
       "name": "Minions",

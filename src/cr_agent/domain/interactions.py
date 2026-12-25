@@ -19,6 +19,26 @@ LEVEL_SCALE_BASE: Final[int] = 11
 LEVEL_SCALE_FACTOR: Final[float] = 1.1
 BREAKPOINT_DECAY_RATE: Final[float] = 0.08
 
+TOWER_PRINCESS_ID: Final[int] = 159000000
+DAGGER_DUCHESS_ID: Final[int] = 159000002
+ROYAL_CHEF_ID: Final[int] = 159000004
+WALL_BREAKERS_ID: Final[int] = 26000058
+HEAL_SPIRIT_ID: Final[int] = 28000016
+CONNECT_SPIRIT_IDS: Final[frozenset[int]] = frozenset(
+    {
+        26000030,  # Ice Spirit
+        26000031,  # Fire Spirit
+        26000084,  # Electro Spirit
+    }
+)
+ALL_SPIRIT_IDS: Final[frozenset[int]] = CONNECT_SPIRIT_IDS | frozenset({HEAL_SPIRIT_ID})
+STANDARD_CONNECT_TOWER_IDS: Final[frozenset[int]] = frozenset(
+    {
+        TOWER_PRINCESS_ID,
+        ROYAL_CHEF_ID,
+    }
+)
+
 
 class SpellBaseStats(BaseModel):
     """Tournament Standard (Level 11) damage profile for a spell card."""
@@ -261,7 +281,11 @@ def analyze_deck_breakpoints(
 
             if troop.tower_sensitive:
                 tower_flips_by_ratio: dict[tuple[int, int], list[TowerTroopBaseStats]] = {}
+                has_connection_flip = False
                 for tower_id, tower in table.tower_troops.items():
+                    # Dagger Duchess's 0.35s burst already stops equal-level Spirits.
+                    if card_id in ALL_SPIRIT_IDS and tower_id == DAGGER_DUCHESS_ID:
+                        continue
                     hits_equal = tower_hits_to_kill(
                         tower_id, target_int, card_id, target_int, stats=table
                     )
@@ -270,6 +294,15 @@ def analyze_deck_breakpoints(
                     )
                     if 0 < hits_under < hits_equal:
                         tower_flips_by_ratio.setdefault((hits_under, hits_equal), []).append(tower)
+                        if tower_id in STANDARD_CONNECT_TOWER_IDS and (
+                            (card_id in CONNECT_SPIRIT_IDS and hits_equal >= 3)
+                            or (
+                                card_id == WALL_BREAKERS_ID
+                                and hits_equal == 4
+                                and hits_under == 3
+                            )
+                        ):
+                            has_connection_flip = True
 
                 if tower_flips_by_ratio:
                     troop_hp_str = _format_troop_hp(troop, player_lvl)
@@ -284,7 +317,7 @@ def analyze_deck_breakpoints(
                         )
                         for (hits_under, hits_equal), towers in tower_flips_by_ratio.items()
                     ]
-                    suffix = " — fails to connect!" if "Spirit" in card_name else ""
+                    suffix = " — fails to connect!" if has_connection_flip else ""
                     alerts.append(
                         BreakpointAlert(
                             card_id=card_id,
@@ -306,6 +339,8 @@ def analyze_deck_breakpoints(
             troop_flips_by_ratio: dict[tuple[int, int], list[TroopBaseStats]] = {}
             for troop_id, target_troop in table.troops.items():
                 if not target_troop.tower_sensitive:
+                    continue
+                if card_id == DAGGER_DUCHESS_ID and troop_id in ALL_SPIRIT_IDS:
                     continue
                 hits_equal = tower_hits_to_kill(
                     card_id, target_int, troop_id, target_int, stats=table

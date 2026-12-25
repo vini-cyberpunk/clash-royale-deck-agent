@@ -21,6 +21,7 @@ _FIXTURES_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
 
 
 def _make_app(monkeypatch: pytest.MonkeyPatch) -> AppTest:
+    monkeypatch.setenv("CR_OFFLINE_TEST", "1")
     monkeypatch.delenv("CR_API_TOKEN", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -85,6 +86,7 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     joined_md = "\n".join(el.value for el in at.markdown)
     joined_captions = "\n".join(el.value for el in at.caption)
     assert "cr-card-grid" in joined_md
+    assert "onerror=" not in joined_md.lower()
     assert "Lineup Score" in joined_md
     assert "Q_set" not in joined_md
     assert "Meta corpus" not in {s.label for s in at.selectbox}
@@ -177,6 +179,7 @@ def test_hostile_tag_inputs_never_crash(monkeypatch: pytest.MonkeyPatch, bad_tag
 def test_arena1_eight_card_player_shows_friendly_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("CR_OFFLINE_TEST", "1")
     monkeypatch.setenv("CR_API_TOKEN", "synthetic-token")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -316,6 +319,7 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
 
     joined_md = "\n".join(el.value for el in at.markdown)
     assert "cr-roi-card" in joined_md
+    assert "onerror=" not in joined_md.lower()
     assert "Score Boost" in joined_md
     assert "Used in" in joined_md
     assert "Gold" in joined_md
@@ -333,6 +337,7 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
     assert "Next Heroes to Unlock" in forms_md
     assert "cr-roi-card evo" in forms_md
     assert "cr-roi-card hero" in forms_md
+    assert "onerror=" not in forms_md.lower()
     assert "Unlocks" in forms_md
 
     # Changing Personalization invalidates roadmap_key (cache misses until recomputed).
@@ -345,6 +350,7 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_live_refresh_is_session_scoped_and_clears_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CR_OFFLINE_TEST", "1")
     monkeypatch.setenv("CR_API_TOKEN", "synthetic-token")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

@@ -449,3 +449,96 @@ def test_breakpoint_decay_and_level_capped_exemption() -> None:
     )
     assert b_capped.total_score == pytest.approx(b_max.total_score)
     assert b_capped.level_score == pytest.approx(expected_base_l, abs=1e-9)
+
+
+def test_dagger_duchess_spirit_suppression_heal_spirit_and_wall_breakers() -> None:
+    stats = load_card_stats()
+    fire_spirit = 26000031
+    electro_spirit = 26000084
+    heal_spirit = 28000016
+
+    # Heal Spirit must not carry tower_sensitive in live stats.
+    assert stats.troops[heal_spirit].tower_sensitive is False
+
+    # Zero Dagger Duchess alerts on Fire Spirit / Ice Spirit / Electro Spirit Lv14.
+    for spirit_id in (ICE_SPIRIT, fire_spirit, electro_spirit):
+        report = analyze_deck_breakpoints((spirit_id,), {spirit_id: 14}, target_level=16.0)
+        assert not any("Dagger Duchess" in a.summary for a in report.alerts)
+    fire_spirit_report = analyze_deck_breakpoints(
+        (fire_spirit,),
+        {fire_spirit: 14},
+        target_level=16.0,
+    )
+    assert not any(
+        "Dagger Duchess" in a.summary or "fails to connect" in a.summary
+        for a in fire_spirit_report.alerts
+    )
+    assert all(
+        "Zap" in a.summary or "Giant Snowball" in a.summary
+        for a in fire_spirit_report.alerts
+    )
+
+    # Zero tower alerts on Heal Spirit.
+    heal_report = analyze_deck_breakpoints((heal_spirit,), {heal_spirit: 14}, target_level=16.0)
+    assert not any(
+        "Tower" in a.summary or "Dagger Duchess" in a.summary
+        for a in heal_report.alerts
+    )
+    assert not any("fails to connect" in a.summary for a in heal_report.alerts)
+
+    # Under-leveled Dagger Duchess must not emit Spirit alerts either.
+    dd_report = analyze_deck_breakpoints((DAGGER_DUCHESS,), {DAGGER_DUCHESS: 15}, target_level=16.0)
+    assert not any("Spirit" in a.summary for a in dd_report.alerts)
+
+    # Wall Breakers Lv15 triggers verified 4 -> 3 connection flip vs Tower Princess / Royal Chef.
+    wb_report = analyze_deck_breakpoints((WALL_BREAKERS,), {WALL_BREAKERS: 15}, target_level=16.0)
+    assert wb_report.critical_count == 1
+    wb_summary = wb_report.alerts[0].summary
+    assert "dies in 3 shots to Lv16" in wb_summary
+    assert "Tower Princess" in wb_summary
+    assert "Royal Chef" in wb_summary
+    assert "instead of 4" in wb_summary
+    assert wb_summary.endswith(" — fails to connect!")
+
+
+def test_evaluate_deck_includes_underleveled_tower_troop_breakpoints() -> None:
+    cards = (
+        MUSKETEER,
+        26000000,  # Knight
+        27000000,  # Cannon
+        SKELETONS,
+        ICE_SPIRIT,
+        FIREBALL,
+        THE_LOG,
+        26000001,  # Archers
+    )
+    deck = MetaDeck(
+        deck_id="tt_bp_test",
+        name="Tower BP Test",
+        card_ids=cards,
+        tower_troop_id=TOWER_PRINCESS,
+        wins=250,
+        matches=500,
+    )
+    profile = _make_profile(cards, {})
+    low_tower_profile = profile.model_copy(
+        update={
+            "support_cards": [
+                profile.support_cards[0].model_copy(update={"level": 15}),
+            ]
+        }
+    )
+    breakdown = evaluate_deck(
+        deck,
+        low_tower_profile,
+        _neutral_playstyle(target_level=16.0),
+        meta_percentile=0.5,
+        mode=ScoringMode.GENERAL,
+    )
+    assert breakdown.breakpoint_report is not None
+    assert any(a.card_id == TOWER_PRINCESS for a in breakdown.breakpoint_report.alerts)
+    assert any(
+        "Tower Princess Lv15" in a.summary and "Goblin Barrel" in a.summary
+        for a in breakdown.breakpoint_report.alerts
+    )
+

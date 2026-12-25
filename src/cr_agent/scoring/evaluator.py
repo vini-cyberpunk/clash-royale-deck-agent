@@ -510,11 +510,18 @@ def evaluate_deck(
         total_sensitivity += sensitivity
         weighted_deficit_sum += sensitivity * (delta**1.5)
 
+    tower_troop = supports_by_id[deck.tower_troop_id]
+    tt_norm_level = tower_troop.normalized_level
+    if tt_norm_level is None:
+        raise ValueError(f"Tower troop {deck.tower_troop_id} missing normalized level")
+
     weighted_deficit = weighted_deficit_sum / total_sensitivity if total_sensitivity > 0.0 else 0.0
     level_score = math.exp(-level_decay_lambda * weighted_deficit)
+    breakpoint_levels = dict(player_card_levels)
+    breakpoint_levels[deck.tower_troop_id] = tt_norm_level
     breakpoint_report = analyze_deck_breakpoints(
-        deck.card_ids,
-        player_card_levels,
+        (*deck.card_ids, deck.tower_troop_id),
+        breakpoint_levels,
         playstyle.target_level,
     )
     if (
@@ -568,10 +575,6 @@ def evaluate_deck(
             (len(active_evos) + len(active_heroes)) / total_required_forms,
         )
 
-    tower_troop = supports_by_id[deck.tower_troop_id]
-    tt_norm_level = tower_troop.normalized_level
-    if tt_norm_level is None:
-        raise ValueError(f"Tower troop {deck.tower_troop_id} missing normalized level")
     tt_delta = max(0.0, playstyle.target_level - float(tt_norm_level))
     tower_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
     evo_tower_score = 0.70 * evo_match_ratio + 0.30 * tower_readiness

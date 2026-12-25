@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import httpx
 import pandas as pd
 import streamlit as st
 from pydantic import SecretStr
@@ -92,15 +93,29 @@ def _is_safe_http_url(url: str) -> bool:
     return url.startswith(("https://", "http://"))
 
 
-def _img_onerror_attr(fallback_url: str, primary_url: str) -> str:
-    """Return an HTML onerror handler falling back to base art, then hiding the image."""
-    if fallback_url and fallback_url != primary_url and _is_safe_http_url(fallback_url):
-        escaped = html.escape(fallback_url, quote=True)
-        return (
-            " onerror=\"if(!this.dataset.fb){this.dataset.fb=1;"
-            f"this.src='{escaped}';}}else{{this.style.display='none';}}\""
-        )
-    return " onerror=\"this.style.display='none';\""
+@st.cache_data(ttl=86400, show_spinner=False)
+def _resolve_image_url(
+    primary_url: str | None,
+    fallback_url: str | None,
+) -> str | None:
+    """Resolve a card artwork URL server-side without inline JS ``onerror`` handlers."""
+    safe_primary = (
+        primary_url.strip() if primary_url and _is_safe_http_url(primary_url.strip()) else None
+    )
+    safe_fallback = (
+        fallback_url.strip() if fallback_url and _is_safe_http_url(fallback_url.strip()) else None
+    )
+    if not safe_primary:
+        return safe_fallback
+    if os.environ.get("CR_OFFLINE_TEST") == "1":
+        return safe_primary
+    try:
+        response = httpx.head(safe_primary, timeout=1.5, follow_redirects=True)
+        if response.status_code < 400:
+            return safe_primary
+    except Exception:
+        pass
+    return safe_fallback
 
 
 _MAX_SCOUT_CACHE_ENTRIES = 16
@@ -170,10 +185,71 @@ _DARK_ROYAL_CSS = """
 <style>
 .stApp {
     background: radial-gradient(circle at 18% 0%, #15223e 0%, #0b1120 48%, #070b14 100%);
-    color: #f8fafc;
+    color: #f1f5f9;
 }
 [data-testid="stHeader"] {
     background: rgba(11, 17, 32, 0.72);
+}
+[data-testid="stWidgetLabel"],
+[data-testid="stWidgetLabel"] label,
+[data-testid="stWidgetLabel"] p,
+[data-testid="stRadio"] label p,
+[data-testid="stToggle"] label p,
+[data-testid="stCheckbox"] label p,
+[data-testid="stExpander"] summary,
+[data-testid="stExpander"] summary p {
+    color: #f1f5f9;
+}
+[data-testid="stCaptionContainer"],
+[data-testid="stCaptionContainer"] p,
+[data-testid="stMetricLabel"],
+[data-testid="stMetricLabel"] p,
+.stCaption {
+    color: #cbd5e1;
+}
+[data-testid="stMetricValue"] {
+    color: #f1f5f9;
+}
+[data-testid="stForm"] {
+    background: rgba(17, 28, 51, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+}
+[data-baseweb="tab-list"] button {
+    color: #cbd5e1;
+}
+[data-baseweb="tab-list"] button[aria-selected="true"] {
+    color: #f1f5f9;
+}
+button[data-testid="stBaseButton-pills"],
+button[data-testid="stBaseButton-segmented_control"],
+[data-testid="stPills"] button:not([data-testid="stBaseButton-pillsActive"]) {
+    color: #f1f5f9;
+    background: rgba(17, 28, 51, 0.85);
+    border-color: rgba(148, 163, 184, 0.35);
+}
+button[data-testid="stBaseButton-pillsActive"],
+[data-testid="stPills"] button[data-testid="stBaseButton-pillsActive"] {
+    color: #0b1120;
+    background: #f59e0b;
+    border-color: #f59e0b;
+}
+[data-testid="stTextInput"] input,
+[data-testid="stChatInput"] textarea {
+    color: #f1f5f9;
+}
+[data-testid="stTextInput"] input::placeholder,
+[data-testid="stChatInput"] textarea::placeholder {
+    color: #94a3b8;
+}
+[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+[data-testid="stMultiSelect"] div[data-baseweb="select"] > div {
+    background-color: #111c33;
+    color: #f1f5f9;
+}
+.stMarkdown > div > p,
+.stMarkdown > div > ul > li,
+[data-testid="stAlertContainer"] p {
+    color: #f1f5f9;
 }
 .cr-hero {
     background: linear-gradient(135deg, rgba(22, 32, 54, 0.96), rgba(11, 17, 32, 0.98));
@@ -516,7 +592,7 @@ _DARK_ROYAL_CSS = """
     color: #f8fafc;
 }
 .cr-roi-rank {
-    color: #94a3b8;
+    color: #cbd5e1;
     font-size: 0.82rem;
     font-weight: 700;
     margin-right: 0.3rem;
@@ -602,7 +678,7 @@ _DARK_ROYAL_CSS = """
 .cr-roi-affected {
     margin-top: 0.28rem;
     font-size: 0.72rem;
-    color: #94a3b8;
+    color: #cbd5e1;
 }
 @media (max-width: 640px) {
     .cr-roi-card {
@@ -846,10 +922,10 @@ def _render_deck_card_html(
     if deck.tower_troop_id in tower_levels:
         tower_name = f"{tower_name} Lv{tower_levels[deck.tower_troop_id]}"
     safe_tower = html.escape(tower_name)
-    tower_url = icon_map.get(deck.tower_troop_id, {}).get("medium", "")
+    tower_url = _resolve_image_url(icon_map.get(deck.tower_troop_id, {}).get("medium"), None)
     tower_img = (
         f'<img class="cr-tower-icon" src="{html.escape(tower_url)}" alt="{safe_tower}" />'
-        if tower_url and _is_safe_http_url(tower_url)
+        if tower_url
         else ""
     )
 
@@ -874,35 +950,36 @@ def _render_deck_card_html(
 
         tile_cls = "cr-card-tile"
         pill_html = ""
-        img_url = urls.get("medium", "")
+        base_url = urls.get("medium") or None
+        img_url: str | None = base_url
         if slot_idx == 0 and is_evo:
             tile_cls += " evo"
             pill_html = '<span class="cr-form-pill evo">EVO</span>'
-            img_url = urls.get("evo") or img_url
+            img_url = urls.get("evo") or base_url
         elif slot_idx == 1 and is_hero:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">HERO</span>'
-            img_url = urls.get("hero") or img_url
+            img_url = urls.get("hero") or base_url
         elif slot_idx == 1 and is_champ:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">CHAMP</span>'
         elif slot_idx == 2 and is_evo:
             tile_cls += " evo"
             pill_html = '<span class="cr-form-pill evo">WILD · EVO</span>'
-            img_url = urls.get("evo") or img_url
+            img_url = urls.get("evo") or base_url
         elif slot_idx == 2 and is_hero:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">WILD · HERO</span>'
-            img_url = urls.get("hero") or img_url
+            img_url = urls.get("hero") or base_url
         elif slot_idx == 2 and is_champ:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">WILD · CHAMP</span>'
 
-        if img_url and _is_safe_http_url(img_url):
-            onerror = _img_onerror_attr(urls.get("medium", ""), img_url)
+        resolved_img = _resolve_image_url(img_url, base_url)
+        if resolved_img:
             media_html = (
                 f'<img class="cr-card-img" loading="lazy" '
-                f'src="{html.escape(img_url)}" alt="{safe_card}"{onerror} />'
+                f'src="{html.escape(resolved_img)}" alt="{safe_card}" />'
             )
         else:
             initials = html.escape(meta.name[:2].upper())
@@ -1045,12 +1122,11 @@ def _render_roi_card_html(
 ) -> str:
     safe_name = html.escape(roi.card_name)
     rarity_cls = html.escape(roi.rarity.value)
-    img_url = icon_map.get(roi.card_id, {}).get("medium", "")
-    if img_url and _is_safe_http_url(img_url):
-        onerror = _img_onerror_attr("", img_url)
+    img_url = _resolve_image_url(icon_map.get(roi.card_id, {}).get("medium"), None)
+    if img_url:
         art_html = (
             f'<img loading="lazy" src="{html.escape(img_url)}" '
-            f'alt="{safe_name}"{onerror} />'
+            f'alt="{safe_name}" />'
         )
     else:
         art_html = (
@@ -1135,13 +1211,14 @@ def _render_form_roi_card_html(
     form_cls = "evo" if is_evo else "hero"
     form_badge = "EVO" if is_evo else "HERO"
     currency_label = "Evolution Shards" if is_evo else "Hero Coins"
-    img_url = (urls.get("evo") if is_evo else urls.get("hero")) or urls.get("medium", "")
-    if img_url and _is_safe_http_url(img_url):
-        onerror = _img_onerror_attr(urls.get("medium", ""), img_url)
+    base_url = urls.get("medium") or None
+    primary_url = (urls.get("evo") if is_evo else urls.get("hero")) or base_url
+    img_url = _resolve_image_url(primary_url, base_url)
+    if img_url:
         art_html = (
             f'<span class="cr-form-pill {form_cls}">{form_badge}</span>'
             f'<img loading="lazy" src="{html.escape(img_url)}" '
-            f'alt="{safe_name}"{onerror} />'
+            f'alt="{safe_name}" />'
         )
     else:
         art_html = (
