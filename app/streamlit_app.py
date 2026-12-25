@@ -39,8 +39,13 @@ from cr_agent.ml.matchups import (
     compute_archetype_matchups,
 )
 from cr_agent.ml.validity_gate import HybridSynergyScorer
-from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, PlayerProfile
-from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
+from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, CardRarity, PlayerProfile
+from cr_agent.optimizer.advisor import (
+    CardUpgradeROI,
+    FormUnlockROI,
+    UpgradeRoadmap,
+    compute_upgrade_roadmap,
+)
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
     FORMAT_DEFAULT_NUM_DECKS,
@@ -329,6 +334,167 @@ _DARK_ROYAL_CSS = """
     .cr-hero-title { font-size: 1.25rem; }
     .cr-card-grid { gap: 5px; }
     .cr-deck-box { padding: 0.65rem; }
+}
+.cr-roi-card {
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    background: linear-gradient(160deg, #131c31 0%, #0f172a 100%);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-left: 4px solid #94a3b8;
+    border-radius: 14px;
+    padding: 0.78rem 0.9rem;
+    margin-bottom: 0.65rem;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+.cr-roi-card.common { border-left-color: #cbd5e1; }
+.cr-roi-card.rare { border-left-color: #fb923c; }
+.cr-roi-card.epic { border-left-color: #c084fc; }
+.cr-roi-card.legendary {
+    border-left-color: #38bdf8;
+    background: linear-gradient(
+        135deg,
+        rgba(56, 189, 248, 0.10),
+        rgba(168, 85, 247, 0.08) 45%,
+        #0f172a 100%
+    );
+}
+.cr-roi-card.champion {
+    border-left-color: #facc15;
+    background: linear-gradient(135deg, rgba(250, 204, 21, 0.10), #0f172a 65%);
+}
+.cr-roi-card.evo {
+    border-left-color: #a855f7;
+    background: linear-gradient(135deg, rgba(147, 51, 234, 0.14), #0f172a 70%);
+}
+.cr-roi-card.hero {
+    border-left-color: #f59e0b;
+    background: linear-gradient(135deg, rgba(217, 119, 6, 0.14), #0f172a 70%);
+}
+.cr-roi-art {
+    position: relative;
+    width: 64px;
+    height: 76px;
+    flex-shrink: 0;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+}
+.cr-roi-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+.cr-roi-body {
+    flex: 1;
+    min-width: 0;
+}
+.cr-roi-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.35rem;
+}
+.cr-roi-title {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: #f8fafc;
+}
+.cr-roi-rank {
+    color: #94a3b8;
+    font-size: 0.82rem;
+    font-weight: 700;
+    margin-right: 0.3rem;
+}
+.cr-roi-lv {
+    display: inline-block;
+    margin-left: 0.4rem;
+    padding: 0.1rem 0.48rem;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    background: rgba(30, 41, 59, 0.9);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+}
+.cr-roi-delta {
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #022c22;
+    border-radius: 9px;
+    padding: 0.18rem 0.55rem;
+    font-size: 0.78rem;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.cr-roi-delta.neutral {
+    background: rgba(51, 65, 85, 0.9);
+    color: #e2e8f0;
+}
+.cr-roi-progress-label {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+    margin-bottom: 0.22rem;
+}
+.cr-roi-progress-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(30, 41, 59, 0.95);
+    overflow: hidden;
+    margin-bottom: 0.42rem;
+}
+.cr-roi-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+.cr-roi-progress-fill.ready {
+    background: linear-gradient(90deg, #10b981, #34d399);
+}
+.cr-roi-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.75rem;
+    color: #cbd5e1;
+}
+.cr-roi-chip {
+    background: rgba(30, 41, 59, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 999px;
+    padding: 0.14rem 0.56rem;
+    font-weight: 600;
+}
+.cr-roi-bp {
+    margin-top: 0.42rem;
+    display: inline-block;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.42);
+    color: #fecaca;
+    border-radius: 8px;
+    padding: 0.2rem 0.52rem;
+    font-size: 0.73rem;
+    font-weight: 600;
+}
+.cr-roi-affected {
+    margin-top: 0.28rem;
+    font-size: 0.72rem;
+    color: #94a3b8;
+}
+@media (max-width: 640px) {
+    .cr-roi-card { padding: 0.62rem 0.7rem; gap: 0.62rem; }
+    .cr-roi-art { width: 52px; height: 62px; }
+    .cr-roi-title { font-size: 0.9rem; }
 }
 </style>
 """
@@ -685,6 +851,130 @@ def _render_deck_audit_expander(
             st.markdown(f"Hardest counters: {worst_str}")
         else:
             st.caption("Load the LightGBM synergy artifact to view live matchup spreads.")
+
+
+def _render_roi_card_html(
+    roi: CardUpgradeROI,
+    rank: int,
+    icon_map: dict[int, dict[str, str]],
+) -> str:
+    safe_name = html.escape(roi.card_name)
+    rarity_cls = html.escape(roi.rarity.value)
+    img_url = icon_map.get(roi.card_id, {}).get("medium", "")
+    if img_url and _is_safe_http_url(img_url):
+        art_html = f'<img loading="lazy" src="{html.escape(img_url)}" alt="{safe_name}" />'
+    else:
+        art_html = (
+            f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
+        )
+
+    delta_cls = "cr-roi-delta" if roi.delta_q_set > 0.0 else "cr-roi-delta neutral"
+    delta_label = f"+{roi.delta_q_set:.2f} ΔQ" if roi.delta_q_set > 0.0 else "0.00 ΔQ"
+
+    progress_html = ""
+    if roi.copies_needed_next > 0:
+        pct = min(100, round(100.0 * roi.owned_copies / roi.copies_needed_next))
+        fill_cls = (
+            "cr-roi-progress-fill ready"
+            if roi.copies_short_next == 0
+            else "cr-roi-progress-fill"
+        )
+        short_text = (
+            "✅ Ready"
+            if roi.copies_short_next == 0
+            else f"{roi.copies_short_next:,} short"
+        )
+        next_lv = roi.current_level + 1
+        step_prefix = (
+            f"Lv{next_lv} step: " if roi.target_level > next_lv else "Copies: "
+        )
+        progress_html = (
+            '<div class="cr-roi-progress-label">'
+            f"<span>{html.escape(step_prefix)}"
+            f"<strong>{roi.owned_copies:,} / {roi.copies_needed_next:,}</strong> "
+            f"({html.escape(short_text)})</span>"
+            f"<span>🪙 <strong>{roi.gold_next:,}</strong> Gold</span>"
+            "</div>"
+            '<div class="cr-roi-progress-track">'
+            f'<div class="{fill_cls}" style="width: {pct}%;"></div>'
+            "</div>"
+        )
+
+    deck_noun = "deck" if roi.meta_deck_usage_count == 1 else "decks"
+    bp_html = ""
+    if roi.breakpoints_rescued:
+        bp_text = html.escape(" · ".join(roi.breakpoints_rescued))
+        bp_html = f'<div class="cr-roi-bp">🛡️ Breakpoints rescued: {bp_text}</div>'
+
+    affected_html = ""
+    if roi.affected_decks:
+        affected_text = html.escape(", ".join(roi.affected_decks))
+        affected_html = f'<div class="cr-roi-affected">Boosts: {affected_text}</div>'
+
+    return (
+        f'<div class="cr-roi-card {rarity_cls}">'
+        f'<div class="cr-roi-art">{art_html}</div>'
+        '<div class="cr-roi-body">'
+        '<div class="cr-roi-head">'
+        f'<div class="cr-roi-title"><span class="cr-roi-rank">#{rank}</span>{safe_name}'
+        f'<span class="cr-roi-lv">Lv{roi.current_level} → Lv{roi.target_level}</span></div>'
+        f'<div class="{delta_cls}">{html.escape(delta_label)}</div>'
+        "</div>"
+        f"{progress_html}"
+        '<div class="cr-roi-stats">'
+        f'<span class="cr-roi-chip">📊 Used in {roi.meta_deck_usage_count} meta {deck_noun}</span>'
+        f'<span class="cr-roi-chip">{html.escape(roi.rarity.value.title())}</span>'
+        "</div>"
+        f"{bp_html}"
+        f"{affected_html}"
+        "</div></div>"
+    )
+
+
+def _render_form_roi_card_html(
+    roi: FormUnlockROI,
+    rank: int,
+    icon_map: dict[int, dict[str, str]],
+) -> str:
+    safe_name = html.escape(roi.card_name)
+    urls = icon_map.get(roi.card_id, {})
+    is_evo = roi.form == "evo"
+    form_cls = "evo" if is_evo else "hero"
+    form_badge = "EVO" if is_evo else "HERO"
+    currency_label = "Evolution Shards" if is_evo else "Hero Coins"
+    img_url = (urls.get("evo") if is_evo else urls.get("hero")) or urls.get("medium", "")
+    if img_url and _is_safe_http_url(img_url):
+        art_html = (
+            f'<span class="cr-form-pill {form_cls}">{form_badge}</span>'
+            f'<img loading="lazy" src="{html.escape(img_url)}" alt="{safe_name}" />'
+        )
+    else:
+        art_html = (
+            f'<span class="cr-form-pill {form_cls}">{form_badge}</span>'
+            f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
+        )
+
+    deck_noun = "deck" if roi.meta_deck_usage_count == 1 else "decks"
+    affected_html = ""
+    if roi.affected_decks:
+        affected_text = html.escape(", ".join(roi.affected_decks))
+        affected_html = f'<div class="cr-roi-affected">Unlocks in: {affected_text}</div>'
+
+    return (
+        f'<div class="cr-roi-card {form_cls}">'
+        f'<div class="cr-roi-art">{art_html}</div>'
+        '<div class="cr-roi-body">'
+        '<div class="cr-roi-head">'
+        f'<div class="cr-roi-title"><span class="cr-roi-rank">#{rank}</span>{safe_name}'
+        f'<span class="cr-roi-lv">{html.escape(currency_label)}</span></div>'
+        f'<div class="cr-roi-delta">+{roi.delta_q_set:.2f} ΔQ</div>'
+        "</div>"
+        '<div class="cr-roi-stats">'
+        f'<span class="cr-roi-chip">📊 Used in {roi.meta_deck_usage_count} meta {deck_noun}</span>'
+        "</div>"
+        f"{affected_html}"
+        "</div></div>"
+    )
 
 
 def _render_single_deck_tile(
@@ -1307,7 +1597,11 @@ def main() -> None:
                             st.warning("Could not persist feedback right now.")
 
     with tab_roi:
-        st.subheader("Counterfactual Upgrade & Evo/Hero ROI")
+        st.subheader("Per-Rarity Upgrade & Evo/Hero Investment Guide")
+        st.caption(
+            "Zero-input roadmap computed automatically from your live card copies, "
+            "levels, Evolution/Hero unlocks, and the active meta corpus."
+        )
         roadmap_key = (
             active_tag,
             selected_corpus,
@@ -1342,34 +1636,99 @@ def main() -> None:
 
         roadmap = roadmap_cache.get(roadmap_key)
         if roadmap is not None:
-            if not roadmap.card_upgrades and not roadmap.form_unlocks:
-                st.info(
-                    "No upgrade or Evo/Hero unlock improved the score under the current "
-                    f"constraints (or no feasible {format_label} exists)."
-                )
-            else:
-                c1, c2 = st.columns(2)
-                with c1:
-                    st.markdown("**Top Card Upgrades**")
-                    if roadmap.card_upgrades:
-                        st.dataframe(
-                            [u.model_dump() for u in roadmap.card_upgrades],
-                            width="stretch",
+            (
+                sub_overall,
+                sub_common,
+                sub_rare,
+                sub_epic,
+                sub_legendary,
+                sub_champion,
+                sub_forms,
+            ) = st.tabs(
+                [
+                    "🏆 Overall",
+                    "⚪ Common",
+                    "🟠 Rare",
+                    "🟣 Epic",
+                    "🌈 Legendary",
+                    "👑 Champion",
+                    "✨ Evos & Heroes",
+                ]
+            )
+            with sub_overall:
+                if roadmap.card_upgrades:
+                    for rank, upg in enumerate(roadmap.card_upgrades, start=1):
+                        st.markdown(
+                            _render_roi_card_html(upg, rank, icon_map),
+                            unsafe_allow_html=True,
                         )
+                else:
+                    st.info(
+                        "No card upgrade strictly increased the optimal set score under "
+                        f"the current constraints (or no feasible {format_label} exists)."
+                    )
+
+            rarity_tabs = [
+                (sub_common, CardRarity.COMMON, "Common"),
+                (sub_rare, CardRarity.RARE, "Rare"),
+                (sub_epic, CardRarity.EPIC, "Epic"),
+                (sub_legendary, CardRarity.LEGENDARY, "Legendary"),
+                (sub_champion, CardRarity.CHAMPION, "Champion"),
+            ]
+            for rarity_tab, rarity, rarity_label in rarity_tabs:
+                with rarity_tab:
+                    picks = roadmap.by_rarity.get(rarity, [])
+                    if picks:
+                        for rank, upg in enumerate(picks, start=1):
+                            st.markdown(
+                                _render_roi_card_html(upg, rank, icon_map),
+                                unsafe_allow_html=True,
+                            )
                     else:
-                        st.info("No positive-ROI card upgrades found.")
-                with c2:
-                    st.markdown("**Top Evolution / Hero Unlocks**")
-                    if roadmap.form_unlocks:
-                        st.dataframe(
-                            [f.model_dump() for f in roadmap.form_unlocks],
-                            width="stretch",
+                        st.info(
+                            f"All tracked {rarity_label} cards are already at "
+                            f"Lv{roadmap.target_level:.0f} (or excluded by current filters)."
                         )
-                    else:
-                        st.info("No positive-ROI Evo/Hero unlocks found.")
-            st.caption(f"Computed in {roadmap.elapsed_seconds:.2f}s.")
+
+            with sub_forms:
+                st.markdown("#### Next Evolutions to Unlock")
+                st.caption("Best use of your **Evolution Shards**.")
+                if roadmap.evo_unlocks:
+                    for rank, form_roi in enumerate(roadmap.evo_unlocks, start=1):
+                        st.markdown(
+                            _render_form_roi_card_html(form_roi, rank, icon_map),
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.info(
+                        "No unowned Evolution increased your optimal lineup score under "
+                        "the current constraints."
+                    )
+
+                st.markdown("#### Next Heroes to Unlock")
+                st.caption("Best use of your **Hero Coins**.")
+                if roadmap.hero_unlocks:
+                    for rank, form_roi in enumerate(roadmap.hero_unlocks, start=1):
+                        st.markdown(
+                            _render_form_roi_card_html(form_roi, rank, icon_map),
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.info(
+                        "No unowned Hero increased your optimal lineup score under "
+                        "the current constraints."
+                    )
+
+            st.caption(
+                f"Baseline Q_set: **{roadmap.baseline_q_set:.2f}** · "
+                f"Target **Lv {roadmap.target_level:.0f}** · "
+                f"Computed in **{roadmap.elapsed_seconds:.2f}s**."
+            )
         else:
-            st.info("Tap **Compute Upgrade Roadmap (Top 5)** to simulate highest-ROI upgrades.")
+            st.info(
+                "Tap **Compute Upgrade Roadmap (Top 5)** to rank your best "
+                "Common, Rare, Epic, Legendary, Champion, Evolution, and Hero investments."
+            )
 
     with tab_chat:
         st.subheader("AI Deck Strategist")
