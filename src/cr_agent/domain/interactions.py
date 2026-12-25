@@ -127,6 +127,9 @@ def analyze_deck_breakpoints(
                 )
             )
         elif card_id in SPELL_THRESHOLD_MISSES:
+            # Lv15 Arrows (537 dmg) still kills Lv16 Barrel/Firecracker/Archers/Princess.
+            if card_id == 28000001 and deficit < 2.0 - 1e-9:
+                continue
             detail = SPELL_THRESHOLD_MISSES[card_id].format(target=target_int)
             alerts.append(
                 BreakpointAlert(

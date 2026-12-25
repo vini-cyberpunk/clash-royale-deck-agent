@@ -96,8 +96,8 @@ def test_fireball_zap_and_spell_threshold_alerts() -> None:
     )
     levels = {cid: 15 for cid in cards}
     report = analyze_deck_breakpoints(cards, levels, target_level=16.0)
-    assert report.critical_count == 8
-    assert report.total_penalty == pytest.approx(8.0)
+    assert report.critical_count == 7
+    assert report.total_penalty == pytest.approx(7.0)
 
     by_id = {alert.card_id: alert.summary for alert in report.alerts}
     assert by_id[26000014] == "Musketeer Lv15 dies to Lv16 Fireball"
@@ -105,9 +105,14 @@ def test_fireball_zap_and_spell_threshold_alerts() -> None:
     assert "Goblin Barrel Lv15 gets one-shot by Lv16 Zap" in by_id[28000004]
     assert "Princess / Dart Goblin" in by_id[28000011]
     assert "Mother Witch / Flying Machine / Zappies / Magic Archer" in by_id[28000000]
-    assert "Firecracker / Archers / Guards shields" in by_id[28000001]
+    assert 28000001 not in by_id  # Lv15 Arrows still kills Lv16 targets cleanly.
     assert "Bats / Skeletons / Spear Goblins" in by_id[28000008]
     assert "Bats / Skeletons / Spear Goblins" in by_id[28000017]
+
+    # Arrows DOES trigger at deficit >= 2 (Lv14 Arrows vs Lv16 target).
+    arrows_m2 = analyze_deck_breakpoints((28000001,), {28000001: 14}, target_level=16.0)
+    assert arrows_m2.critical_count == 1
+    assert "Firecracker / Archers / Guards shields" in arrows_m2.alerts[0].summary
 
     # Max-level cards produce zero alerts and zero penalty.
     max_report = analyze_deck_breakpoints(cards, {cid: 16 for cid in cards}, target_level=16.0)

@@ -82,6 +82,17 @@ def _is_safe_http_url(url: str) -> bool:
     return url.startswith(("https://", "http://"))
 
 
+def _img_onerror_attr(fallback_url: str, primary_url: str) -> str:
+    """Return an HTML onerror handler falling back to base art, then hiding the image."""
+    if fallback_url and fallback_url != primary_url and _is_safe_http_url(fallback_url):
+        escaped = html.escape(fallback_url, quote=True)
+        return (
+            " onerror=\"if(!this.dataset.fb){this.dataset.fb=1;"
+            f"this.src='{escaped}';}}else{{this.style.display='none';}}\""
+        )
+    return " onerror=\"this.style.display='none';\""
+
+
 def _cache_set(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any) -> None:
     if key not in cache and len(cache) >= _MAX_CACHE_ENTRIES:
         oldest_key = next(iter(cache))
@@ -791,9 +802,10 @@ def _render_deck_card_html(
             pill_html = '<span class="cr-form-pill hero">WILD · CHAMP</span>'
 
         if img_url and _is_safe_http_url(img_url):
+            onerror = _img_onerror_attr(urls.get("medium", ""), img_url)
             media_html = (
                 f'<img class="cr-card-img" loading="lazy" '
-                f'src="{html.escape(img_url)}" alt="{safe_card}" />'
+                f'src="{html.escape(img_url)}" alt="{safe_card}"{onerror} />'
             )
         else:
             initials = html.escape(meta.name[:2].upper())
@@ -921,7 +933,11 @@ def _render_roi_card_html(
     rarity_cls = html.escape(roi.rarity.value)
     img_url = icon_map.get(roi.card_id, {}).get("medium", "")
     if img_url and _is_safe_http_url(img_url):
-        art_html = f'<img loading="lazy" src="{html.escape(img_url)}" alt="{safe_name}" />'
+        onerror = _img_onerror_attr("", img_url)
+        art_html = (
+            f'<img loading="lazy" src="{html.escape(img_url)}" '
+            f'alt="{safe_name}"{onerror} />'
+        )
     else:
         art_html = (
             f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
@@ -1007,9 +1023,11 @@ def _render_form_roi_card_html(
     currency_label = "Evolution Shards" if is_evo else "Hero Coins"
     img_url = (urls.get("evo") if is_evo else urls.get("hero")) or urls.get("medium", "")
     if img_url and _is_safe_http_url(img_url):
+        onerror = _img_onerror_attr(urls.get("medium", ""), img_url)
         art_html = (
             f'<span class="cr-form-pill {form_cls}">{form_badge}</span>'
-            f'<img loading="lazy" src="{html.escape(img_url)}" alt="{safe_name}" />'
+            f'<img loading="lazy" src="{html.escape(img_url)}" '
+            f'alt="{safe_name}"{onerror} />'
         )
     else:
         art_html = (
