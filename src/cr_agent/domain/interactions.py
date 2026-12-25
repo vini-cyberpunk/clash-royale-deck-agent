@@ -14,14 +14,7 @@ FIREBALL_ONE_SHOT_VICTIMS: Final[frozenset[int]] = frozenset({
     26000014,  # Musketeer
     26000042,  # Electro Wizard
     26000017,  # Wizard
-    26000023,  # Ice Wizard
     26000028,  # Three Musketeers
-    26000007,  # Witch
-    26000048,  # Night Witch
-    26000083,  # Mother Witch
-    26000062,  # Magic Archer
-    26000057,  # Flying Machine
-    26000052,  # Zappies
 })
 
 # Zap / Giant Snowball +1 one-shot victims (deficit >= 1).
@@ -29,18 +22,13 @@ ZAP_ONE_SHOT_VICTIMS: Final[frozenset[int]] = frozenset({
     28000004,  # Goblin Barrel
     26000041,  # Goblin Gang
     26000002,  # Goblins
-    26000019,  # Spear Goblins
 })
 
 # Offensive spell kill-threshold misses when spell is >= 1 level below target.
 SPELL_THRESHOLD_MISSES: Final[dict[int, str]] = {
-    28000011: "fails to kill Lv{target} Princess / Dart Goblin",  # The Log
-    28000000: (
-        "fails to kill Lv{target} Mother Witch / Flying Machine / Zappies / Magic Archer"
-    ),  # Fireball
-    28000001: "fails to kill Lv{target} Firecracker / Archers / Guards shields",  # Arrows
-    28000008: "fails to clear Lv{target} Bats / Skeletons / Spear Goblins",  # Zap
-    28000017: "fails to clear Lv{target} Bats / Skeletons / Spear Goblins",  # Giant Snowball
+    28000011: "fails to kill Lv{target} Princess / Dart Goblin / Rascal Girls",  # The Log
+    28000000: "fails to one-shot Lv{target} Ice Wizard / Barbarians",  # Fireball
+    28000001: "fails to kill Lv{target} Firecracker / Archers",  # Arrows
 }
 
 BREAKPOINT_DECAY_RATE: Final[float] = 0.08

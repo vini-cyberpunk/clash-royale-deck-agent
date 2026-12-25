@@ -91,28 +91,48 @@ def test_fireball_zap_and_spell_threshold_alerts() -> None:
         28000011,  # The Log (offensive spell)
         28000000,  # Fireball (offensive spell)
         28000001,  # Arrows (offensive spell)
-        28000008,  # Zap (offensive spell)
-        28000017,  # Giant Snowball (offensive spell)
+        28000008,  # Zap (no -1 alert)
+        28000017,  # Giant Snowball (no -1 alert)
     )
     levels = {cid: 15 for cid in cards}
     report = analyze_deck_breakpoints(cards, levels, target_level=16.0)
-    assert report.critical_count == 7
-    assert report.total_penalty == pytest.approx(7.0)
+    assert report.critical_count == 5
+    assert report.total_penalty == pytest.approx(5.0)
 
     by_id = {alert.card_id: alert.summary for alert in report.alerts}
     assert by_id[26000014] == "Musketeer Lv15 dies to Lv16 Fireball"
     assert by_id[26000042] == "Electro Wizard Lv15 dies to Lv16 Fireball"
     assert "Goblin Barrel Lv15 gets one-shot by Lv16 Zap" in by_id[28000004]
-    assert "Princess / Dart Goblin" in by_id[28000011]
-    assert "Mother Witch / Flying Machine / Zappies / Magic Archer" in by_id[28000000]
+    assert "Princess / Dart Goblin / Rascal Girls" in by_id[28000011]
+    assert "Ice Wizard / Barbarians" in by_id[28000000]
     assert 28000001 not in by_id  # Lv15 Arrows still kills Lv16 targets cleanly.
-    assert "Bats / Skeletons / Spear Goblins" in by_id[28000008]
-    assert "Bats / Skeletons / Spear Goblins" in by_id[28000017]
+    assert 28000008 not in by_id  # -1 Zap still one-shots Bats/Skeletons/Spear Goblins.
+    assert 28000017 not in by_id  # -1 Snowball still one-shots Bats/Skeletons/Spear Goblins.
 
     # Arrows DOES trigger at deficit >= 2 (Lv14 Arrows vs Lv16 target).
     arrows_m2 = analyze_deck_breakpoints((28000001,), {28000001: 14}, target_level=16.0)
     assert arrows_m2.critical_count == 1
-    assert "Firecracker / Archers / Guards shields" in arrows_m2.alerts[0].summary
+    assert "Firecracker / Archers" in arrows_m2.alerts[0].summary
+
+    # Excluded cards must not trigger +1 Zap or +1 Fireball victim alerts.
+    excluded = (
+        26000019,  # Spear Goblins
+        26000023,  # Ice Wizard
+        26000007,  # Witch
+        26000048,  # Night Witch
+        26000083,  # Mother Witch
+        26000062,  # Magic Archer
+        26000057,  # Flying Machine
+        26000052,  # Zappies
+    )
+    excluded_report = analyze_deck_breakpoints(
+        excluded,
+        {cid: 15 for cid in excluded},
+        target_level=16.0,
+    )
+    assert excluded_report.alerts == ()
+    assert excluded_report.critical_count == 0
+    assert excluded_report.total_penalty == 0.0
 
     # Max-level cards produce zero alerts and zero penalty.
     max_report = analyze_deck_breakpoints(cards, {cid: 16 for cid in cards}, target_level=16.0)
