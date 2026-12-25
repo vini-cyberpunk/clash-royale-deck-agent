@@ -19,6 +19,7 @@ from pydantic import SecretStr
 from cr_agent.agent.coach import CoachTools, DeckCoachAgent
 from cr_agent.api.client import (
     DEFAULT_BASE_URL,
+    ClashRoyaleAPIError,
     ClashRoyaleClient,
     ClashRoyaleSettings,
     InvalidTagError,
@@ -49,6 +50,13 @@ from cr_agent.optimizer.advisor import (
     compute_upgrade_roadmap,
 )
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
+from cr_agent.optimizer.scout import (
+    CounterLineupResult,
+    OpponentDossier,
+    format_scouted_deck_label,
+    scout_opponent,
+    solve_counter_lineup,
+)
 from cr_agent.optimizer.solver import (
     FORMAT_DEFAULT_NUM_DECKS,
     GameFormat,
@@ -94,8 +102,17 @@ def _img_onerror_attr(fallback_url: str, primary_url: str) -> str:
     return " onerror=\"this.style.display='none';\""
 
 
-def _cache_set(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any) -> None:
-    if key not in cache and len(cache) >= _MAX_CACHE_ENTRIES:
+_MAX_SCOUT_CACHE_ENTRIES = 16
+
+
+def _cache_set(
+    cache: dict[tuple[Any, ...], Any],
+    key: tuple[Any, ...],
+    value: Any,
+    *,
+    max_entries: int = _MAX_CACHE_ENTRIES,
+) -> None:
+    if key not in cache and len(cache) >= max_entries:
         oldest_key = next(iter(cache))
         cache.pop(oldest_key, None)
     cache[key] = value
@@ -191,6 +208,58 @@ _DARK_ROYAL_CSS = """
     font-size: 0.74rem;
     font-weight: 600;
     letter-spacing: 0.01em;
+}
+.cr-dossier-box {
+    background: linear-gradient(145deg, rgba(22, 32, 54, 0.94), rgba(15, 23, 42, 0.96));
+    border: 1px solid rgba(56, 189, 248, 0.30);
+    border-radius: 14px;
+    padding: 0.85rem 1rem;
+    margin: 0.5rem 0 0.85rem 0;
+}
+.cr-dossier-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.45rem;
+}
+.cr-dossier-name {
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #f8fafc;
+}
+.cr-dossier-deck {
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 10px;
+    padding: 0.5rem 0.65rem;
+    margin-top: 0.45rem;
+    font-size: 0.80rem;
+    color: #cbd5e1;
+}
+.cr-counter-pill {
+    display: inline-block;
+    padding: 0.2rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 800;
+    margin-bottom: 0.35rem;
+}
+.cr-counter-pill.good {
+    background: rgba(16, 185, 129, 0.18);
+    border: 1px solid rgba(16, 185, 129, 0.50);
+    color: #6ee7b7;
+}
+.cr-counter-pill.even {
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(245, 158, 11, 0.48);
+    color: #fcd34d;
+}
+.cr-counter-pill.bad {
+    background: rgba(244, 63, 94, 0.18);
+    border: 1px solid rgba(244, 63, 94, 0.48);
+    color: #fda4af;
 }
 .cr-kpi-strip {
     display: flex;
@@ -1107,6 +1176,177 @@ def _render_form_roi_card_html(
     )
 
 
+def _build_demo_opponent(
+    meta_decks: list[MetaDeck],
+) -> tuple[PlayerProfile, list[BattleLogEntry]]:
+    """Build a realistic offline demo opponent with 3 standard competitive 1v1 decks."""
+    pool = meta_decks if len(meta_decks) >= 3 else load_seed_meta_decks()
+    chosen_decks: list[MetaDeck] = []
+    seen_archs: set[DeckArchetype] = set()
+    for deck in pool:
+        arch = deck.resolved_archetype
+        if arch not in seen_archs:
+            chosen_decks.append(deck)
+            seen_archs.add(arch)
+        if len(chosen_decks) == 3:
+            break
+    if len(chosen_decks) < 3:
+        chosen_decks = list(pool[:3])
+
+    def _card_payload(cid: int, *, evo: bool = False, hero: bool = False) -> dict[str, Any]:
+        meta = get_card_metadata(cid)
+        evo_mask = (1 if evo else 0) | (2 if hero else 0)
+        return {
+            "id": cid,
+            "name": meta.name,
+            "level": 16,
+            "maxLevel": 16,
+            "rarity": "common",
+            "evolutionLevel": evo_mask,
+        }
+
+    def _tower_payload(tid: int) -> dict[str, Any]:
+        return {
+            "id": tid,
+            "name": TOWER_TROOP_NAMES.get(tid, "Tower Princess"),
+            "level": 16,
+            "maxLevel": 16,
+            "rarity": "common",
+        }
+
+    opp_tag = "#OPPONENT99"
+    opp_name = "Royal Rival"
+    schedule = [(0, 2, 1), (0, 1, 2), (1, 3, 0), (1, 2, 1), (2, 1, 0), (0, 2, 0)]
+    entries: list[BattleLogEntry] = []
+    for idx, (deck_idx, opp_crowns, foe_crowns) in enumerate(schedule):
+        d = chosen_decks[deck_idx % len(chosen_decks)]
+        foe_d = chosen_decks[(deck_idx + 1) % len(chosen_decks)]
+        evos = set(d.required_evo_card_ids)
+        heroes = set(d.required_hero_card_ids)
+        minute = max(0, 55 - idx * 5)
+        entries.append(
+            BattleLogEntry.model_validate(
+                {
+                    "type": "pathOfLegend",
+                    "battleTime": f"20261225T12{minute:02d}00.000Z",
+                    "deckSelection": "collection",
+                    "gameMode": {"id": 72000006, "name": "Ladder"},
+                    "team": [
+                        {
+                            "tag": opp_tag,
+                            "name": opp_name,
+                            "crowns": opp_crowns,
+                            "cards": [
+                                _card_payload(cid, evo=cid in evos, hero=cid in heroes)
+                                for cid in d.card_ids
+                            ],
+                            "supportCards": [_tower_payload(d.tower_troop_id)],
+                        }
+                    ],
+                    "opponent": [
+                        {
+                            "tag": "#FOE001",
+                            "name": "Challenger",
+                            "crowns": foe_crowns,
+                            "cards": [_card_payload(cid) for cid in foe_d.card_ids],
+                            "supportCards": [_tower_payload(foe_d.tower_troop_id)],
+                        }
+                    ],
+                }
+            )
+        )
+
+    lead = chosen_decks[0]
+    profile = PlayerProfile.model_validate(
+        {
+            "tag": opp_tag,
+            "name": opp_name,
+            "expLevel": 60,
+            "kingTowerLevel": 16,
+            "trophies": 13850,
+            "bestTrophies": 14120,
+            "wins": 2400,
+            "losses": 1800,
+            "battleCount": 4200,
+            "currentDeck": [_card_payload(cid) for cid in lead.card_ids],
+            "currentDeckSupportCards": [_tower_payload(lead.tower_troop_id)],
+            "supportCards": [_tower_payload(lead.tower_troop_id)],
+        }
+    )
+    return profile, entries
+
+
+def _load_opponent_dossier(
+    tag_input: str,
+    *,
+    refresh_nonce: int = 0,
+) -> OpponentDossier:
+    normalized_tag = normalize_player_tag(tag_input)
+    token = _get_secret_or_env("CR_API_TOKEN")
+    if not token:
+        raise ValueError(
+            "CR_API_TOKEN is not configured yet. Click 'Scout Demo Opponent' to try "
+            "offline scouting, or add CR_API_TOKEN in Streamlit secrets."
+        )
+    base_url = _get_secret_or_env("CR_API_BASE_URL", DEFAULT_BASE_URL)
+    opp_raw, opp_log_raw = _fetch_live_player_raw(
+        normalized_tag,
+        token,
+        base_url,
+        refresh_nonce,
+    )
+    opp_profile = PlayerProfile.model_validate(opp_raw)
+    opp_battlelog = [BattleLogEntry.model_validate(item) for item in opp_log_raw]
+    return scout_opponent(opp_profile, opp_battlelog)
+
+
+def _render_opponent_dossier_html(dossier: OpponentDossier) -> str:
+    safe_name = html.escape(dossier.name)
+    safe_tag = html.escape(dossier.tag)
+    tower_label = (
+        TOWER_TROOP_NAMES.get(
+            dossier.preferred_tower_troop_id, f"Tower {dossier.preferred_tower_troop_id}"
+        )
+        if dossier.preferred_tower_troop_id is not None
+        else "Unknown"
+    )
+    sig_names = ", ".join(get_card_metadata(cid).name for cid in dossier.signature_cards)
+    sig_html = (
+        f'<div class="cr-deck-meta"><span>Signature cards: {html.escape(sig_names)}</span></div>'
+        if sig_names
+        else ""
+    )
+
+    deck_rows: list[str] = []
+    for idx, deck in enumerate(dossier.top_decks):
+        label = html.escape(format_scouted_deck_label(deck, idx))
+        cards_text = html.escape(", ".join(deck.card_names))
+        wr = (deck.wins / deck.games_seen) * 100.0 if deck.games_seen else 0.0
+        t_name = html.escape(TOWER_TROOP_NAMES.get(deck.tower_troop_id, "Tower Princess"))
+        deck_rows.append(
+            '<div class="cr-dossier-deck">'
+            f"<strong>{label}</strong> · {deck.games_seen}g ({wr:.0f}% W) · "
+            f"weight {deck.weight:.0%} · {t_name}"
+            f"<br /><span>{cards_text}</span>"
+            "</div>"
+        )
+    if not deck_rows:
+        deck_rows.append(
+            '<div class="cr-dossier-deck">No recent standard 1v1 or current deck found.</div>'
+        )
+
+    return (
+        '<div class="cr-dossier-box">'
+        '<div class="cr-dossier-head">'
+        f'<div class="cr-dossier-name">🎯 {safe_name} ({safe_tag})</div>'
+        f'<div class="cr-kpi-chip">🏆 {dossier.trophies:,} · {html.escape(tower_label)}</div>'
+        "</div>"
+        f"{sig_html}"
+        f'{"".join(deck_rows)}'
+        "</div>"
+    )
+
+
 def _render_single_deck_tile(
     deck: DeckScoreBreakdown,
     copy_url: str,
@@ -1172,6 +1412,9 @@ def main() -> None:
     st.session_state.setdefault("opt_cache", {})
     st.session_state.setdefault("roadmap_cache", {})
     st.session_state.setdefault("matchup_cache", {})
+    st.session_state.setdefault("scout_cache", {})
+    st.session_state.setdefault("scout_dossier", None)
+    st.session_state.setdefault("scout_format", "snipe")
     st.session_state.setdefault("chat_history", [])
     if "fb_toast" in st.session_state:
         toast_msg, toast_icon = st.session_state.pop("fb_toast")
@@ -1303,6 +1546,7 @@ def main() -> None:
                 st.session_state["opt_cache"] = {}
                 st.session_state["roadmap_cache"] = {}
                 st.session_state["matchup_cache"] = {}
+                st.session_state["scout_cache"] = {}
                 st.session_state["chat_history"] = []
                 st.session_state["refresh_toast"] = True
                 st.rerun()
@@ -1580,8 +1824,8 @@ def main() -> None:
         decks_tab_label = "🛡️ 4 War Decks"
         format_label = "32-card-disjoint 4-deck set"
 
-    tab_decks, tab_roi, tab_chat = st.tabs(
-        [decks_tab_label, "📈 Upgrade & Evo ROI", "🤖 AI Strategist"]
+    tab_decks, tab_roi, tab_chat, tab_scout = st.tabs(
+        [decks_tab_label, "📈 Upgrade & Evo ROI", "🤖 AI Strategist", "🎯 Opponent Scout"]
     )
 
     with tab_decks:
@@ -1942,6 +2186,175 @@ def main() -> None:
                     )
                 st.session_state["chat_history"].append(("assistant", response.reply))
                 st.rerun()
+
+    with tab_scout:
+        st.subheader("Opponent Scout & Counter-Builder")
+        st.caption(
+            "Enter an opponent's #TAG to inspect their recent competitive 1v1 decks "
+            "and solve the best counter tailored to your own card levels and Evolutions."
+        )
+        scout_format = st.radio(
+            "Counter Format",
+            options=["snipe", "duel"],
+            format_func=lambda v: (
+                "🎯 1v1 Snipe (1 Deck)"
+                if v == "snipe"
+                else "🛡️ Duel Counter (4 Unique Decks)"
+            ),
+            horizontal=True,
+            key="scout_format",
+        )
+        with st.form("scout_opponent_form"):
+            opp_tag_input = st.text_input(
+                "Opponent #TAG",
+                placeholder="#2PP (paste opponent tag)",
+                max_chars=_MAX_TAG_INPUT_LEN,
+                key="scout_opp_tag_input",
+            )
+            submitted_scout = st.form_submit_button(
+                "Scout & Counter",
+                type="primary",
+                width="stretch",
+            )
+
+        if st.button("Scout Demo Opponent", width="stretch"):
+            opp_prof, opp_logs = _build_demo_opponent(meta_decks)
+            st.session_state["scout_dossier"] = scout_opponent(opp_prof, opp_logs)
+
+        if submitted_scout:
+            cleaned_opp = opp_tag_input.strip()
+            if not cleaned_opp:
+                st.warning("Enter an opponent #TAG or tap **Scout Demo Opponent**.")
+            else:
+                try:
+                    with st.spinner("Scouting opponent deck pool..."):
+                        st.session_state["scout_dossier"] = _load_opponent_dossier(
+                            cleaned_opp,
+                            refresh_nonce=int(st.session_state["refresh_nonce"]),
+                        )
+                except InvalidTagError:
+                    st.warning("Invalid opponent #TAG. Use 3-14 letters/digits (e.g., `#2PP`).")
+                except (ClashRoyaleAPIError, ValueError) as exc:
+                    st.info(str(exc))
+
+        dossier: OpponentDossier | None = st.session_state.get("scout_dossier")
+        if dossier is not None:
+            st.markdown(_render_opponent_dossier_html(dossier), unsafe_allow_html=True)
+
+            scout_num_decks = 4 if scout_format == "duel" else 1
+            scout_cache: dict[tuple[Any, ...], CounterLineupResult] = st.session_state[
+                "scout_cache"
+            ]
+            dossier_sig = tuple(
+                (d.card_ids, d.tower_troop_id, d.weight) for d in dossier.top_decks
+            )
+            scout_key = (
+                player_fingerprint,
+                dossier.tag,
+                dossier_sig,
+                scout_num_decks,
+                mode.value,
+                selected_corpus,
+                personalization_strength,
+            )
+            if scout_key not in scout_cache:
+                matchup_model = scorer if isinstance(scorer, HybridSynergyScorer) else None
+                with st.spinner("Solving optimal counter lineup for your account..."):
+                    counter_res = solve_counter_lineup(
+                        player,
+                        playstyle,
+                        meta_decks,
+                        dossier,
+                        num_decks=scout_num_decks,
+                        mode=mode,
+                        matchup_model=matchup_model,
+                        synergy_scorer=scorer,
+                        personalization_strength=personalization_strength,
+                    )
+                _cache_set(
+                    scout_cache,
+                    scout_key,
+                    counter_res,
+                    max_entries=_MAX_SCOUT_CACHE_ENTRIES,
+                )
+
+            counter_result = scout_cache[scout_key]
+            st.markdown("### Your Counter Lineup")
+            if not counter_result.decks:
+                _render_recovery_hint(
+                    len(player_levels),
+                    False,
+                    required_cards=8 * scout_num_decks,
+                    format_label=(
+                        "32-card-disjoint duel counter lineup"
+                        if scout_num_decks == 4
+                        else "1v1 counter deck"
+                    ),
+                )
+            else:
+                kpi_bits = [
+                    f'<span class="cr-kpi-chip">Avg Win % vs Opp: '
+                    f"{counter_result.overall_counter_win_prob:.0%}</span>",
+                    f'<span class="cr-kpi-chip">Worst-Case: '
+                    f"{counter_result.worst_case_win_prob:.0%}</span>",
+                ]
+                if scout_num_decks == 4:
+                    kpi_bits.append(
+                        f'<span class="cr-kpi-chip">Unique Cards: '
+                        f"{counter_result.unique_cards}/32</span>"
+                    )
+                st.markdown(
+                    f'<div class="cr-kpi-strip">{"".join(kpi_bits)}</div>',
+                    unsafe_allow_html=True,
+                )
+                grid_cols = st.columns(2 if len(counter_result.decks) > 1 else 1)
+                for idx, c_deck in enumerate(counter_result.decks):
+                    with grid_cols[idx % len(grid_cols)]:
+                        wp = c_deck.counter_win_prob
+                        pill_cls = "good" if wp >= 0.54 else ("even" if wp >= 0.48 else "bad")
+                        st.markdown(
+                            f'<span class="cr-counter-pill {pill_cls}">'
+                            f"Win {wp:.0%} vs. Opponent</span>",
+                            unsafe_allow_html=True,
+                        )
+                        ordered_ids = order_deck_slots(
+                            c_deck.breakdown.card_ids,
+                            active_evolutions=c_deck.breakdown.active_evolutions,
+                            active_heroes=c_deck.breakdown.active_heroes,
+                            champion_ids=[
+                                cid
+                                for cid in c_deck.breakdown.card_ids
+                                if get_card_metadata(cid).is_champion
+                            ],
+                        )
+                        slot_lbl = (
+                            f"Duel Deck #{idx + 1}" if scout_num_decks == 4 else "1v1 Snipe Counter"
+                        )
+                        st.markdown(
+                            _render_deck_card_html(
+                                c_deck.breakdown,
+                                ordered_ids,
+                                player_levels,
+                                tower_levels,
+                                icon_map,
+                                mode,
+                                slot_label=slot_lbl,
+                                personalization_strength=personalization_strength,
+                            ),
+                            unsafe_allow_html=True,
+                        )
+                        st.link_button(
+                            "📲 Copy Deck to Clash Royale",
+                            c_deck.copy_url,
+                            width="stretch",
+                        )
+                        if c_deck.per_opponent_deck_probs:
+                            with st.expander(
+                                "Matchup breakdown vs. opponent decks",
+                                expanded=False,
+                            ):
+                                for opp_lbl, opp_wp in c_deck.per_opponent_deck_probs.items():
+                                    st.markdown(f"- **{opp_lbl}**: `{opp_wp:.0%}` win probability")
 
 
 if __name__ == "__main__":
