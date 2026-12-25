@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -10,10 +11,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from cr_agent.domain.cards import get_card_metadata
+from cr_agent.domain.economy import compute_upgrade_cost
+from cr_agent.domain.interactions import analyze_deck_breakpoints
 from cr_agent.models.clash import (
     EVOLUTION_BIT,
     HERO_BIT,
     RARITY_LEVEL_OFFSETS,
+    CardRarity,
     PlayerCard,
     PlayerProfile,
 )
@@ -39,22 +43,66 @@ from cr_agent.scoring.evaluator import (
 FormKind = Literal["evo", "hero"]
 
 
+def _empty_by_rarity() -> dict[CardRarity, list[CardUpgradeROI]]:
+    return {rarity: [] for rarity in CardRarity}
+
+
+def _compute_breakpoints_rescued(
+    card_id: int,
+    current_level: int,
+    target_level: int,
+) -> list[str]:
+    """Return fatal breakpoint summaries eliminated when raising ``card_id`` to target."""
+    if current_level >= target_level:
+        return []
+    before = analyze_deck_breakpoints((card_id,), {card_id: current_level}, target_level)
+    if not before.alerts:
+        return []
+    after = analyze_deck_breakpoints((card_id,), {card_id: target_level}, target_level)
+    remaining = {alert.summary for alert in after.alerts}
+    return [alert.summary for alert in before.alerts if alert.summary not in remaining]
+
+
+def _card_roi_sort_key(roi: CardUpgradeROI) -> tuple[float, int, int, int]:
+    return (
+        roi.delta_q_set,
+        len(roi.breakpoints_rescued),
+        roi.meta_deck_usage_count,
+        -roi.card_id,
+    )
+
+
+def _form_roi_sort_key(roi: FormUnlockROI) -> tuple[float, int, int]:
+    return (
+        roi.delta_q_set,
+        roi.meta_deck_usage_count,
+        -roi.card_id,
+    )
+
+
 class CardUpgradeROI(BaseModel):
-    """Estimated 4-deck set gain from upgrading one card to ``target_level``."""
+    """Estimated deck-set gain and economy cost for upgrading one card to ``target_level``."""
 
     model_config = ConfigDict(frozen=True)
 
     card_id: int
     card_name: str
+    rarity: CardRarity
     current_level: int
     target_level: int
     delta_q_set: float
     new_q_set: float
+    owned_copies: int = 0
+    copies_needed_next: int = 0
+    copies_short_next: int = 0
+    gold_next: int = 0
+    breakpoints_rescued: list[str] = Field(default_factory=list)
+    meta_deck_usage_count: int = 0
     affected_decks: tuple[str, ...] = ()
 
 
 class FormUnlockROI(BaseModel):
-    """Estimated 4-deck set gain from unlocking one Evolution or Hero form."""
+    """Estimated deck-set gain from unlocking one Evolution or Hero form."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -63,6 +111,7 @@ class FormUnlockROI(BaseModel):
     form: FormKind
     delta_q_set: float
     new_q_set: float
+    meta_deck_usage_count: int = 0
     affected_decks: tuple[str, ...] = ()
 
 
@@ -74,6 +123,9 @@ class UpgradeRoadmap(BaseModel):
     baseline_q_set: float = Field(ge=0.0, le=100.0)
     target_level: float = Field(ge=1.0, le=16.0)
     card_upgrades: tuple[CardUpgradeROI, ...] = ()
+    by_rarity: dict[CardRarity, list[CardUpgradeROI]] = Field(default_factory=_empty_by_rarity)
+    evo_unlocks: list[FormUnlockROI] = Field(default_factory=list)
+    hero_unlocks: list[FormUnlockROI] = Field(default_factory=list)
     form_unlocks: tuple[FormUnlockROI, ...] = ()
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
 
@@ -125,6 +177,161 @@ def _with_unlocked_form(
     return profile.model_copy(update={"cards": updated_cards})
 
 
+def _select_stratified_card_candidates(
+    eligible_ids: Sequence[int],
+    cards_by_id: Mapping[int, PlayerCard],
+    card_priority: Mapping[int, int],
+    breakpoints_by_card: Mapping[int, list[str]],
+    meta_usage_counts: Mapping[int, int],
+    max_cards_to_test: int,
+) -> list[int]:
+    """Select cards guaranteeing representation for every rarity before filling globally."""
+    if max_cards_to_test <= 0 or not eligible_ids:
+        return []
+
+    def _prio_key(cid: int) -> tuple[int, int, int, int]:
+        return (
+            card_priority.get(cid, 0),
+            len(breakpoints_by_card.get(cid, ())),
+            meta_usage_counts.get(cid, 0),
+            -cid,
+        )
+
+    by_rarity: dict[CardRarity, list[int]] = _empty_by_rarity()  # type: ignore[assignment]
+    for cid in eligible_ids:
+        rarity = cards_by_id[cid].rarity
+        if rarity is not None:
+            by_rarity[rarity].append(cid)
+
+    min_per_rarity = max(1, min(3, max_cards_to_test // len(CardRarity)))
+    selected: list[int] = []
+    seen: set[int] = set()
+
+    for rarity in CardRarity:
+        ranked = sorted(by_rarity[rarity], key=_prio_key, reverse=True)
+        for cid in ranked[:min_per_rarity]:
+            if len(selected) >= max_cards_to_test:
+                return selected
+            if cid not in seen:
+                selected.append(cid)
+                seen.add(cid)
+
+    remaining = sorted(
+        (cid for cid in eligible_ids if cid not in seen),
+        key=_prio_key,
+        reverse=True,
+    )
+    for cid in remaining:
+        if len(selected) >= max_cards_to_test:
+            break
+        selected.append(cid)
+    return selected
+
+
+def _select_balanced_form_candidates(
+    evo_priority: Mapping[int, int],
+    hero_priority: Mapping[int, int],
+    evo_usage_counts: Mapping[int, int],
+    hero_usage_counts: Mapping[int, int],
+    max_forms_to_test: int,
+) -> list[tuple[int, FormKind]]:
+    """Allocate form testing budget fairly across Evolutions and Heroes."""
+    if max_forms_to_test <= 0:
+        return []
+
+    ranked_evos = sorted(
+        evo_priority.keys(),
+        key=lambda cid: (evo_priority[cid], evo_usage_counts.get(cid, 0), -cid),
+        reverse=True,
+    )
+    ranked_heroes = sorted(
+        hero_priority.keys(),
+        key=lambda cid: (hero_priority[cid], hero_usage_counts.get(cid, 0), -cid),
+        reverse=True,
+    )
+
+    half = max_forms_to_test // 2
+    evo_take = ranked_evos[:half]
+    hero_take = ranked_heroes[: max_forms_to_test - half]
+
+    selected: list[tuple[int, FormKind]] = [
+        *((cid, "evo") for cid in evo_take),
+        *((cid, "hero") for cid in hero_take),
+    ]
+    leftover = max_forms_to_test - len(selected)
+    if leftover > 0:
+        extra_evos = ranked_evos[len(evo_take) :]
+        extra_heroes = ranked_heroes[len(hero_take) :]
+        extras = sorted(
+            [
+                *(
+                    (evo_priority[cid], evo_usage_counts.get(cid, 0), -cid, cid, "evo")
+                    for cid in extra_evos
+                ),
+                *(
+                    (hero_priority[cid], hero_usage_counts.get(cid, 0), -cid, cid, "hero")
+                    for cid in extra_heroes
+                ),
+            ],
+            reverse=True,
+        )
+        for _, _, _, cid, kind in extras[:leftover]:
+            selected.append((cid, kind))  # type: ignore[arg-type]
+    return selected
+
+
+def _build_card_roi(
+    owned: PlayerCard,
+    target_int: int,
+    *,
+    delta_q_set: float,
+    new_q_set: float,
+    breakpoints_rescued: list[str],
+    meta_deck_usage_count: int,
+    affected_decks: tuple[str, ...] = (),
+) -> CardUpgradeROI:
+    assert owned.rarity is not None
+    assert owned.normalized_level is not None
+    cost = compute_upgrade_cost(
+        owned.rarity,
+        owned.normalized_level,
+        target_int,
+        owned_copies=owned.count or 0,
+    )
+    return CardUpgradeROI(
+        card_id=owned.id,
+        card_name=get_card_metadata(owned.id).name,
+        rarity=owned.rarity,
+        current_level=owned.normalized_level,
+        target_level=target_int,
+        delta_q_set=round(delta_q_set, 4),
+        new_q_set=round(new_q_set, 4),
+        owned_copies=cost.owned_copies,
+        copies_needed_next=cost.copies_needed_next,
+        copies_short_next=cost.copies_short_next,
+        gold_next=cost.gold_next,
+        breakpoints_rescued=list(breakpoints_rescued),
+        meta_deck_usage_count=meta_deck_usage_count,
+        affected_decks=affected_decks,
+    )
+
+
+class _CachedSynergyScorer:
+    """Memoizes ``SynergyScorer.score`` per ``deck_id`` within one roadmap computation."""
+
+    def __init__(self, inner: SynergyScorer) -> None:
+        self._inner = inner
+        self._cache: dict[str, float] = {}
+
+    def score(self, deck: MetaDeck) -> float:
+        cached = self._cache.get(deck.deck_id)
+        if cached is not None:
+            return cached
+        val = self._inner.score(deck)
+        self._cache[deck.deck_id] = val
+        return val
+
+
 def compute_upgrade_roadmap(
     decks: Sequence[MetaDeck],
     profile: PlayerProfile,
@@ -133,9 +340,9 @@ def compute_upgrade_roadmap(
     mode: ScoringMode | WeightPreset = ScoringMode.GENERAL,
     synergy_scorer: SynergyScorer | None = None,
     top_n: int = 5,
-    focus_limit: int = 60,
-    max_cards_to_test: int = 24,
-    max_forms_to_test: int = 24,
+    focus_limit: int = 48,
+    max_cards_to_test: int = 20,
+    max_forms_to_test: int = 16,
     max_per_archetype: int = 2,
     must_include_cards: frozenset[int] = frozenset(),
     excluded_cards: frozenset[int] = frozenset(),
@@ -144,20 +351,34 @@ def compute_upgrade_roadmap(
     game_format: GameFormat = GameFormat.CLAN_WAR,
     num_decks: int | None = None,
 ) -> UpgradeRoadmap:
-    """Rank Top-N highest-ROI card upgrades and Evo/Hero unlocks via counterfactual solves."""
+    """Rank overall and per-rarity card upgrades plus separate Evo/Hero unlocks."""
     t0 = time.perf_counter()
+    cached_scorer: SynergyScorer | None = (
+        _CachedSynergyScorer(synergy_scorer) if synergy_scorer is not None else None
+    )
     n_decks = num_decks if num_decks is not None else FORMAT_DEFAULT_NUM_DECKS[game_format]
     target_int = max(1, min(16, round(playstyle.target_level)))
     percentiles = compute_corpus_percentiles(decks)
     deck_by_id = {d.deck_id: d for d in decks}
     excluded_arch_set = excluded_archetypes or frozenset()
 
+    meta_usage_counts: Counter[int] = Counter()
+    evo_usage_counts: Counter[int] = Counter()
+    hero_usage_counts: Counter[int] = Counter()
+    for deck in decks:
+        for cid in set(deck.card_ids):
+            meta_usage_counts[cid] += 1
+        for cid in set(deck.required_evo_card_ids):
+            evo_usage_counts[cid] += 1
+        for cid in set(deck.required_hero_card_ids):
+            hero_usage_counts[cid] += 1
+
     scored, _ = evaluate_corpus(
         decks,
         profile,
         playstyle,
         mode=mode,
-        synergy_scorer=synergy_scorer,
+        synergy_scorer=cached_scorer,
         elixir_overrides=elixir_overrides,
     )
     filtered = [
@@ -173,8 +394,11 @@ def compute_upgrade_roadmap(
             baseline_q_set=0.0,
             target_level=playstyle.target_level,
             card_upgrades=(),
+            by_rarity=_empty_by_rarity(),
+            evo_unlocks=[],
+            hero_unlocks=[],
             form_unlocks=(),
-            elapsed_seconds=time.perf_counter() - t0,
+            elapsed_seconds=round(time.perf_counter() - t0, 4),
         )
 
     solve_cfg = OptimizerConfig(
@@ -184,7 +408,7 @@ def compute_upgrade_roadmap(
         must_include_cards=must_include_cards,
         excluded_cards=excluded_cards,
         max_candidates=max(n_decks, focus_limit),
-        max_time_seconds=0.5,
+        max_time_seconds=0.35,
     )
     base_solutions, _ = solve_from_breakdowns(focus_breakdowns, solve_cfg)
     if not base_solutions:
@@ -192,8 +416,11 @@ def compute_upgrade_roadmap(
             baseline_q_set=0.0,
             target_level=playstyle.target_level,
             card_upgrades=(),
+            by_rarity=_empty_by_rarity(),
+            evo_unlocks=[],
+            hero_unlocks=[],
             form_unlocks=(),
-            elapsed_seconds=time.perf_counter() - t0,
+            elapsed_seconds=round(time.perf_counter() - t0, 4),
         )
 
     baseline_sol = base_solutions[0]
@@ -201,7 +428,12 @@ def compute_upgrade_roadmap(
     baseline_deck_ids = {d.deck_id for d in baseline_sol.decks}
     cards_by_id = {c.id: c for c in profile.cards}
 
-    # --- 1. Counterfactual Card Upgrade ROI ---
+    # --- 1. Counterfactual Card Upgrade ROI (stratified across all 5 rarities) ---
+    index_by_card: dict[int, list[int]] = {}
+    for idx, b in enumerate(focus_breakdowns):
+        for cid in b.card_ids:
+            index_by_card.setdefault(cid, []).append(idx)
+
     card_priority: Counter[int] = Counter()
     sorted_focus = sorted(focus_breakdowns, key=lambda b: b.total_score, reverse=True)
     for b in sorted_focus[: max(24, len(baseline_sol.decks))]:
@@ -213,57 +445,135 @@ def compute_upgrade_roadmap(
             if owned.normalized_level < target_int:
                 card_priority[cid] += weight
 
-    card_rois: list[CardUpgradeROI] = []
-    index_by_card: dict[int, list[int]] = {}
-    for idx, b in enumerate(focus_breakdowns):
-        for cid in b.card_ids:
-            index_by_card.setdefault(cid, []).append(idx)
+    eligible_focus_ids = [
+        cid
+        for cid in index_by_card
+        if (owned := cards_by_id.get(cid)) is not None
+        and owned.normalized_level is not None
+        and owned.rarity is not None
+        and owned.normalized_level < target_int
+    ]
+    breakpoints_by_card: dict[int, list[str]] = {
+        cid: _compute_breakpoints_rescued(
+            cid,
+            cards_by_id[cid].normalized_level or 1,
+            target_int,
+        )
+        for cid in eligible_focus_ids
+    }
+    selected_card_ids = _select_stratified_card_candidates(
+        eligible_focus_ids,
+        cards_by_id,
+        card_priority,
+        breakpoints_by_card,
+        meta_usage_counts,
+        max_cards_to_test,
+    )
 
-    for cid, _ in card_priority.most_common(max_cards_to_test):
+    positive_card_rois: list[CardUpgradeROI] = []
+    per_rarity_pool: dict[CardRarity, list[CardUpgradeROI]] = _empty_by_rarity()
+    evaluated_cids: set[int] = set()
+
+    for cid in selected_card_ids:
         owned = cards_by_id[cid]
         cur_lvl = owned.normalized_level
-        if cur_lvl is None or cur_lvl >= target_int:
+        if cur_lvl is None or owned.rarity is None or cur_lvl >= target_int:
             continue
+        evaluated_cids.add(cid)
 
         mutated_profile = _with_upgraded_card(profile, cid, target_int)
         mutated_breakdowns: list[DeckScoreBreakdown] = list(focus_breakdowns)
+        changed = False
         for idx in index_by_card.get(cid, []):
             base_b = focus_breakdowns[idx]
-            mutated_breakdowns[idx] = evaluate_deck(
+            new_b = evaluate_deck(
                 deck_by_id[base_b.deck_id],
                 mutated_profile,
                 playstyle,
                 meta_percentile=percentiles[base_b.deck_id],
                 mode=mode,
-                synergy_scorer=synergy_scorer,
+                synergy_scorer=cached_scorer,
                 elixir_overrides=elixir_overrides,
             )
+            mutated_breakdowns[idx] = new_b
+            if not math.isclose(new_b.total_score, base_b.total_score, abs_tol=1e-9):
+                changed = True
 
-        sols, _ = solve_from_breakdowns(mutated_breakdowns, solve_cfg)
-        if not sols:
-            continue
-        new_sol = sols[0]
-        new_q = new_sol.set_score.total_score
-        delta = new_q - baseline_q_set
-        if delta <= 0.0:
-            continue
-        affected = tuple(d.name for d in new_sol.decks if cid in d.card_ids)
-        card_rois.append(
-            CardUpgradeROI(
-                card_id=cid,
-                card_name=get_card_metadata(cid).name,
-                current_level=cur_lvl,
-                target_level=target_int,
-                delta_q_set=round(delta, 4),
-                new_q_set=round(new_q, 4),
-                affected_decks=affected,
-            )
+        delta = 0.0
+        new_q = baseline_q_set
+        affected: tuple[str, ...] = ()
+        if changed:
+            sols, _ = solve_from_breakdowns(mutated_breakdowns, solve_cfg)
+            if sols:
+                new_sol = sols[0]
+                new_q = new_sol.set_score.total_score
+                raw_delta = new_q - baseline_q_set
+                if raw_delta > 0.0:
+                    delta = raw_delta
+                    affected = tuple(d.name for d in new_sol.decks if cid in d.card_ids)
+                else:
+                    new_q = baseline_q_set
+
+        roi = _build_card_roi(
+            owned,
+            target_int,
+            delta_q_set=delta,
+            new_q_set=new_q,
+            breakpoints_rescued=breakpoints_by_card.get(cid, []),
+            meta_deck_usage_count=meta_usage_counts.get(cid, 0),
+            affected_decks=affected,
         )
+        per_rarity_pool[owned.rarity].append(roi)
+        if roi.delta_q_set > 0.0:
+            positive_card_rois.append(roi)
 
-    card_rois.sort(key=lambda r: (r.delta_q_set, -r.card_id), reverse=True)
+    # Backfill any rarity short of top_n with corpus-wide versatility/breakpoint staples
+    # (zero extra CP-SAT solves; delta_q_set=0.0).
+    for rarity in CardRarity:
+        if len(per_rarity_pool[rarity]) >= top_n:
+            continue
+        extras: list[tuple[int, int, int, int]] = []
+        for cid, usage in meta_usage_counts.items():
+            if cid in evaluated_cids or cid in excluded_cards:
+                continue
+            owned = cards_by_id.get(cid)
+            if (
+                owned is None
+                or owned.rarity is not rarity
+                or owned.normalized_level is None
+                or owned.normalized_level >= target_int
+            ):
+                continue
+            bp = breakpoints_by_card.get(cid)
+            if bp is None:
+                bp = _compute_breakpoints_rescued(cid, owned.normalized_level, target_int)
+                breakpoints_by_card[cid] = bp
+            extras.append((len(bp), usage, -cid, cid))
+        extras.sort(reverse=True)
+        need = top_n - len(per_rarity_pool[rarity])
+        for _, usage, _, cid in extras[:need]:
+            owned = cards_by_id[cid]
+            per_rarity_pool[rarity].append(
+                _build_card_roi(
+                    owned,
+                    target_int,
+                    delta_q_set=0.0,
+                    new_q_set=baseline_q_set,
+                    breakpoints_rescued=breakpoints_by_card.get(cid, []),
+                    meta_deck_usage_count=usage,
+                    affected_decks=(),
+                )
+            )
 
-    # --- 2. Counterfactual Evolution / Hero Unlock ROI ---
-    form_priority: Counter[tuple[int, FormKind]] = Counter()
+    positive_card_rois.sort(key=_card_roi_sort_key, reverse=True)
+    by_rarity_ranked: dict[CardRarity, list[CardUpgradeROI]] = {
+        rarity: sorted(per_rarity_pool[rarity], key=_card_roi_sort_key, reverse=True)[:top_n]
+        for rarity in CardRarity
+    }
+
+    # --- 2. Counterfactual Evolution & Hero Unlock ROI (balanced across both kinds) ---
+    evo_priority: Counter[int] = Counter()
+    hero_priority: Counter[int] = Counter()
     form_to_indices: dict[tuple[int, FormKind], list[int]] = {}
     for idx, b in enumerate(focus_breakdowns):
         meta_deck = deck_by_id[b.deck_id]
@@ -271,31 +581,44 @@ def compute_upgrade_roadmap(
         for cid in meta_deck.required_evo_card_ids:
             owned = cards_by_id.get(cid)
             if owned is not None and not owned.has_evolution:
-                key: tuple[int, FormKind] = (cid, "evo")
-                form_priority[key] += weight
-                form_to_indices.setdefault(key, []).append(idx)
+                evo_priority[cid] += weight
+                form_to_indices.setdefault((cid, "evo"), []).append(idx)
         for cid in meta_deck.required_hero_card_ids:
             owned = cards_by_id.get(cid)
             if owned is not None and not owned.has_hero:
-                key = (cid, "hero")
-                form_priority[key] += weight
-                form_to_indices.setdefault(key, []).append(idx)
+                hero_priority[cid] += weight
+                form_to_indices.setdefault((cid, "hero"), []).append(idx)
 
-    form_rois: list[FormUnlockROI] = []
-    for (cid, form), _ in form_priority.most_common(max_forms_to_test):
+    selected_forms = _select_balanced_form_candidates(
+        evo_priority,
+        hero_priority,
+        evo_usage_counts,
+        hero_usage_counts,
+        max_forms_to_test,
+    )
+
+    evo_rois: list[FormUnlockROI] = []
+    hero_rois: list[FormUnlockROI] = []
+    for cid, form in selected_forms:
         mutated_profile = _with_unlocked_form(profile, cid, form)
         mutated_breakdowns = list(focus_breakdowns)
+        changed = False
         for idx in form_to_indices.get((cid, form), []):
             base_b = focus_breakdowns[idx]
-            mutated_breakdowns[idx] = evaluate_deck(
+            new_b = evaluate_deck(
                 deck_by_id[base_b.deck_id],
                 mutated_profile,
                 playstyle,
                 meta_percentile=percentiles[base_b.deck_id],
                 mode=mode,
-                synergy_scorer=synergy_scorer,
+                synergy_scorer=cached_scorer,
                 elixir_overrides=elixir_overrides,
             )
+            mutated_breakdowns[idx] = new_b
+            if not math.isclose(new_b.total_score, base_b.total_score, abs_tol=1e-9):
+                changed = True
+        if not changed:
+            continue
 
         sols, _ = solve_from_breakdowns(mutated_breakdowns, solve_cfg)
         if not sols:
@@ -308,30 +631,37 @@ def compute_upgrade_roadmap(
         affected = tuple(
             d.name
             for d in new_sol.decks
-            if (
-                cid in d.active_evolutions
-                if form == "evo"
-                else cid in d.active_heroes
-            )
+            if (cid in d.active_evolutions if form == "evo" else cid in d.active_heroes)
         )
-        form_rois.append(
-            FormUnlockROI(
-                card_id=cid,
-                card_name=get_card_metadata(cid).name,
-                form=form,
-                delta_q_set=round(delta, 4),
-                new_q_set=round(new_q, 4),
-                affected_decks=affected,
-            )
+        form_usage = (
+            evo_usage_counts.get(cid, 0) if form == "evo" else hero_usage_counts.get(cid, 0)
         )
+        roi_item = FormUnlockROI(
+            card_id=cid,
+            card_name=get_card_metadata(cid).name,
+            form=form,
+            delta_q_set=round(delta, 4),
+            new_q_set=round(new_q, 4),
+            meta_deck_usage_count=form_usage,
+            affected_decks=affected,
+        )
+        if form == "evo":
+            evo_rois.append(roi_item)
+        else:
+            hero_rois.append(roi_item)
 
-    form_rois.sort(key=lambda r: (r.delta_q_set, -r.card_id), reverse=True)
+    evo_rois.sort(key=_form_roi_sort_key, reverse=True)
+    hero_rois.sort(key=_form_roi_sort_key, reverse=True)
+    combined_forms = sorted((*evo_rois, *hero_rois), key=_form_roi_sort_key, reverse=True)
 
     return UpgradeRoadmap(
         baseline_q_set=round(baseline_q_set, 4),
         target_level=playstyle.target_level,
-        card_upgrades=tuple(card_rois[:top_n]),
-        form_unlocks=tuple(form_rois[:top_n]),
+        card_upgrades=tuple(positive_card_rois[:top_n]),
+        by_rarity=by_rarity_ranked,
+        evo_unlocks=evo_rois[:top_n],
+        hero_unlocks=hero_rois[:top_n],
+        form_unlocks=tuple(combined_forms[:top_n]),
         elapsed_seconds=round(time.perf_counter() - t0, 4),
     )
 
