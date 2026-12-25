@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -450,6 +451,10 @@ _DARK_ROYAL_CSS = """
     background: rgba(51, 65, 85, 0.9);
     color: #e2e8f0;
 }
+.cr-roi-delta.expand {
+    background: linear-gradient(135deg, #f59e0b, #d97706);
+    color: #0b1120;
+}
 .cr-roi-progress-label {
     display: flex;
     justify-content: space-between;
@@ -649,11 +654,14 @@ def _fetch_live_player_raw(
     tag: str,
     _api_token: str,
     base_url: str,
+    refresh_nonce: int = 0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Cache raw Supercell API player & battlelog payloads for 60 seconds per tag.
+    """Cache raw Supercell API player & battlelog payloads for 60 seconds per tag and nonce.
 
     ``_api_token`` uses a leading underscore so Streamlit excludes it from cache hashing.
+    ``refresh_nonce`` scopes manual refreshes to the current user's session only.
     """
+    _ = refresh_nonce
 
     async def _fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         settings = ClashRoyaleSettings(
@@ -667,9 +675,23 @@ def _fetch_live_player_raw(
     return asyncio.run(_fetch())
 
 
+def _compute_player_fingerprint(profile: PlayerProfile) -> str:
+    """Hash card/support levels and Evo/Hero masks to detect live account upgrades."""
+    payload = [
+        *((c.id, c.level, c.evolution_level) for c in sorted(profile.cards, key=lambda x: x.id)),
+        *(
+            (s.id, s.level, s.evolution_level)
+            for s in sorted(profile.support_cards, key=lambda x: x.id)
+        ),
+    ]
+    return hashlib.blake2b(repr(payload).encode("utf-8"), digest_size=8).hexdigest()
+
+
 def _load_player_data(
     use_demo: bool,
     tag_input: str,
+    *,
+    refresh_nonce: int = 0,
 ) -> tuple[PlayerProfile, PlayerPlaystyle]:
     if use_demo:
         player = PlayerProfile.model_validate(
@@ -689,7 +711,12 @@ def _load_player_data(
             "or add CR_API_TOKEN in Streamlit secrets."
         )
     base_url = _get_secret_or_env("CR_API_BASE_URL", DEFAULT_BASE_URL)
-    player_raw, battlelog_raw = _fetch_live_player_raw(normalized_tag, token, base_url)
+    player_raw, battlelog_raw = _fetch_live_player_raw(
+        normalized_tag,
+        token,
+        base_url,
+        refresh_nonce,
+    )
     player = PlayerProfile.model_validate(player_raw)
     battlelog = [BattleLogEntry.model_validate(item) for item in battlelog_raw]
     return player, profile_playstyle(player, battlelog)
@@ -991,6 +1018,24 @@ def _render_form_roi_card_html(
         )
 
     deck_noun = "deck" if roi.meta_deck_usage_count == 1 else "decks"
+    if roi.delta_q_set > 0.0:
+        badge_cls = "cr-roi-delta"
+        badge_text = roi.reason_label or f"+{roi.delta_q_set:.2f} Score Boost"
+    else:
+        badge_cls = "cr-roi-delta expand"
+        fallback_reason = (
+            f"Unlocks {roi.meta_deck_usage_count} meta {deck_noun} "
+            f"(Lv{roi.card_current_level})"
+            if roi.card_current_level > 0
+            else f"Unlocks {roi.meta_deck_usage_count} meta {deck_noun}"
+        )
+        badge_text = f"🔓 {roi.reason_label or fallback_reason}"
+
+    level_chip = (
+        f'<span class="cr-roi-chip">Lv {roi.card_current_level}</span>'
+        if roi.card_current_level > 0
+        else ""
+    )
     affected_html = ""
     if roi.affected_decks:
         affected_text = html.escape(", ".join(roi.affected_decks))
@@ -1003,10 +1048,11 @@ def _render_form_roi_card_html(
         '<div class="cr-roi-head">'
         f'<div class="cr-roi-title"><span class="cr-roi-rank">#{rank}</span>{safe_name}'
         f'<span class="cr-roi-lv">{html.escape(currency_label)}</span></div>'
-        f'<div class="cr-roi-delta">+{roi.delta_q_set:.2f} Score Boost</div>'
+        f'<div class="{badge_cls}">{html.escape(badge_text)}</div>'
         "</div>"
         '<div class="cr-roi-stats">'
         f'<span class="cr-roi-chip">📊 Used in {roi.meta_deck_usage_count} meta {deck_noun}</span>'
+        f"{level_chip}"
         "</div>"
         f"{affected_html}"
         "</div></div>"
@@ -1074,6 +1120,7 @@ def main() -> None:
     st.session_state.setdefault("arena1_default_names", [])
     st.session_state.setdefault("arena1_nonce", 0)
     st.session_state.setdefault("fb_nonce", 0)
+    st.session_state.setdefault("refresh_nonce", 0)
     st.session_state.setdefault("opt_cache", {})
     st.session_state.setdefault("roadmap_cache", {})
     st.session_state.setdefault("matchup_cache", {})
@@ -1196,10 +1243,11 @@ def main() -> None:
     if c_refresh is not None:
         with c_refresh:
             if st.button("🔄 Refresh", width="stretch"):
-                _fetch_live_player_raw.clear()
+                st.session_state["refresh_nonce"] = int(st.session_state["refresh_nonce"]) + 1
                 st.session_state["opt_cache"] = {}
                 st.session_state["roadmap_cache"] = {}
                 st.session_state["matchup_cache"] = {}
+                st.session_state["chat_history"] = []
                 st.session_state["refresh_toast"] = True
                 st.rerun()
 
@@ -1279,7 +1327,11 @@ def main() -> None:
 
     try:
         with st.spinner("Loading player profile and meta corpus..."):
-            player, playstyle = _load_player_data(use_demo, active_tag)
+            player, playstyle = _load_player_data(
+                use_demo,
+                active_tag,
+                refresh_nonce=int(st.session_state["refresh_nonce"]),
+            )
             meta_decks = _load_meta_corpus(Path(selected_corpus))
     except InvalidTagError as exc:
         st.warning(f"Invalid or unknown player tag: {exc}")
@@ -1382,8 +1434,10 @@ def main() -> None:
         else candidates
     )
 
+    player_fingerprint = _compute_player_fingerprint(player)
     opt_key = (
         active_tag,
+        player_fingerprint,
         selected_corpus,
         game_format.value,
         effective_num_decks,
@@ -1669,6 +1723,7 @@ def main() -> None:
         )
         roadmap_key = (
             active_tag,
+            player_fingerprint,
             selected_corpus,
             game_format.value,
             effective_num_decks,
@@ -1697,6 +1752,7 @@ def main() -> None:
                         must_include_cards=frozenset(must_include_ids),
                         excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(excluded_archs),
+                        personalization_strength=personalization_strength,
                     ),
                 )
 
