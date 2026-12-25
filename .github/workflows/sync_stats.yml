@@ -25,7 +25,7 @@ jobs:
       - name: Sync Level-11 card stats from Fandom MediaWiki
         id: sync
         run: |
-          uv run --no-sync python scripts/sync_card_stats.py | tee sync_diff.txt
+          uv run --no-sync python scripts/sync_card_stats.py | tee /tmp/sync_diff.txt
 
       - name: Run interaction breakpoint tests
         run: uv run --no-sync pytest tests/test_interactions.py
@@ -33,6 +33,7 @@ jobs:
       - name: Open Pull Request if stats changed
         uses: peter-evans/create-pull-request@v6
         with:
+          add-paths: data/card_stats_lv11.json
           commit-message: "chore(data): sync Level-11 card stats from MediaWiki"
           title: "chore(data): auto-sync Level-11 card stats"
           branch: chore/sync-card-stats
