@@ -272,3 +272,38 @@ def test_feedback_missing_rating_long_comment_webhook_500_and_double_submit(
         monkeypatch.delenv("FEEDBACK_WEBHOOK_URL", raising=False)
         _find_button(at, "Submit Feedback").click().run()
         assert not at.exception
+
+
+def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    _find_button(at, "Compute Upgrade Roadmap").click().run()
+    assert not at.exception
+
+    # Zero manual Wild Card or Gold input boxes anywhere on the page.
+    assert len(at.number_input) == 0
+    for txt in at.text_input:
+        lower_label = txt.label.lower()
+        assert "wild card" not in lower_label
+        assert "gold" not in lower_label
+
+    tab_labels = {tab.label for tab in at.tabs}
+    for expected_tab in (
+        "🏆 Overall",
+        "⚪ Common",
+        "🟠 Rare",
+        "🟣 Epic",
+        "🌈 Legendary",
+        "👑 Champion",
+        "✨ Evos & Heroes",
+    ):
+        assert expected_tab in tab_labels
+
+    joined_md = "\n".join(el.value for el in at.markdown)
+    assert "cr-roi-card" in joined_md
+    assert "Used in" in joined_md
+    assert "Gold" in joined_md
+    assert "Next Evolutions to Unlock" in joined_md
+    assert "Next Heroes to Unlock" in joined_md

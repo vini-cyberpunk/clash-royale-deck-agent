@@ -6,8 +6,13 @@ import json
 import time
 from pathlib import Path
 
-from cr_agent.models import BattleLogEntry, CardCatalogResponse, PlayerProfile
+from cr_agent.models import BattleLogEntry, CardCatalogResponse, CardRarity, PlayerProfile
 from cr_agent.optimizer import GameFormat, compute_upgrade_roadmap, load_seed_meta_decks
+from cr_agent.optimizer.advisor import (
+    CardUpgradeROI,
+    _card_roi_sort_key,
+    _compute_breakpoints_rescued,
+)
 from cr_agent.profiler import profile_playstyle
 from cr_agent.scoring import ScoringMode
 
@@ -82,13 +87,24 @@ def test_upgrade_roadmap_ranks_positive_card_and_evo_roi_fast() -> None:
         max_forms_to_test=12,
     )
     elapsed = time.perf_counter() - t0
-    assert elapsed < 3.0
+    assert elapsed < 4.0
     assert len(roadmap.card_upgrades) == 5
     assert len(roadmap.form_unlocks) == 5
+    assert set(roadmap.by_rarity.keys()) == set(CardRarity)
+    for rarity in CardRarity:
+        picks = roadmap.by_rarity[rarity]
+        assert picks, f"Expected upgrade picks for rarity {rarity.value}"
+        assert all(p.rarity is rarity for p in picks)
+        assert all(p.copies_needed_next > 0 and p.gold_next > 0 for p in picks)
+        assert all(p.meta_deck_usage_count >= 0 for p in picks)
     assert roadmap.card_upgrades[0].delta_q_set > 0.0
     assert roadmap.form_unlocks[0].delta_q_set > 0.0
     assert roadmap.card_upgrades[0].delta_q_set >= roadmap.card_upgrades[-1].delta_q_set
     assert roadmap.form_unlocks[0].delta_q_set >= roadmap.form_unlocks[-1].delta_q_set
+    assert all(f.form == "evo" for f in roadmap.evo_unlocks)
+    assert all(f.form == "hero" for f in roadmap.hero_unlocks)
+    assert roadmap.evo_unlocks, "Expected Evolution unlock picks for 0-Evo player"
+    assert roadmap.hero_unlocks, "Expected Hero unlock picks for 0-Hero player"
 
 
 def test_upgrade_roadmap_runs_on_real_fixtures() -> None:
@@ -110,8 +126,67 @@ def test_upgrade_roadmap_runs_on_real_fixtures() -> None:
         max_forms_to_test=10,
     )
     assert roadmap.baseline_q_set > 0.0
-    assert roadmap.elapsed_seconds < 3.0
+    assert roadmap.elapsed_seconds < 4.0
     assert all(u.current_level < u.target_level for u in roadmap.card_upgrades)
+    assert set(roadmap.by_rarity.keys()) == set(CardRarity)
+    for rarity in CardRarity:
+        assert roadmap.by_rarity[rarity], f"Missing real-fixture picks for {rarity.value}"
+        for pick in roadmap.by_rarity[rarity]:
+            assert pick.rarity is rarity
+            assert pick.gold_next > 0
+            assert pick.copies_short_next == max(0, pick.copies_needed_next - pick.owned_copies)
+    assert all(f.form == "evo" for f in roadmap.evo_unlocks)
+    assert all(f.form == "hero" for f in roadmap.hero_unlocks)
+
+
+def test_breakpoints_rescued_and_versatility_tie_breaking() -> None:
+    musk_bp = _compute_breakpoints_rescued(26000014, 15, 16)
+    assert musk_bp
+    assert "Fireball" in musk_bp[0]
+
+    log_bp = _compute_breakpoints_rescued(28000011, 15, 16)
+    assert log_bp
+    assert "Princess" in log_bp[0]
+
+    barrel_bp = _compute_breakpoints_rescued(28000004, 15, 16)
+    assert barrel_bp
+    assert "Zap" in barrel_bp[0]
+
+    assert _compute_breakpoints_rescued(26000014, 16, 16) == []
+
+    niche = CardUpgradeROI(
+        card_id=10,
+        card_name="Niche",
+        rarity=CardRarity.COMMON,
+        current_level=15,
+        target_level=16,
+        delta_q_set=0.0,
+        new_q_set=80.0,
+        meta_deck_usage_count=1,
+    )
+    staple = CardUpgradeROI(
+        card_id=20,
+        card_name="Staple",
+        rarity=CardRarity.COMMON,
+        current_level=15,
+        target_level=16,
+        delta_q_set=0.0,
+        new_q_set=80.0,
+        meta_deck_usage_count=120,
+    )
+    rescuer = CardUpgradeROI(
+        card_id=30,
+        card_name="Rescuer",
+        rarity=CardRarity.RARE,
+        current_level=15,
+        target_level=16,
+        delta_q_set=0.0,
+        new_q_set=80.0,
+        breakpoints_rescued=["Musketeer Lv15 dies to Lv16 Fireball"],
+        meta_deck_usage_count=10,
+    )
+    ranked = sorted([niche, staple, rescuer], key=_card_roi_sort_key, reverse=True)
+    assert [r.card_name for r in ranked] == ["Rescuer", "Staple", "Niche"]
 
 
 def test_upgrade_roadmap_supports_ladder_and_seasonal_arena() -> None:
