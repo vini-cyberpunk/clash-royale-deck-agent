@@ -273,8 +273,12 @@ def _cap_active_forms(
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Prioritize and cap active Evo/Hero forms to legal 2026 slot limits.
 
-    A Champion Evolution (e.g., Evolved Archer Queen) consumes both an Evo slot
-    and a Hero/Champion slot.
+    2026 slot semantics (Arena 10+: 1 Evo + 1 Hero/Champ + 1 Wild = 3 total):
+    - Each base Champion occupies 1 Hero/Champion slot (``rem_hc`` and ``rem_total``).
+    - A Champion Evolution (e.g., Evolved Archer Queen) additionally consumes 1 Evo slot
+      (``rem_evo`` and ``rem_total``), so one Evolved Champion occupies its 2 true slots
+      (Evo + Hero/Champ) without consuming an extra slot for duplicate entries.
+    - Non-Champion Evolutions consume 1 Evo slot; Heroes consume 1 Hero/Champion slot.
     """
     max_evos, max_hc, max_total = limits
     rem_evo = max_evos
@@ -289,10 +293,11 @@ def _cap_active_forms(
     kept_evos: list[int] = []
     kept_heroes: list[int] = []
     placed_evos: set[int] = set()
+    placed_heroes: set[int] = set()
 
     # Champion Evolutions consume an Evo slot (Champion already reserved its Hero/Champ slot).
     for cid in active_evos_raw:
-        if cid in champion_ids and rem_evo >= 1 and rem_total >= 1:
+        if cid in champion_ids and cid not in placed_evos and rem_evo >= 1 and rem_total >= 1:
             kept_evos.append(cid)
             placed_evos.add(cid)
             rem_evo -= 1
@@ -306,12 +311,13 @@ def _cap_active_forms(
             rem_evo -= 1
             rem_total -= 1
 
-    # Active Heroes consume 1 Hero/Champion slot (skip cards already slotted as Champion).
+    # Active Heroes consume 1 Hero/Champion slot (deduplicated; skip base Champions).
     for cid in active_heroes_raw:
-        if cid in champion_ids:
+        if cid in champion_ids or cid in placed_heroes:
             continue
         if rem_hc >= 1 and rem_total >= 1:
             kept_heroes.append(cid)
+            placed_heroes.add(cid)
             rem_hc -= 1
             rem_total -= 1
 
@@ -520,14 +526,22 @@ def evaluate_deck(
 
     # E(d, P): 0.70 * evo/hero match ratio + 0.30 * tower troop level readiness.
     deck_card_set = set(deck.card_ids)
-    req_evos = tuple(cid for cid in deck.required_evo_card_ids if cid in deck_card_set)
-    req_heroes = tuple(cid for cid in deck.required_hero_card_ids if cid in deck_card_set)
-
     champ_ids = {
         cid
         for cid in deck.card_ids
         if get_card_metadata(cid).is_champion or cards_by_id[cid].rarity is CardRarity.CHAMPION
     }
+    req_evos = tuple(
+        dict.fromkeys(cid for cid in deck.required_evo_card_ids if cid in deck_card_set)
+    )
+    req_heroes = tuple(
+        dict.fromkeys(
+            cid
+            for cid in deck.required_hero_card_ids
+            if cid in deck_card_set and cid not in champ_ids
+        )
+    )
+
     raw_active_evos = tuple(cid for cid in req_evos if cards_by_id[cid].has_evolution)
     raw_active_heroes = tuple(cid for cid in req_heroes if cards_by_id[cid].has_hero)
     slot_limits = get_form_slot_limits(profile.trophies)
@@ -540,11 +554,19 @@ def evaluate_deck(
     missing_evos = tuple(cid for cid in req_evos if cid not in active_evos)
     missing_heroes = tuple(cid for cid in req_heroes if cid not in active_heroes)
 
-    total_required_forms = len(req_evos) + len(req_heroes)
+    max_evos, max_hc, max_total = slot_limits
+    available_hc_slots = max(0, max_hc - len(champ_ids))
+    available_total_slots = max(0, max_total - len(champ_ids))
+    capped_req_evos = min(len(req_evos), max_evos)
+    capped_req_heroes = min(len(req_heroes), available_hc_slots)
+    total_required_forms = min(capped_req_evos + capped_req_heroes, available_total_slots)
     if total_required_forms == 0:
         evo_match_ratio = 1.0
     else:
-        evo_match_ratio = (len(active_evos) + len(active_heroes)) / total_required_forms
+        evo_match_ratio = min(
+            1.0,
+            (len(active_evos) + len(active_heroes)) / total_required_forms,
+        )
 
     tower_troop = supports_by_id[deck.tower_troop_id]
     tt_norm_level = tower_troop.normalized_level
