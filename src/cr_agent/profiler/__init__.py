@@ -1,5 +1,12 @@
 """Battlelog playstyle profiling for personalized deck scoring."""
 
+from cr_agent.profiler.loss_diagnosis import (
+    EMPTY_DIAGNOSIS_MESSAGE,
+    LossDiagnosisReport,
+    NemesisArchetype,
+    ThreatCard,
+    diagnose_recent_losses,
+)
 from cr_agent.profiler.playstyle import (
     DEFAULT_MEAN_ELIXIR,
     DEFAULT_STD_ELIXIR,
@@ -23,16 +30,21 @@ __all__ = [
     "DEFAULT_MEAN_ELIXIR",
     "DEFAULT_STD_ELIXIR",
     "DEFAULT_TARGET_LEVEL",
+    "EMPTY_DIAGNOSIS_MESSAGE",
     "NEUTRAL_MASTERY_PRIOR",
     "SKILL_DIMENSIONS",
     "SKILL_DIMENSION_LABELS",
+    "LossDiagnosisReport",
+    "NemesisArchetype",
     "PlayerPlaystyle",
+    "ThreatCard",
     "compute_card_skill_weights",
     "compute_debiased_mastery",
     "compute_debiased_mastery_map",
     "compute_deck_skill_vector",
     "compute_skill_transfer",
     "compute_target_level",
+    "diagnose_recent_losses",
     "extract_card_mastery_scores",
     "profile_playstyle",
     "top_skill_labels",
