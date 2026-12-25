@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from cr_agent.api.client import ClashRoyaleClient, ClashRoyaleSettings
 from cr_agent.domain.cards import CARD_REGISTRY, DeckArchetype, get_card_metadata
-from cr_agent.models.clash import PlayerProfile
+from cr_agent.models.clash import BattleLogEntry, PlayerProfile
 from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
@@ -23,6 +23,7 @@ from cr_agent.optimizer.solver import (
     OptimizerConfig,
     optimize_deck_sets,
 )
+from cr_agent.profiler.loss_diagnosis import LossDiagnosisReport, diagnose_recent_losses
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
 from cr_agent.scoring.evaluator import MetaDeck, ScoringMode, SynergyScorer
 
@@ -137,6 +138,14 @@ _TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
             },
         },
     },
+    {
+        "name": "diagnose_losses",
+        "description": (
+            "Diagnose recent standard 1v1 losses: nemesis archetypes, threat cards, "
+            "and elixir leaked on wins vs. losses."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -153,6 +162,7 @@ class ParsedIntent(BaseModel):
     expand_variants: bool = False
     top_k: int = 1
     wants_roadmap: bool = False
+    wants_loss_diagnosis: bool = False
     player_tag: str | None = None
 
 
@@ -166,6 +176,7 @@ class CoachResponse(BaseModel):
     constraints_applied: dict[str, Any] = Field(default_factory=dict)
     recommendation: OptimizationResult | None = None
     roadmap: UpgradeRoadmap | None = None
+    loss_diagnosis: LossDiagnosisReport | None = None
     provider_used: str
     tool_calls: tuple[str, ...] = ()
 
@@ -255,6 +266,21 @@ def parse_constraints_from_message(
             "should i unlock",
         )
     )
+    wants_loss_diagnosis = any(
+        tok in lowered
+        for tok in (
+            "why am i losing",
+            "losing lately",
+            "recent losses",
+            "fix my recent losses",
+            "fix my losses",
+            "loss diagnosis",
+            "nemesis",
+            "losing streak",
+            "keep losing",
+            "what beats me",
+        )
+    )
 
     top_k = 3 if game_format is GameFormat.LADDER else 1
     top_match = re.search(r"\btop\s+(\d+)\b", lowered)
@@ -273,6 +299,7 @@ def parse_constraints_from_message(
         expand_variants=expand_variants,
         top_k=top_k,
         wants_roadmap=wants_roadmap,
+        wants_loss_diagnosis=wants_loss_diagnosis,
         player_tag=player_tag,
     )
 
@@ -286,27 +313,34 @@ class CoachTools:
         playstyle: PlayerPlaystyle,
         meta_decks: Sequence[MetaDeck],
         *,
+        battles: Sequence[BattleLogEntry] = (),
         synergy_scorer: SynergyScorer | None = None,
     ) -> None:
         self.profile = profile
         self.playstyle = playstyle
         self.meta_decks = list(meta_decks)
+        self.battles = list(battles)
         self.synergy_scorer = synergy_scorer
 
     def fetch_and_profile_player(self, tag: str) -> tuple[PlayerProfile, PlayerPlaystyle]:
         """Fetch live player profile and battlelog via Clash Royale API and re-profile."""
 
-        async def _fetch() -> tuple[PlayerProfile, PlayerPlaystyle]:
+        async def _fetch() -> tuple[PlayerProfile, list[BattleLogEntry], PlayerPlaystyle]:
             settings = ClashRoyaleSettings()
             async with ClashRoyaleClient(settings) as client:
                 fetched_profile = await client.get_player(tag)
                 fetched_log = await client.get_battlelog(tag)
-                return fetched_profile, profile_playstyle(fetched_profile, fetched_log)
+                return fetched_profile, fetched_log, profile_playstyle(fetched_profile, fetched_log)
 
-        fetched_profile, fetched_playstyle = asyncio.run(_fetch())
+        fetched_profile, fetched_log, fetched_playstyle = asyncio.run(_fetch())
         self.profile = fetched_profile
+        self.battles = fetched_log
         self.playstyle = fetched_playstyle
         return fetched_profile, fetched_playstyle
+
+    def diagnose_losses(self) -> LossDiagnosisReport:
+        """Diagnose recent standard 1v1 losses from the player's battlelog."""
+        return diagnose_recent_losses(self.profile, self.battles)
 
     def recommend_four_decks(
         self,
@@ -371,10 +405,15 @@ def _format_offline_reply(
     intent: ParsedIntent,
     result: OptimizationResult | None,
     roadmap: UpgradeRoadmap | None,
+    loss_diagnosis: LossDiagnosisReport | None = None,
 ) -> str:
     parts: list[str] = [
         f"Format: `{intent.game_format.value}` · Mode: `{intent.mode.value}`"
     ]
+    if loss_diagnosis is not None:
+        parts.append("\nRecent 1v1 Loss Diagnosis:")
+        for bullet in loss_diagnosis.summary_bullets:
+            parts.append(f"- {bullet}")
     if intent.must_include_cards:
         names = ", ".join(get_card_metadata(c).name for c in sorted(intent.must_include_cards))
         parts.append(f"Must include: {names}.")
@@ -557,6 +596,19 @@ class DeckCoachAgent:
                 ],
             }
             return None, roadmap, roadmap_summary
+        if name == "diagnose_losses":
+            diag = self.tools.diagnose_losses()
+            return (
+                None,
+                None,
+                {
+                    "total_standard_games": diag.total_standard_games,
+                    "total_losses": diag.total_losses,
+                    "avg_elixir_leaked_wins": diag.avg_elixir_leaked_wins,
+                    "avg_elixir_leaked_losses": diag.avg_elixir_leaked_losses,
+                    "summary_bullets": list(diag.summary_bullets),
+                },
+            )
         return None, None, {"error": f"Unknown tool: {name}"}
 
     def _run_openai_compatible(
@@ -775,8 +827,12 @@ class DeckCoachAgent:
                 mode=intent.mode,
                 game_format=intent.game_format,
             )
+        loss_diagnosis: LossDiagnosisReport | None = None
+        if intent.wants_loss_diagnosis:
+            called.append("diagnose_losses")
+            loss_diagnosis = self.tools.diagnose_losses()
 
-        reply = _format_offline_reply(intent, rec, roadmap)
+        reply = _format_offline_reply(intent, rec, roadmap, loss_diagnosis)
         return CoachResponse(
             reply=reply,
             mode_used=intent.mode,
@@ -790,6 +846,7 @@ class DeckCoachAgent:
             },
             recommendation=rec,
             roadmap=roadmap,
+            loss_diagnosis=loss_diagnosis,
             provider_used="offline_deterministic",
             tool_calls=tuple(called),
         )
