@@ -23,18 +23,26 @@ def _make_sample_stats(path: Path) -> dict[str, Any]:
         "patch_version": "2026-10-balance-lv16",
         "base_level": 11,
         "spells": {
-            "28000011": {
-                "name": "The Log",
-                "damage_per_wave": 266,
+            "28000000": {
+                "name": "Fireball",
+                "damage_per_wave": 689,
                 "waves": 1,
-                "ground_only": True,
-            }
+            },
+            "28000001": {
+                "name": "Arrows",
+                "damage_per_wave": 122,
+                "waves": 3,
+            },
         },
         "tower_troops": {
             "159000000": {
                 "name": "Tower Princess",
                 "damage": 109,
-            }
+            },
+            "159000001": {
+                "name": "Cannoneer",
+                "damage": 399,
+            },
         },
         "troops": {
             "26000014": {
@@ -53,15 +61,32 @@ def _make_sample_stats(path: Path) -> dict[str, Any]:
     return data
 
 
-def _wiki_response(pages: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"query": {"pages": pages}}
+def _html_table(headers: list[str], rows: list[list[str]]) -> str:
+    th_html = "".join(f'<th scope="col">{h}<br /><span>icon</span></th>' for h in headers)
+    tr_html = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
+        for row in rows
+    )
+    return (
+        '<div class="mw-parser-output">'
+        '<table class="wikitable" id="unit-attributes-table">'
+        "<tr><th>Cost</th><th>Rarity</th></tr><tr><td>4</td><td>Rare</td></tr>"
+        "</table>"
+        '<table class="wikitable" id="unit-statistics-table">'
+        f"<tr>{th_html}</tr>{tr_html}"
+        "</table></div>"
+    )
 
 
-def _page(title: str, content: str) -> dict[str, Any]:
-    return {
-        "title": title,
-        "revisions": [{"slots": {"main": {"content": content}}}],
-    }
+def _mock_parse_route(pages_html: dict[str, str]) -> respx.Route:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page", "")
+        html = pages_html.get(page)
+        if html is None:
+            return httpx.Response(200, json={"error": {"code": "missingtitle"}})
+        return httpx.Response(200, json={"parse": {"title": page, "text": html}})
+
+    return respx.get(sync.MEDIAWIKI_API_URL).mock(side_effect=_handler)
 
 
 def test_is_within_guardrail_bounds() -> None:
@@ -73,22 +98,79 @@ def test_is_within_guardrail_bounds() -> None:
     assert sync.is_within_guardrail(100, -50) is False
 
 
+def test_parsers_use_column_headers_and_never_return_level_or_tower_hp() -> None:
+    fireball_html = _html_table(
+        ["Level", "Area Damage", "Crown Tower Damage"],
+        [["10", "625", "145"], ["11", "688", "159"], ["12", "757", "175"]],
+    )
+    arrows_html = _html_table(
+        ["Level", "Area Damage", "Crown Tower Damage"],
+        [["10", "111 x3 (333)", "28 x3 (84)"], ["11", "124 x3 (372)", "31 x3 (93)"]],
+    )
+    barb_barrel_html = _html_table(
+        ["Level", "Barbarian Barrel Area Damage", "Hitpoints", "Damage", "Damage Per Second"],
+        [["11", "215", "670", "191", "146"]],
+    )
+    guards_html = _html_table(
+        ["Level", "Hitpoints", "Shield Hitpoints", "Damage", "Damage per second"],
+        [["10", "74", "233", "106", "106"], ["11", "81", "256", "117", "117"]],
+    )
+    goblin_gang_html = _html_table(
+        [
+            "Level",
+            "Goblin Hitpoints",
+            "Goblin Damage",
+            "Goblin Damage per second",
+            "Spear Goblin Hitpoints",
+            "Spear Goblin Damage",
+            "Spear Goblin Damage per second",
+        ],
+        [["11", "202", "120", "109", "133", "81", "47"]],
+    )
+    tower_princess_html = _html_table(
+        ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+        [["10", "2,786", "99", "124"], ["11", "3,052", "109", "136"]],
+    )
+
+    assert sync.parse_spell_damage_from_html(fireball_html) == 688
+    assert sync.parse_spell_damage_from_html(arrows_html) == 124
+    assert sync.parse_spell_damage_from_html(barb_barrel_html) == 215
+    assert sync.parse_troop_stats_from_html(guards_html, expects_shield=True) == (81, 256)
+    assert sync.parse_troop_stats_from_html(goblin_gang_html, expects_shield=False) == (202, None)
+    assert sync.parse_tower_damage_from_html(tower_princess_html) == 109
+
+
 @respx.mock
 def test_sync_updates_valid_stats_and_respects_dry_run(tmp_path: Path) -> None:
     stats_file = tmp_path / "card_stats_lv11.json"
     original = _make_sample_stats(stats_file)
 
-    respx.get(sync.MEDIAWIKI_API_URL).mock(
-        return_value=httpx.Response(
-            200,
-            json=_wiki_response([
-                _page("The Log", "{{SpellStats|damage_lv11 = 272}}"),
-                _page("Tower Princess", "|-\n| 11 || 114\n"),
-                _page("Musketeer", "|-\n| 11\n| 735\n"),
-                _page("Guards", "| 11 || 84 || 245"),
-            ]),
-        )
-    )
+    _mock_parse_route({
+        "Fireball": _html_table(
+            ["Level", "Area Damage", "Crown Tower Damage"],
+            [["11", "688", "159"]],
+        ),
+        "Arrows": _html_table(
+            ["Level", "Area Damage", "Crown Tower Damage"],
+            [["11", "122 x3 (366)", "31 x3 (93)"]],
+        ),
+        "Tower Princess": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+            [["11", "3,052", "114", "143"]],
+        ),
+        "Cannoneer": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage per second"],
+            [["11", "2,616", "320", "145"]],
+        ),
+        "Musketeer": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+            [["11", "721", "217", "217"]],
+        ),
+        "Guards": _html_table(
+            ["Level", "Hitpoints", "Shield Hitpoints", "Damage", "Damage per second"],
+            [["11", "81", "256", "117", "117"]],
+        ),
+    })
 
     # Dry-run reports diffs without modifying the file.
     dry_changes = sync.sync_card_stats(stats_file, dry_run=True)
@@ -99,11 +181,13 @@ def test_sync_updates_valid_stats_and_respects_dry_run(tmp_path: Path) -> None:
     changes = sync.sync_card_stats(stats_file, dry_run=False)
     assert len(changes) == 5
     updated = json.loads(stats_file.read_text(encoding="utf-8"))
-    assert updated["spells"]["28000011"]["damage_per_wave"] == 272
+    assert updated["spells"]["28000000"]["damage_per_wave"] == 688
+    assert updated["spells"]["28000001"]["damage_per_wave"] == 122  # unchanged
     assert updated["tower_troops"]["159000000"]["damage"] == 114
-    assert updated["troops"]["26000014"]["hp"] == 735
-    assert updated["troops"]["26000025"]["hp"] == 84
-    assert updated["troops"]["26000025"]["shield_hp"] == 245
+    assert updated["tower_troops"]["159000001"]["damage"] == 320
+    assert updated["troops"]["26000014"]["hp"] == 721
+    assert updated["troops"]["26000025"]["hp"] == 81
+    assert updated["troops"]["26000025"]["shield_hp"] == 256
     assert updated["patch_version"].endswith("-auto-sync")
 
 
@@ -115,17 +199,32 @@ def test_sync_anti_vandalism_rejects_spikes_and_non_positive(
     stats_file = tmp_path / "card_stats_lv11.json"
     original = _make_sample_stats(stats_file)
 
-    respx.get(sync.MEDIAWIKI_API_URL).mock(
-        return_value=httpx.Response(
-            200,
-            json=_wiki_response([
-                _page("The Log", "{{SpellStats|damage_lv11 = 9999}}"),  # +3659% vandal spike
-                _page("Tower Princess", "| 11 || 0"),  # zero
-                _page("Musketeer", "| 11 || -500"),  # negative
-                _page("Guards", "| 11 || 81 || 50"),  # -79% shield drop
-            ]),
-        )
-    )
+    _mock_parse_route({
+        "Fireball": _html_table(
+            ["Level", "Area Damage", "Crown Tower Damage"],
+            [["11", "9999", "159"]],  # vandal spike
+        ),
+        "Arrows": _html_table(
+            ["Level", "Area Damage", "Crown Tower Damage"],
+            [["11", "122 x3 (366)", "31 x3 (93)"]],  # unchanged
+        ),
+        "Tower Princess": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+            [["11", "3,052", "0", "0"]],  # zero damage
+        ),
+        "Cannoneer": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage per second"],
+            [["11", "2,616", "399", "181"]],  # unchanged
+        ),
+        "Musketeer": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+            [["11", "-500", "217", "217"]],  # negative HP
+        ),
+        "Guards": _html_table(
+            ["Level", "Hitpoints", "Shield Hitpoints", "Damage", "Damage per second"],
+            [["11", "81", "50", "117", "117"]],  # -79% shield drop
+        ),
+    })
 
     with caplog.at_level("WARNING", logger="sync_card_stats"):
         changes = sync.sync_card_stats(stats_file, dry_run=False)
