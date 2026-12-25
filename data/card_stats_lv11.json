@@ -1,16 +1,16 @@
 {
-  "patch_version": "2026-10-balance-lv16",
+  "patch_version": "2026-12-25-auto-sync",
   "base_level": 11,
   "spells": {
     "28000011": {
       "name": "The Log",
-      "damage_per_wave": 266,
+      "damage_per_wave": 268,
       "waves": 1,
       "ground_only": true
     },
     "28000015": {
       "name": "Barbarian Barrel",
-      "damage_per_wave": 241,
+      "damage_per_wave": 215,
       "waves": 1,
       "ground_only": true
     },
@@ -31,17 +31,17 @@
     },
     "28000000": {
       "name": "Fireball",
-      "damage_per_wave": 689,
+      "damage_per_wave": 688,
       "waves": 1
     },
     "28000009": {
       "name": "Poison",
-      "damage_per_wave": 91,
+      "damage_per_wave": 92,
       "waves": 8
     },
     "28000007": {
       "name": "Lightning",
-      "damage_per_wave": 1056,
+      "damage_per_wave": 1057,
       "waves": 1
     },
     "28000003": {
@@ -51,12 +51,12 @@
     },
     "28000012": {
       "name": "Tornado",
-      "damage_per_wave": 70,
+      "damage_per_wave": 84,
       "waves": 2
     },
     "28000014": {
       "name": "Earthquake",
-      "damage_per_wave": 81,
+      "damage_per_wave": 84,
       "waves": 3,
       "ground_only": true
     }
@@ -68,15 +68,15 @@
     },
     "159000001": {
       "name": "Cannoneer",
-      "damage": 399
+      "damage": 320
     },
     "159000002": {
       "name": "Dagger Duchess",
-      "damage": 112
+      "damage": 107
     },
     "159000004": {
       "name": "Royal Chef",
-      "damage": 91
+      "damage": 109
     }
   },
   "troops": {
@@ -118,25 +118,25 @@
     },
     "26000030": {
       "name": "Ice Spirit",
-      "hp": 230,
+      "hp": 215,
       "shield_hp": 0,
       "tower_sensitive": true
     },
     "26000031": {
       "name": "Fire Spirit",
-      "hp": 230,
+      "hp": 215,
       "shield_hp": 0,
       "tower_sensitive": true
     },
     "26000084": {
       "name": "Electro Spirit",
-      "hp": 230,
+      "hp": 215,
       "shield_hp": 0,
       "tower_sensitive": true
     },
     "28000016": {
       "name": "Heal Spirit",
-      "hp": 230,
+      "hp": 215,
       "shield_hp": 0,
       "tower_sensitive": true
     },
@@ -180,27 +180,27 @@
     },
     "26000013": {
       "name": "Bomber",
-      "hp": 332,
+      "hp": 304,
       "shield_hp": 0
     },
     "26000025": {
       "name": "Guards",
       "hp": 81,
-      "shield_hp": 240
+      "shield_hp": 256
     },
     "26000083": {
       "name": "Mother Witch",
-      "hp": 532,
+      "hp": 529,
       "shield_hp": 0
     },
     "26000062": {
       "name": "Magic Archer",
-      "hp": 532,
+      "hp": 529,
       "shield_hp": 0
     },
     "26000052": {
       "name": "Zappies",
-      "hp": 532,
+      "hp": 529,
       "shield_hp": 0
     },
     "26000057": {
@@ -211,7 +211,7 @@
     },
     "26000008": {
       "name": "Barbarians",
-      "hp": 670,
+      "hp": 716,
       "shield_hp": 0
     },
     "26000023": {
@@ -221,17 +221,17 @@
     },
     "26000042": {
       "name": "Electro Wizard",
-      "hp": 713,
+      "hp": 714,
       "shield_hp": 0
     },
     "26000014": {
       "name": "Musketeer",
-      "hp": 720,
+      "hp": 721,
       "shield_hp": 0
     },
     "26000017": {
       "name": "Wizard",
-      "hp": 720,
+      "hp": 832,
       "shield_hp": 0
     },
     "26000007": {
@@ -246,12 +246,12 @@
     },
     "26000028": {
       "name": "Three Musketeers",
-      "hp": 906,
+      "hp": 883,
       "shield_hp": 0
     },
     "26000048": {
       "name": "Night Witch",
-      "hp": 907,
+      "hp": 906,
       "shield_hp": 0
     },
     "26000045": {
@@ -261,7 +261,7 @@
     },
     "26000033": {
       "name": "Sparky",
-      "hp": 1452,
+      "hp": 1451,
       "shield_hp": 0
     }
   }
