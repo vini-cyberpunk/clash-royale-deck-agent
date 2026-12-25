@@ -300,7 +300,7 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
         assert "gold" not in lower_label
 
     # Wrapping st.pills selector replaces nested st.tabs inside Tab 2.
-    assert len(at.tabs) == 3
+    assert len(at.tabs) == 4
     roi_pills = at.get("pills")
     rarity_pill = next(p for p in roi_pills if "🏆 Overall" in p.options)
     for expected_opt in (
@@ -391,3 +391,32 @@ def test_tab3_starter_prompt_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Provider:" not in assistant_reply
     # Starter buttons disappear once chat_history is non-empty.
     assert not any("Build my best Ladder deck" in btn.label for btn in at.button)
+
+
+def test_tab4_opponent_scout_demo_and_hostile_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    # Click "Scout Demo Opponent" (offline, no CR_API_TOKEN required).
+    _find_button(at, "Scout Demo Opponent").click().run()
+    assert not at.exception
+    joined_md = "\n".join(el.value for el in at.markdown)
+    assert "Royal Rival" in joined_md
+    assert "Your Counter Lineup" in joined_md
+    assert "vs. Opponent" in joined_md
+    assert "cr-card-grid" in joined_md
+
+    # Switch to Duel Counter (4 unique decks, 32 unique cards).
+    fmt_radio = next(r for r in at.radio if r.label == "Counter Format")
+    fmt_radio.set_value("duel").run()
+    assert not at.exception
+    duel_md = "\n".join(el.value for el in at.markdown)
+    assert "Unique Cards: 32/32" in duel_md
+
+    # Hostile garbage opponent #TAG inputs must never crash AppTest.
+    opp_input = next(t for t in at.text_input if t.label == "Opponent #TAG")
+    for bad_tag in ("", "   ", "###", "!@#$%^&*()", "<script>alert(1)</script>", "A" * 120):
+        opp_input.set_value(bad_tag)
+        _find_button(at, "Scout & Counter").click().run()
+        assert not at.exception
