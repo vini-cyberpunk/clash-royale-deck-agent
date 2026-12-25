@@ -2,7 +2,7 @@ name: Refresh Meta Artifacts
 
 on:
   schedule:
-    - cron: "0 4 * * 0"
+    - cron: "0 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -38,11 +38,20 @@ jobs:
         if: steps.check_token.outputs.configured == 'true'
         run: uv pip install -e ".[dev,ml]"
 
-      - name: Run quality-gated meta & ML refresh
+      - name: Restore rolling 14-day match cache
+        if: steps.check_token.outputs.configured == 'true'
+        uses: actions/cache@v4
+        with:
+          path: data/raw/matches.parquet
+          key: cr-matches-${{ github.run_id }}
+          restore-keys: |
+            cr-matches-
+
+      - name: Run quality-gated rolling 14-day meta & ML refresh
         if: steps.check_token.outputs.configured == 'true'
         env:
           CR_API_TOKEN: ${{ secrets.CR_API_TOKEN }}
-        run: uv run --no-sync python scripts/refresh_artifacts.py
+        run: uv run --no-sync python scripts/refresh_artifacts.py --rolling-days 14
 
       - name: Verify ML & optimizer tests
         if: steps.check_token.outputs.configured == 'true'

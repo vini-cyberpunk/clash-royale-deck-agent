@@ -48,6 +48,7 @@ DEFAULT_MATCHES_PATH: Final[Path] = Path("data/raw/matches.parquet")
 DEFAULT_META_PATH: Final[Path] = Path("data/meta_decks.parquet")
 DEFAULT_MODELS_DIR: Final[Path] = Path("models")
 DEFAULT_ARTIFACTS_DIR: Final[Path] = Path("artifacts")
+DEFAULT_ROLLING_DAYS: Final[int] = 14
 
 MIN_META_DECKS: Final[int] = 150
 MIN_MATCHUP_AUROC: Final[float] = 0.54
@@ -181,11 +182,43 @@ def _promote_artifacts(
     meta_tmp.replace(meta_dst)
 
 
+def merge_rolling_matches(
+    existing_df: pd.DataFrame,
+    new_df: pd.DataFrame,
+    *,
+    rolling_days: int = DEFAULT_ROLLING_DAYS,
+    now_utc: datetime | None = None,
+) -> pd.DataFrame:
+    """Merge old & new match rows, deduplicate by key, and prune older than ``rolling_days``."""
+    frames = [df for df in (existing_df, new_df) if not df.empty]
+    if not frames:
+        return pd.DataFrame()
+    combined = pd.concat(frames, ignore_index=True)
+
+    dedup_col = (
+        "match_key"
+        if "match_key" in combined.columns
+        else ("match_id" if "match_id" in combined.columns else None)
+    )
+    if dedup_col is not None:
+        combined = combined.drop_duplicates(subset=[dedup_col], keep="last")
+
+    if rolling_days > 0 and "battle_time_sec" in combined.columns:
+        anchor = now_utc or datetime.now(UTC)
+        cutoff_sec = int(anchor.timestamp()) - rolling_days * 86400
+        combined = combined[combined["battle_time_sec"].astype("int64") >= cutoff_sec]
+
+    if "battle_time_sec" in combined.columns:
+        combined = combined.sort_values("battle_time_sec")
+    return combined.reset_index(drop=True)
+
+
 def refresh_artifacts(
     *,
     seed_limit: int = 250,
     max_players: int = 2000,
     concurrency: int = 8,
+    rolling_days: int = DEFAULT_ROLLING_DAYS,
     matches_output: Path = DEFAULT_MATCHES_PATH,
     meta_output: Path = DEFAULT_META_PATH,
     models_dir: Path = DEFAULT_MODELS_DIR,
@@ -196,8 +229,9 @@ def refresh_artifacts(
     train_fn: Callable[..., dict[str, Any]] | None = None,
     load_meta_fn: Callable[[Path], list[MetaDeck]] | None = None,
     refreshed_at_utc: str | None = None,
+    now_utc: datetime | None = None,
 ) -> RefreshResult:
-    """Run crawl -> corpus -> train -> quality-gate -> atomic promote to ``artifacts/``."""
+    """Run crawl -> rolling merge -> corpus -> train -> gate -> atomic promote."""
     active_crawl = crawl_fn or (
         lambda **kwargs: asyncio.run(crawl_matches(**kwargs))
     )
@@ -205,12 +239,27 @@ def refresh_artifacts(
     active_train = train_fn or train_and_evaluate
     active_load_meta = load_meta_fn or load_meta_decks_parquet
 
-    matches_df = active_crawl(
+    existing_df = (
+        pd.read_parquet(matches_output)
+        if rolling_days > 0 and matches_output.exists()
+        else pd.DataFrame()
+    )
+    new_matches_df = active_crawl(
         output_path=matches_output,
         seed_limit=seed_limit,
         max_players=max_players,
         concurrency=concurrency,
     )
+    matches_df = merge_rolling_matches(
+        existing_df,
+        new_matches_df,
+        rolling_days=rolling_days,
+        now_utc=now_utc,
+    )
+    if not matches_df.empty:
+        matches_output.parent.mkdir(parents=True, exist_ok=True)
+        matches_df.to_parquet(matches_output, index=False)
+
     corpus_df = active_build(matches_df)
     meta_output.parent.mkdir(parents=True, exist_ok=True)
     corpus_df.to_parquet(meta_output, index=False)
@@ -256,6 +305,14 @@ def main(
         int,
         typer.Option("--concurrency", min=1, help="Concurrent battlelog requests."),
     ] = 8,
+    rolling_days: Annotated[
+        int,
+        typer.Option(
+            "--rolling-days",
+            min=1,
+            help="Rolling window in days for merging & pruning cached matches.",
+        ),
+    ] = DEFAULT_ROLLING_DAYS,
     matches_output: Annotated[
         Path,
         typer.Option("--matches-output", help="Path for raw matches Parquet."),
@@ -278,6 +335,7 @@ def main(
         seed_limit=seed_limit,
         max_players=max_players,
         concurrency=concurrency,
+        rolling_days=rolling_days,
         matches_output=matches_output,
         meta_output=meta_output,
         models_dir=models_dir,
