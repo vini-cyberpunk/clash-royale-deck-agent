@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -178,6 +179,18 @@ _DARK_ROYAL_CSS = """
     margin: 0.25rem 0 0 0;
     font-size: 0.88rem;
     color: #cbd5e1;
+}
+.cr-freshness-pill {
+    display: inline-block;
+    margin-top: 0.5rem;
+    padding: 0.18rem 0.6rem;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.38);
+    color: #a7f3d0;
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
 }
 .cr-kpi-strip {
     display: flex;
@@ -869,6 +882,21 @@ def _render_recovery_hint(
         )
 
 
+def _load_meta_freshness_label(artifacts_dir: Path = _ARTIFACTS_DIR) -> str | None:
+    meta_path = artifacts_dir / "metadata.json"
+    if not meta_path.exists():
+        return None
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        deck_count = int(payload["meta_deck_count"])
+        raw_ts = str(payload["refreshed_at_utc"])
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        updated_str = f"{dt.strftime('%b')} {dt.day}"
+        return f"Live Meta · {deck_count} decks · Updated {updated_str}"
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _render_deck_audit_expander(
     deck: DeckScoreBreakdown,
     matchup_report: MatchupReport | None,
@@ -911,11 +939,13 @@ def _render_deck_audit_expander(
         st.markdown("**⚔️ Meta Matchups**")
         if matchup_report is not None and matchup_report.archetype_matchups:
             best_str = ", ".join(
-                f"`{m.archetype.value}` ({m.win_probability:.0%})"
+                f"`{m.archetype.value.replace('_', ' ').title()}` "
+                f"{m.win_probability:.0%} (n={m.sample_decks})"
                 for m in matchup_report.best_matchups
             )
             worst_str = ", ".join(
-                f"`{m.archetype.value}` ({m.win_probability:.0%})"
+                f"`{m.archetype.value.replace('_', ' ').title()}` "
+                f"{m.win_probability:.0%} (n={m.sample_decks})"
                 for m in matchup_report.hardest_counters
             )
             st.markdown(f"Best: {best_str}")
@@ -1152,6 +1182,12 @@ def main() -> None:
         st.toast("Refreshing live player data...", icon="🔄")
 
     scorer = _load_scorer()
+    freshness_label = _load_meta_freshness_label()
+    freshness_html = (
+        f'<span class="cr-freshness-pill">{html.escape(freshness_label)}</span>'
+        if freshness_label
+        else ""
+    )
 
     st.markdown(
         '<div class="cr-hero">'
@@ -1159,7 +1195,9 @@ def main() -> None:
         '<p class="cr-hero-sub">'
         "Ladder (1 deck) · Seasonal Arena (2 decks) · War / Crown Series (4 decks) · "
         "real Evo/Hero import slots"
-        "</p></div>",
+        "</p>"
+        f"{freshness_html}"
+        "</div>",
         unsafe_allow_html=True,
     )
 

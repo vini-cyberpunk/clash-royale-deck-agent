@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Quality-gated weekly meta corpus & LightGBM artifact refresh pipeline.
+
+Orchestrates:
+  1. ``collect_matches`` -> deduplicated competitive matches Parquet.
+  2. ``build_meta_corpus`` -> ``data/meta_decks.parquet``.
+  3. ``train_baseline`` -> ``models/synergy_lgbm.joblib`` + ``models/validity_gate.joblib``
+     + error analysis report.
+
+Enforces strict fail-closed quality gates BEFORE modifying ``artifacts/``:
+  - ``meta_deck_count >= 150``
+  - ``equal_level.auroc >= 0.54``
+  - ``equal_level.ece <= 0.03``
+  - ``anti_bullshit.auroc >= 0.95``
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import shutil
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Final
+
+import pandas as pd
+import typer
+
+SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from build_meta_corpus import build_meta_corpus, load_meta_decks_parquet  # noqa: E402
+from collect_matches import crawl_matches  # noqa: E402
+from cr_agent.scoring.evaluator import MetaDeck  # noqa: E402
+from train_baseline import train_and_evaluate  # noqa: E402
+
+app = typer.Typer(
+    add_completion=False,
+    help="Refresh live meta corpus and LightGBM artifacts behind strict quality gates.",
+)
+
+DEFAULT_MATCHES_PATH: Final[Path] = Path("data/raw/matches.parquet")
+DEFAULT_META_PATH: Final[Path] = Path("data/meta_decks.parquet")
+DEFAULT_MODELS_DIR: Final[Path] = Path("models")
+DEFAULT_ARTIFACTS_DIR: Final[Path] = Path("artifacts")
+
+MIN_META_DECKS: Final[int] = 150
+MIN_MATCHUP_AUROC: Final[float] = 0.54
+MAX_MATCHUP_ECE: Final[float] = 0.03
+MIN_ANTI_BULLSHIT_AUROC: Final[float] = 0.95
+
+REQUIRED_ARTIFACT_FILES: Final[tuple[str, ...]] = (
+    "meta_decks.parquet",
+    "synergy_lgbm.joblib",
+    "validity_gate.joblib",
+)
+
+
+@dataclass(frozen=True)
+class QualityGateThresholds:
+    """Fail-closed thresholds required before promoting refreshed artifacts."""
+
+    min_meta_decks: int = MIN_META_DECKS
+    min_matchup_auroc: float = MIN_MATCHUP_AUROC
+    max_matchup_ece: float = MAX_MATCHUP_ECE
+    min_anti_bullshit_auroc: float = MIN_ANTI_BULLSHIT_AUROC
+
+
+@dataclass(frozen=True)
+class RefreshResult:
+    """Outcome summary returned by :func:`refresh_artifacts`."""
+
+    promoted: bool
+    gate_failures: tuple[str, ...]
+    metadata: dict[str, Any] | None = None
+
+
+def _as_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def evaluate_quality_gates(
+    meta_deck_count: int,
+    report: dict[str, Any],
+    *,
+    thresholds: QualityGateThresholds | None = None,
+) -> list[str]:
+    """Return a list of quality-gate failure messages (empty when all gates pass)."""
+    cfg = thresholds or QualityGateThresholds()
+    failures: list[str] = []
+
+    if meta_deck_count < cfg.min_meta_decks:
+        failures.append(
+            f"meta_deck_count={meta_deck_count} < {cfg.min_meta_decks}"
+        )
+
+    eq_metrics = report.get("model_a_equal_val") or {}
+    matchup_auroc = _as_finite_float(eq_metrics.get("auroc"))
+    if matchup_auroc is None or matchup_auroc < cfg.min_matchup_auroc:
+        failures.append(
+            f"equal_level.auroc={matchup_auroc} < {cfg.min_matchup_auroc}"
+        )
+
+    matchup_ece = _as_finite_float(eq_metrics.get("ece"))
+    if matchup_ece is None or matchup_ece > cfg.max_matchup_ece:
+        failures.append(
+            f"equal_level.ece={matchup_ece} > {cfg.max_matchup_ece}"
+        )
+
+    ab_metrics = report.get("anti_bullshit") or {}
+    ab_auroc = _as_finite_float(ab_metrics.get("auroc"))
+    if ab_auroc is None or ab_auroc < cfg.min_anti_bullshit_auroc:
+        failures.append(
+            f"anti_bullshit.auroc={ab_auroc} < {cfg.min_anti_bullshit_auroc}"
+        )
+
+    return failures
+
+
+def build_artifact_metadata(
+    matches_df: pd.DataFrame,
+    meta_deck_count: int,
+    report: dict[str, Any],
+    *,
+    refreshed_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Construct the ``artifacts/metadata.json`` payload."""
+    eq_metrics = report.get("model_a_equal_val") or {}
+    ab_metrics = report.get("anti_bullshit") or {}
+    equal_level_matches = (
+        int((matches_df["pool"] == "equal_level").sum())
+        if "pool" in matches_df.columns
+        else len(matches_df)
+    )
+    timestamp = refreshed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return {
+        "refreshed_at_utc": timestamp,
+        "total_matches": len(matches_df),
+        "equal_level_matches": equal_level_matches,
+        "meta_deck_count": int(meta_deck_count),
+        "matchup_auroc": round(float(eq_metrics["auroc"]), 6),
+        "ece": round(float(eq_metrics["ece"]), 6),
+        "anti_bullshit_auroc": round(float(ab_metrics["auroc"]), 6),
+    }
+
+
+def _promote_artifacts(
+    *,
+    meta_output: Path,
+    models_dir: Path,
+    artifacts_dir: Path,
+    metadata: dict[str, Any],
+) -> None:
+    sources = {
+        "meta_decks.parquet": meta_output,
+        "synergy_lgbm.joblib": models_dir / "synergy_lgbm.joblib",
+        "validity_gate.joblib": models_dir / "validity_gate.joblib",
+    }
+    missing = [name for name, src in sources.items() if not src.exists()]
+    if missing:
+        raise FileNotFoundError(f"Missing expected artifact(s) for promotion: {missing}")
+
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    for name, src in sources.items():
+        dst = artifacts_dir / name
+        tmp = artifacts_dir / f".{name}.tmp"
+        shutil.copy2(src, tmp)
+        tmp.replace(dst)
+
+    meta_dst = artifacts_dir / "metadata.json"
+    meta_tmp = artifacts_dir / ".metadata.json.tmp"
+    meta_tmp.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    meta_tmp.replace(meta_dst)
+
+
+def refresh_artifacts(
+    *,
+    seed_limit: int = 250,
+    max_players: int = 2000,
+    concurrency: int = 8,
+    matches_output: Path = DEFAULT_MATCHES_PATH,
+    meta_output: Path = DEFAULT_META_PATH,
+    models_dir: Path = DEFAULT_MODELS_DIR,
+    artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR,
+    thresholds: QualityGateThresholds | None = None,
+    crawl_fn: Callable[..., pd.DataFrame] | None = None,
+    build_corpus_fn: Callable[..., pd.DataFrame] | None = None,
+    train_fn: Callable[..., dict[str, Any]] | None = None,
+    load_meta_fn: Callable[[Path], list[MetaDeck]] | None = None,
+    refreshed_at_utc: str | None = None,
+) -> RefreshResult:
+    """Run crawl -> corpus -> train -> quality-gate -> atomic promote to ``artifacts/``."""
+    active_crawl = crawl_fn or (
+        lambda **kwargs: asyncio.run(crawl_matches(**kwargs))
+    )
+    active_build = build_corpus_fn or build_meta_corpus
+    active_train = train_fn or train_and_evaluate
+    active_load_meta = load_meta_fn or load_meta_decks_parquet
+
+    matches_df = active_crawl(
+        output_path=matches_output,
+        seed_limit=seed_limit,
+        max_players=max_players,
+        concurrency=concurrency,
+    )
+    corpus_df = active_build(matches_df)
+    meta_output.parent.mkdir(parents=True, exist_ok=True)
+    corpus_df.to_parquet(meta_output, index=False)
+
+    meta_decks = active_load_meta(meta_output)
+    report = active_train(matches_df, meta_decks, models_dir=models_dir)
+
+    meta_deck_count = len(corpus_df)
+    failures = evaluate_quality_gates(
+        meta_deck_count,
+        report,
+        thresholds=thresholds,
+    )
+    if failures:
+        return RefreshResult(promoted=False, gate_failures=tuple(failures), metadata=None)
+
+    metadata = build_artifact_metadata(
+        matches_df,
+        meta_deck_count,
+        report,
+        refreshed_at_utc=refreshed_at_utc,
+    )
+    _promote_artifacts(
+        meta_output=meta_output,
+        models_dir=models_dir,
+        artifacts_dir=artifacts_dir,
+        metadata=metadata,
+    )
+    return RefreshResult(promoted=True, gate_failures=(), metadata=metadata)
+
+
+@app.command()
+def main(
+    seed_limit: Annotated[
+        int,
+        typer.Option("--seed-limit", min=1, help="Leaderboard seed players to crawl."),
+    ] = 250,
+    max_players: Annotated[
+        int,
+        typer.Option("--max-players", min=1, help="Maximum players to crawl."),
+    ] = 2000,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, help="Concurrent battlelog requests."),
+    ] = 8,
+    matches_output: Annotated[
+        Path,
+        typer.Option("--matches-output", help="Path for raw matches Parquet."),
+    ] = DEFAULT_MATCHES_PATH,
+    meta_output: Annotated[
+        Path,
+        typer.Option("--meta-output", help="Path for meta_decks.parquet."),
+    ] = DEFAULT_META_PATH,
+    models_dir: Annotated[
+        Path,
+        typer.Option("--models-dir", help="Staging directory for trained joblib models."),
+    ] = DEFAULT_MODELS_DIR,
+    artifacts_dir: Annotated[
+        Path,
+        typer.Option("--artifacts-dir", help="Target directory for promoted artifacts."),
+    ] = DEFAULT_ARTIFACTS_DIR,
+) -> None:
+    """Run quality-gated weekly meta & LightGBM artifact refresh."""
+    result = refresh_artifacts(
+        seed_limit=seed_limit,
+        max_players=max_players,
+        concurrency=concurrency,
+        matches_output=matches_output,
+        meta_output=meta_output,
+        models_dir=models_dir,
+        artifacts_dir=artifacts_dir,
+    )
+    if not result.promoted:
+        typer.echo("Quality gates FAILED — artifacts/ was NOT modified:", err=True)
+        for reason in result.gate_failures:
+            typer.echo(f"  - {reason}", err=True)
+        raise typer.Exit(code=1)
+
+    meta = result.metadata or {}
+    typer.echo(
+        f"Quality gates PASSED — promoted artifacts to {artifacts_dir}/ "
+        f"(decks={meta.get('meta_deck_count')}, "
+        f"matches={meta.get('total_matches')}, "
+        f"auroc={meta.get('matchup_auroc')}, "
+        f"ece={meta.get('ece')}, "
+        f"anti_bullshit={meta.get('anti_bullshit_auroc')})."
+    )
+
+
+if __name__ == "__main__":
+    app()

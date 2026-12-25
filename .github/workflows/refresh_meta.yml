@@ -1,0 +1,89 @@
+name: Refresh Meta Artifacts
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh-meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check CR_API_TOKEN secret
+        id: check_token
+        env:
+          CR_API_TOKEN: ${{ secrets.CR_API_TOKEN }}
+        run: |
+          if [ -z "$CR_API_TOKEN" ]; then
+            echo "::notice::CR_API_TOKEN secret is not configured; skipping weekly meta refresh."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check_token.outputs.configured == 'true'
+
+      - uses: astral-sh/setup-uv@v5
+        if: steps.check_token.outputs.configured == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        if: steps.check_token.outputs.configured == 'true'
+        run: uv pip install -e ".[dev,ml]"
+
+      - name: Run quality-gated meta & ML refresh
+        if: steps.check_token.outputs.configured == 'true'
+        env:
+          CR_API_TOKEN: ${{ secrets.CR_API_TOKEN }}
+        run: uv run --no-sync python scripts/refresh_artifacts.py
+
+      - name: Verify ML & optimizer tests
+        if: steps.check_token.outputs.configured == 'true'
+        run: uv run --no-sync pytest tests/test_ml_baseline.py tests/test_validity_gate.py tests/test_optimizer.py
+
+      - name: Build PR body from artifacts/metadata.json
+        if: steps.check_token.outputs.configured == 'true'
+        id: meta_summary
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          meta = json.loads(Path("artifacts/metadata.json").read_text(encoding="utf-8"))
+          lines = [
+              "Automated weekly meta corpus & LightGBM refresh (`scripts/refresh_artifacts.py`).",
+              "",
+              "| Metric | Value |",
+              "| --- | --- |",
+              f"| Refreshed (UTC) | `{meta['refreshed_at_utc']}` |",
+              f"| Total matches | `{meta['total_matches']}` |",
+              f"| Equal-level matches | `{meta['equal_level_matches']}` |",
+              f"| Meta decks | `{meta['meta_deck_count']}` |",
+              f"| Matchup AUROC | `{meta['matchup_auroc']}` |",
+              f"| ECE | `{meta['ece']}` |",
+              f"| Anti-Bullshit AUROC | `{meta['anti_bullshit_auroc']}` |",
+              "",
+              "All quality gates and verification tests passed. Please review before merging into `main` (CD promotes green `main` to `production`).",
+          ]
+          body = "\n".join(lines) + "\n"
+          with open("/tmp/refresh_pr_body.md", "w", encoding="utf-8") as fh:
+              fh.write(body)
+          PY
+
+      - name: Open Pull Request with refreshed artifacts
+        if: steps.check_token.outputs.configured == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          add-paths: artifacts/
+          commit-message: "chore(ml): refresh weekly meta corpus and LightGBM artifacts"
+          title: "chore(ml): weekly meta & ML artifact refresh"
+          branch: chore/refresh-meta-artifacts
+          base: main
+          delete-branch: true
+          body-path: /tmp/refresh_pr_body.md

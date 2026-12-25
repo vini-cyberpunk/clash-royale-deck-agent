@@ -60,6 +60,9 @@ def test_compute_archetype_matchups_and_lineup_coverage() -> None:
     assert report.hardest_counters[0].win_probability <= report.hardest_counters[1].win_probability
     assert report.best_matchups[0].win_probability >= 0.58
     assert report.hardest_counters[0].win_probability <= 0.45
+    for m in report.archetype_matchups:
+        assert m.sample_decks == m.sample_count
+        assert m.sample_decks >= 1
 
     # Single-deck lineup never emits a lineup warning.
     assert analyze_lineup_coverage([report]) == []

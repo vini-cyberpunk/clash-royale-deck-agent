@@ -24,6 +24,11 @@ class ArchetypeMatchup(BaseModel):
     sample_count: int = Field(ge=1)
     representative_deck_name: str
 
+    @property
+    def sample_decks(self) -> int:
+        """Number of representative meta decks backing this archetype probability."""
+        return self.sample_count
+
 
 class MatchupReport(BaseModel):
     """Per-archetype matchup spread with best matchups and hardest counters."""
