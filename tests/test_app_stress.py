@@ -85,7 +85,12 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     joined_md = "\n".join(el.value for el in at.markdown)
     joined_captions = "\n".join(el.value for el in at.caption)
     assert "cr-card-grid" in joined_md
-    assert "Q_set" in joined_md or "Best Q_set" in joined_md
+    assert "Lineup Score" in joined_md
+    assert "Q_set" not in joined_md
+    assert "Meta corpus" not in {s.label for s in at.selectbox}
+    assert not any("Scorer:" in cap for cap in joined_captions)
+    assert "tap your profile name" in joined_captions
+    assert "Your player tag is kept anonymous." in joined_captions
     # Demo player has trophies=14000 / kingTowerLevel=16 -> auto-defaults to high_ladder.
     assert at.session_state["selected_mode"] == "high_ladder"
     assert at.session_state["expand_variants"] is False
@@ -118,7 +123,7 @@ def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyP
     assert not at.exception
     ladder_md = "\n".join(el.value for el in at.markdown)
     assert "#1 Powerhouse" in ladder_md
-    assert "Best Q" in ladder_md
+    assert "Deck Score" in ladder_md
     assert any("Interactions, Synergies & Matchups" in ex.label for ex in at.expander)
 
     # Switch to Seasonal Arena (2 decks together, 16 unique cards).
@@ -250,10 +255,9 @@ def test_feedback_missing_rating_long_comment_webhook_500_and_double_submit(
     at.run()
     assert not at.exception
 
-    # Missing rating -> warning, no crash.
-    _find_button(at, "Submit Feedback").click().run()
-    assert not at.exception
-    assert any("Pick a quick rating" in w.value for w in at.warning)
+    # Missing rating -> Submit Feedback button is disabled.
+    submit_btn = _find_button(at, "Submit Feedback")
+    assert submit_btn.disabled is True
 
     # Set webhook to failing URL + 500-char comment + rapid double submit.
     monkeypatch.setenv("FEEDBACK_WEBHOOK_URL", "https://example.invalid/hook")
@@ -261,17 +265,23 @@ def test_feedback_missing_rating_long_comment_webhook_500_and_double_submit(
         mock_router.post("https://example.invalid/hook").mock(
             return_value=httpx.Response(500, text="boom")
         )
-        at.session_state["fb_rating_0"] = "Solid"
+        rating_pill = next(p for p in at.get("pills") if p.label == "Rating")
+        rating_pill.set_value("Solid").run()
         comment_input = next(t for t in at.text_input if "note" in t.label.lower())
         comment_input.set_value("X" * 500)
         _find_button(at, "Submit Feedback").click().run()
         assert not at.exception
         assert any("Webhook delivery failed" in w.value for w in at.warning)
+        assert at.session_state["fb_nonce"] == 1
+        assert _find_button(at, "Submit Feedback").disabled is True
 
-        # Rapid second submit with no webhook failure.
+        # Rapid second submit with no webhook failure after picking rating again.
         monkeypatch.delenv("FEEDBACK_WEBHOOK_URL", raising=False)
+        rating_pill = next(p for p in at.get("pills") if p.label == "Rating")
+        rating_pill.set_value("Decent").run()
         _find_button(at, "Submit Feedback").click().run()
         assert not at.exception
+        assert at.session_state["fb_nonce"] == 2
 
 
 def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -289,8 +299,11 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
         assert "wild card" not in lower_label
         assert "gold" not in lower_label
 
-    tab_labels = {tab.label for tab in at.tabs}
-    for expected_tab in (
+    # Wrapping st.pills selector replaces nested st.tabs inside Tab 2.
+    assert len(at.tabs) == 3
+    roi_pills = at.get("pills")
+    rarity_pill = next(p for p in roi_pills if "🏆 Overall" in p.options)
+    for expected_opt in (
         "🏆 Overall",
         "⚪ Common",
         "🟠 Rare",
@@ -299,11 +312,51 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
         "👑 Champion",
         "✨ Evos & Heroes",
     ):
-        assert expected_tab in tab_labels
+        assert expected_opt in rarity_pill.options
 
     joined_md = "\n".join(el.value for el in at.markdown)
     assert "cr-roi-card" in joined_md
+    assert "Score Boost" in joined_md
     assert "Used in" in joined_md
     assert "Gold" in joined_md
-    assert "Next Evolutions to Unlock" in joined_md
-    assert "Next Heroes to Unlock" in joined_md
+
+    rarity_pill.set_value("⚪ Common").run()
+    assert not at.exception
+    common_md = "\n".join(el.value for el in at.markdown)
+    assert "cr-roi-card common" in common_md
+
+    rarity_pill = next(p for p in at.get("pills") if "🏆 Overall" in p.options)
+    rarity_pill.set_value("✨ Evos & Heroes").run()
+    assert not at.exception
+    forms_md = "\n".join(el.value for el in at.markdown)
+    assert "Next Evolutions to Unlock" in forms_md
+    assert "Next Heroes to Unlock" in forms_md
+
+    # Changing Personalization invalidates roadmap_key (cache misses until recomputed).
+    pers_sel = next(s for s in at.selectbox if s.label == "Personalization")
+    pers_sel.set_value(1.0).run()
+    assert not at.exception
+    assert any(
+        "Compute Upgrade Roadmap (Top 5)" in info.value for info in at.info
+    )
+
+
+def test_tab3_starter_prompt_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = _make_app(monkeypatch)
+    at.run()
+    assert not at.exception
+
+    for starter in (
+        "Ban Mega Knight & Elixir Golem",
+        "Build my best Ladder deck",
+        "Which card should I upgrade first?",
+    ):
+        _find_button(at, starter)
+
+    _find_button(at, "Build my best Ladder deck").click().run()
+    assert not at.exception
+    assert len(at.session_state["chat_history"]) == 2
+    assistant_reply = at.session_state["chat_history"][1][1]
+    assert "Provider:" not in assistant_reply
+    # Starter buttons disappear once chat_history is non-empty.
+    assert not any("Build my best Ladder deck" in btn.label for btn in at.button)
