@@ -31,6 +31,15 @@ class SpellBaseStats(BaseModel):
     ground_only: bool = False
 
 
+class TowerTroopBaseStats(BaseModel):
+    """Tournament Standard (Level 11) per-shot damage profile for a Tower Troop."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    damage: int = Field(gt=0)
+
+
 class TroopBaseStats(BaseModel):
     """Tournament Standard (Level 11) survivability profile for a troop card."""
 
@@ -40,6 +49,7 @@ class TroopBaseStats(BaseModel):
     hp: int = Field(gt=0)
     shield_hp: int = Field(default=0, ge=0)
     flying: bool = False
+    tower_sensitive: bool = False
 
 
 class CardStatsTable(BaseModel):
@@ -50,6 +60,7 @@ class CardStatsTable(BaseModel):
     patch_version: str
     base_level: int = LEVEL_SCALE_BASE
     spells: dict[int, SpellBaseStats]
+    tower_troops: dict[int, TowerTroopBaseStats] = Field(default_factory=dict)
     troops: dict[int, TroopBaseStats]
 
 
@@ -127,6 +138,42 @@ def spell_kills_troop(
             if hp <= 0:
                 return True
     return hp <= 0
+
+
+def tower_hits_to_kill(
+    tower_id: int,
+    tower_lv: int,
+    troop_id: int,
+    troop_lv: int,
+    *,
+    stats: CardStatsTable | None = None,
+) -> int:
+    """Return number of shots a Tower Troop needs to kill a troop (shield-aware).
+
+    Returns ``0`` if either ``tower_id`` or ``troop_id`` is not in the stats table.
+    """
+    table = stats or load_card_stats()
+    tower = table.tower_troops.get(tower_id)
+    troop = table.troops.get(troop_id)
+    if tower is None or troop is None:
+        return 0
+
+    dmg = scale_stat(tower.damage, tower_lv)
+    hp = scale_stat(troop.hp, troop_lv)
+    shield = scale_stat(troop.shield_hp, troop_lv) if troop.shield_hp > 0 else 0
+
+    shots = 0
+    while hp > 0:
+        shots += 1
+        if shield > 0:
+            shield = max(0, shield - dmg)
+        else:
+            hp -= dmg
+    return shots
+
+
+def _format_shots(count: int) -> str:
+    return "1 shot" if count == 1 else f"{count} shots"
 
 
 def _format_spell_damage(spell: SpellBaseStats, level: int) -> str:
@@ -212,6 +259,89 @@ def analyze_deck_breakpoints(
                     )
                 )
 
+            if troop.tower_sensitive:
+                tower_flips_by_ratio: dict[tuple[int, int], list[TowerTroopBaseStats]] = {}
+                for tower_id, tower in table.tower_troops.items():
+                    hits_equal = tower_hits_to_kill(
+                        tower_id, target_int, card_id, target_int, stats=table
+                    )
+                    hits_under = tower_hits_to_kill(
+                        tower_id, target_int, card_id, player_lvl, stats=table
+                    )
+                    if 0 < hits_under < hits_equal:
+                        tower_flips_by_ratio.setdefault((hits_under, hits_equal), []).append(tower)
+
+                if tower_flips_by_ratio:
+                    troop_hp_str = _format_troop_hp(troop, player_lvl)
+                    clauses = [
+                        (
+                            f"dies in {_format_shots(hits_under)} to Lv{target_int} "
+                            + " / ".join(
+                                f"{t.name} ({scale_stat(t.damage, target_int)} dmg)"
+                                for t in towers
+                            )
+                            + f" instead of {hits_equal}"
+                        )
+                        for (hits_under, hits_equal), towers in tower_flips_by_ratio.items()
+                    ]
+                    suffix = " — fails to connect!" if "Spirit" in card_name else ""
+                    alerts.append(
+                        BreakpointAlert(
+                            card_id=card_id,
+                            card_name=card_name,
+                            player_level=player_lvl,
+                            target_level=target_int,
+                            severity="critical",
+                            summary=(
+                                f"{card_name} Lv{player_lvl} ({troop_hp_str}) "
+                                + "; ".join(clauses)
+                                + suffix
+                            ),
+                            penalty=penalty,
+                        )
+                    )
+
+        tower_troop = table.tower_troops.get(card_id)
+        if tower_troop is not None:
+            troop_flips_by_ratio: dict[tuple[int, int], list[TroopBaseStats]] = {}
+            for troop_id, target_troop in table.troops.items():
+                if not target_troop.tower_sensitive:
+                    continue
+                hits_equal = tower_hits_to_kill(
+                    card_id, target_int, troop_id, target_int, stats=table
+                )
+                hits_under = tower_hits_to_kill(
+                    card_id, player_lvl, troop_id, target_int, stats=table
+                )
+                if hits_under > hits_equal > 0:
+                    troop_flips_by_ratio.setdefault((hits_under, hits_equal), []).append(
+                        target_troop
+                    )
+
+            if troop_flips_by_ratio:
+                tower_dmg = scale_stat(tower_troop.damage, player_lvl)
+                clauses = [
+                    (
+                        f"takes {_format_shots(hits_under)} instead of {hits_equal} to kill "
+                        f"Lv{target_int} {_format_target_group(troops, target_int)}"
+                    )
+                    for (hits_under, hits_equal), troops in troop_flips_by_ratio.items()
+                ]
+                alerts.append(
+                    BreakpointAlert(
+                        card_id=card_id,
+                        card_name=tower_troop.name,
+                        player_level=player_lvl,
+                        target_level=target_int,
+                        severity="critical",
+                        summary=(
+                            f"{tower_troop.name} Lv{player_lvl} ({tower_dmg} dmg) "
+                            + "; ".join(clauses)
+                        ),
+                        penalty=penalty,
+                    )
+                )
+
         spell = table.spells.get(card_id)
         if spell is not None:
             flipped_troops = [
@@ -256,9 +386,11 @@ __all__ = [
     "BreakpointReport",
     "CardStatsTable",
     "SpellBaseStats",
+    "TowerTroopBaseStats",
     "TroopBaseStats",
     "analyze_deck_breakpoints",
     "load_card_stats",
     "scale_stat",
     "spell_kills_troop",
+    "tower_hits_to_kill",
 ]

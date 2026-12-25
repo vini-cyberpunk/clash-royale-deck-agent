@@ -33,11 +33,13 @@ from cr_agent.domain.interactions import (
     BreakpointReport,
     CardStatsTable,
     SpellBaseStats,
+    TowerTroopBaseStats,
     TroopBaseStats,
     analyze_deck_breakpoints,
     load_card_stats,
     scale_stat,
     spell_kills_troop,
+    tower_hits_to_kill,
 )
 from cr_agent.domain.modes import (
     ALLOWED_COMPETITIVE_TYPES,
@@ -81,6 +83,7 @@ __all__ = [
     "MatchPool",
     "SpellBaseStats",
     "SynergyReport",
+    "TowerTroopBaseStats",
     "TroopBaseStats",
     "UpgradeCost",
     "analyze_deck_breakpoints",
@@ -96,4 +99,5 @@ __all__ = [
     "load_card_stats",
     "scale_stat",
     "spell_kills_troop",
+    "tower_hits_to_kill",
 ]

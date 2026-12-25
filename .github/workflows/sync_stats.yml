@@ -1,0 +1,46 @@
+name: Sync Card Stats
+
+on:
+  schedule:
+    - cron: "0 6 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-stats:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv pip install -e ".[dev]"
+
+      - name: Sync Level-11 card stats from Fandom MediaWiki
+        id: sync
+        run: |
+          uv run --no-sync python scripts/sync_card_stats.py | tee sync_diff.txt
+
+      - name: Run interaction breakpoint tests
+        run: uv run --no-sync pytest tests/test_interactions.py
+
+      - name: Open Pull Request if stats changed
+        uses: peter-evans/create-pull-request@v6
+        with:
+          commit-message: "chore(data): sync Level-11 card stats from MediaWiki"
+          title: "chore(data): auto-sync Level-11 card stats"
+          branch: chore/sync-card-stats
+          base: main
+          delete-branch: true
+          body: |
+            Automated Level-11 stat sync from the Clash Royale Fandom MediaWiki API (`scripts/sync_card_stats.py`).
+
+            All updates passed the strict anti-vandalism guardrail (`value > 0` and within `±40%` of the prior value) and `pytest tests/test_interactions.py` passed.
+
+            Please review the diff in `data/card_stats_lv11.json` before merging into `main` (which promotes to `production` via CD).

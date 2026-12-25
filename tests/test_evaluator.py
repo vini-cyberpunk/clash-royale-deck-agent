@@ -254,7 +254,9 @@ def test_level_sensitivity_monotonicity() -> None:
     score_skeletons = _level_score(26000010)  # Skeletons (r=0.4)
     score_ice_spirit = _level_score(26000030)  # Ice Spirit (r=0.4)
 
-    assert score_skeletons == pytest.approx(score_ice_spirit)
+    # Both have cycle base weight r=0.4, but Lv14 Ice Spirit hits the fatal 3->2 Tower
+    # Princess / Dagger Duchess shot-count flip (fails to connect), unlike Skeletons.
+    assert score_ice_spirit < score_skeletons
     assert score_fireball < score_musk < score_hog < score_cannon < score_skeletons
 
     # Explicit -1 level breakpoint check: Fireball / Musketeer / Electro Wizard

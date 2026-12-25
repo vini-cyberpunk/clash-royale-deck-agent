@@ -48,19 +48,50 @@
       "name": "Rocket",
       "damage_per_wave": 1484,
       "waves": 1
+    },
+    "28000012": {
+      "name": "Tornado",
+      "damage_per_wave": 70,
+      "waves": 2
+    },
+    "28000014": {
+      "name": "Earthquake",
+      "damage_per_wave": 81,
+      "waves": 3,
+      "ground_only": true
+    }
+  },
+  "tower_troops": {
+    "159000000": {
+      "name": "Tower Princess",
+      "damage": 109
+    },
+    "159000001": {
+      "name": "Cannoneer",
+      "damage": 399
+    },
+    "159000002": {
+      "name": "Dagger Duchess",
+      "damage": 112
+    },
+    "159000004": {
+      "name": "Royal Chef",
+      "damage": 91
     }
   },
   "troops": {
     "26000010": {
       "name": "Skeletons",
       "hp": 81,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "tower_sensitive": true
     },
     "26000049": {
       "name": "Bats",
       "hp": 81,
       "shield_hp": 0,
-      "flying": true
+      "flying": true,
+      "tower_sensitive": true
     },
     "26000019": {
       "name": "Spear Goblins",
@@ -70,17 +101,44 @@
     "26000002": {
       "name": "Goblins",
       "hp": 202,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "tower_sensitive": true
     },
     "28000004": {
       "name": "Goblin Barrel",
       "hp": 202,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "tower_sensitive": true
     },
     "26000041": {
       "name": "Goblin Gang",
       "hp": 202,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "tower_sensitive": true
+    },
+    "26000030": {
+      "name": "Ice Spirit",
+      "hp": 230,
+      "shield_hp": 0,
+      "tower_sensitive": true
+    },
+    "26000031": {
+      "name": "Fire Spirit",
+      "hp": 230,
+      "shield_hp": 0,
+      "tower_sensitive": true
+    },
+    "26000084": {
+      "name": "Electro Spirit",
+      "hp": 230,
+      "shield_hp": 0,
+      "tower_sensitive": true
+    },
+    "28000016": {
+      "name": "Heal Spirit",
+      "hp": 230,
+      "shield_hp": 0,
+      "tower_sensitive": true
     },
     "26000005": {
       "name": "Minions",
@@ -117,7 +175,8 @@
     "26000058": {
       "name": "Wall Breakers",
       "hp": 330,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "tower_sensitive": true
     },
     "26000013": {
       "name": "Bomber",

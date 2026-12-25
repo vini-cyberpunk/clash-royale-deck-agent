@@ -14,6 +14,7 @@ from cr_agent.domain import (
     load_card_stats,
     scale_stat,
     spell_kills_troop,
+    tower_hits_to_kill,
 )
 from cr_agent.models import PlayerProfile
 from cr_agent.profiler import PlayerPlaystyle
@@ -31,10 +32,26 @@ ARROWS = 28000001
 GOBLIN_BARREL = 28000004
 ZAP = 28000008
 THE_LOG = 28000011
+TORNADO = 28000012
+EARTHQUAKE = 28000014
 SNOWBALL = 28000017
+
+TOWER_PRINCESS = 159000000
+CANNONEER = 159000001
+DAGGER_DUCHESS = 159000002
+ROYAL_CHEF = 159000004
 
 SPEAR_GOBLINS = 26000019
 GUARDS = 26000025
+ICE_SPIRIT = 26000030
+FIRE_SPIRIT = 26000031
+ELECTRO_SPIRIT = 26000084
+HEAL_SPIRIT = 28000016
+GOBLINS = 26000002
+GOBLIN_GANG = 26000041
+WALL_BREAKERS = 26000058
+SKELETONS = 26000010
+BATS = 26000049
 MUSKETEER = 26000014
 WIZARD = 26000017
 ELECTRO_WIZARD = 26000042
@@ -193,6 +210,69 @@ def test_guards_shield_absorption() -> None:
     assert spell_kills_troop(ARROWS, 16, GUARDS, 16)
     # Lv15 Arrows (179x3) fails to finish Lv16 Guards (387 shield + 130 HP) in 3 waves.
     assert not spell_kills_troop(ARROWS, 15, GUARDS, 16)
+
+
+def test_tornado_and_earthquake_loaded_with_ground_only_rule() -> None:
+    stats = load_card_stats()
+    assert stats.spells[TORNADO].damage_per_wave == 70
+    assert stats.spells[TORNADO].waves == 2
+    assert stats.spells[EARTHQUAKE].damage_per_wave == 81
+    assert stats.spells[EARTHQUAKE].waves == 3
+    assert stats.spells[EARTHQUAKE].ground_only is True
+    assert spell_kills_troop(TORNADO, 16, MINIONS, 16) is False
+    assert spell_kills_troop(TORNADO, 16, SKELETONS, 16) is True
+    assert spell_kills_troop(EARTHQUAKE, 16, BATS, 16) is False
+    assert spell_kills_troop(EARTHQUAKE, 16, GOBLINS, 16) is True
+
+
+def test_tower_troop_hit_counts_and_flips() -> None:
+    stats = load_card_stats()
+    assert stats.tower_troops[TOWER_PRINCESS].damage == 109
+    assert stats.tower_troops[CANNONEER].damage == 399
+    assert stats.tower_troops[DAGGER_DUCHESS].damage == 112
+    assert stats.tower_troops[ROYAL_CHEF].damage == 91
+    assert tower_hits_to_kill(999999999, 16, ICE_SPIRIT, 16) == 0
+
+    # Spirits: equal-level Tower Princess takes 3 shots, Lv15 Spirit dies in 2 shots.
+    for spirit_id in (ICE_SPIRIT, FIRE_SPIRIT, ELECTRO_SPIRIT, HEAL_SPIRIT):
+        assert tower_hits_to_kill(TOWER_PRINCESS, 16, spirit_id, 16) == 3
+        assert tower_hits_to_kill(TOWER_PRINCESS, 16, spirit_id, 15) == 2
+
+    spirit_report = analyze_deck_breakpoints((ICE_SPIRIT,), {ICE_SPIRIT: 15}, target_level=16.0)
+    assert spirit_report.critical_count == 1
+    assert "dies in 2 shots to Lv16 Tower Princess (176 dmg)" in spirit_report.alerts[0].summary
+    assert "instead of 3" in spirit_report.alerts[0].summary
+    assert "fails to connect!" in spirit_report.alerts[0].summary
+
+    # Goblins Lv14 vs Lv16 Royal Chef drops from 3 shots to 2 shots.
+    assert tower_hits_to_kill(ROYAL_CHEF, 16, GOBLINS, 16) == 3
+    assert tower_hits_to_kill(ROYAL_CHEF, 16, GOBLINS, 14) == 2
+    goblins_14 = analyze_deck_breakpoints((GOBLINS,), {GOBLINS: 14}, target_level=16.0)
+    assert any(
+        "dies in 2 shots to Lv16 Royal Chef" in a.summary and "instead of 3" in a.summary
+        for a in goblins_14.alerts
+    )
+
+    # Under-leveled Tower Princess (Lv15 vs Lv16) takes 3 shots instead of 2 on Goblins/Barrel/Gang.
+    assert tower_hits_to_kill(TOWER_PRINCESS, 15, GOBLINS, 16) == 3
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GOBLINS, 16) == 2
+    tp_report = analyze_deck_breakpoints(
+        (TOWER_PRINCESS,),
+        {TOWER_PRINCESS: 15},
+        target_level=16.0,
+    )
+    assert tp_report.critical_count == 1
+    assert "Tower Princess Lv15 (160 dmg)" in tp_report.alerts[0].summary
+    assert "takes 3 shots instead of 2" in tp_report.alerts[0].summary
+    assert "Goblin Barrel" in tp_report.alerts[0].summary
+
+    # Cannoneer one-shots Skeletons/Bats/Goblins at both Lv15 and Lv16 (0 alerts for Lv15).
+    assert tower_hits_to_kill(CANNONEER, 16, WALL_BREAKERS, 16) == 1
+    cannoneer_report = analyze_deck_breakpoints((CANNONEER,), {CANNONEER: 15}, target_level=16.0)
+    assert cannoneer_report.alerts == ()
+
+    # Shield-aware tower hits on Guards: Tower Princess pops shield then kills base HP.
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GUARDS, 16) == 4
 
 
 def test_breakpoint_decay_and_level_capped_exemption() -> None:
