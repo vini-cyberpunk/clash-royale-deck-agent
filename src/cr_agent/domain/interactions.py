@@ -1,37 +1,56 @@
-"""Fatal Clash Royale level-interaction breakpoint engine."""
+"""Data-driven Clash Royale level-interaction breakpoint simulator."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
+from pathlib import Path
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from cr_agent.domain.cards import get_card_metadata
 
-# Fireball +1 one-shot victims (deficit >= 1).
-FIREBALL_ONE_SHOT_VICTIMS: Final[frozenset[int]] = frozenset({
-    26000014,  # Musketeer
-    26000042,  # Electro Wizard
-    26000017,  # Wizard
-    26000028,  # Three Musketeers
-})
-
-# Zap / Giant Snowball +1 one-shot victims (deficit >= 1).
-ZAP_ONE_SHOT_VICTIMS: Final[frozenset[int]] = frozenset({
-    28000004,  # Goblin Barrel
-    26000041,  # Goblin Gang
-    26000002,  # Goblins
-})
-
-# Offensive spell kill-threshold misses when spell is >= 1 level below target.
-SPELL_THRESHOLD_MISSES: Final[dict[int, str]] = {
-    28000011: "fails to kill Lv{target} Princess / Dart Goblin / Rascal Girls",  # The Log
-    28000000: "fails to one-shot Lv{target} Ice Wizard / Barbarians",  # Fireball
-    28000001: "fails to kill Lv{target} Firecracker / Archers",  # Arrows
-}
-
+DEFAULT_CARD_STATS_PATH: Final[Path] = (
+    Path(__file__).resolve().parents[3] / "data" / "card_stats_lv11.json"
+)
+LEVEL_SCALE_BASE: Final[int] = 11
+LEVEL_SCALE_FACTOR: Final[float] = 1.1
 BREAKPOINT_DECAY_RATE: Final[float] = 0.08
+
+
+class SpellBaseStats(BaseModel):
+    """Tournament Standard (Level 11) damage profile for a spell card."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    damage_per_wave: int = Field(gt=0)
+    waves: int = Field(default=1, ge=1)
+    ground_only: bool = False
+
+
+class TroopBaseStats(BaseModel):
+    """Tournament Standard (Level 11) survivability profile for a troop card."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    hp: int = Field(gt=0)
+    shield_hp: int = Field(default=0, ge=0)
+    flying: bool = False
+
+
+class CardStatsTable(BaseModel):
+    """Validated Tournament Standard (Level 11) card stats dataset."""
+
+    model_config = ConfigDict(frozen=True)
+
+    patch_version: str
+    base_level: int = LEVEL_SCALE_BASE
+    spells: dict[int, SpellBaseStats]
+    troops: dict[int, TroopBaseStats]
 
 
 class BreakpointAlert(BaseModel):
@@ -58,6 +77,81 @@ class BreakpointReport(BaseModel):
     critical_count: int = Field(default=0, ge=0)
 
 
+@lru_cache(maxsize=4)
+def _load_card_stats_cached(path_str: str) -> CardStatsTable:
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    return CardStatsTable.model_validate(raw)
+
+
+def load_card_stats(path: Path | None = None) -> CardStatsTable:
+    """Load and cache the Level-11 base stats JSON table."""
+    resolved = (path or DEFAULT_CARD_STATS_PATH).resolve()
+    return _load_card_stats_cached(str(resolved))
+
+
+def scale_stat(base_lv11: int, level: int) -> int:
+    """Scale a Tournament Standard (Level 11) integer stat using 10% per-level growth."""
+    return round(base_lv11 * (LEVEL_SCALE_FACTOR ** (level - LEVEL_SCALE_BASE)))
+
+
+def spell_kills_troop(
+    spell_id: int,
+    spell_level: int,
+    troop_id: int,
+    troop_level: int,
+    *,
+    stats: CardStatsTable | None = None,
+) -> bool:
+    """Simulate wave-by-wave spell damage with Clash Royale shield-absorption rules.
+
+    A wave striking an active shield reduces or breaks the shield without overflowing
+    into base HP; only subsequent waves damage base HP.
+    """
+    table = stats or load_card_stats()
+    spell = table.spells.get(spell_id)
+    troop = table.troops.get(troop_id)
+    if spell is None or troop is None:
+        return False
+    if spell.ground_only and troop.flying:
+        return False
+
+    dmg = scale_stat(spell.damage_per_wave, spell_level)
+    hp = scale_stat(troop.hp, troop_level)
+    shield = scale_stat(troop.shield_hp, troop_level) if troop.shield_hp > 0 else 0
+
+    for _ in range(spell.waves):
+        if shield > 0:
+            shield = max(0, shield - dmg)
+        else:
+            hp -= dmg
+            if hp <= 0:
+                return True
+    return hp <= 0
+
+
+def _format_spell_damage(spell: SpellBaseStats, level: int) -> str:
+    dmg = scale_stat(spell.damage_per_wave, level)
+    if spell.waves > 1:
+        return f"{dmg}x{spell.waves} dmg"
+    return f"{dmg} dmg"
+
+
+def _format_troop_hp(troop: TroopBaseStats, level: int) -> str:
+    hp = scale_stat(troop.hp, level)
+    if troop.shield_hp > 0:
+        shield = scale_stat(troop.shield_hp, level)
+        return f"{hp} HP + {shield} shield"
+    return f"{hp} HP"
+
+
+def _format_target_group(troops: Sequence[TroopBaseStats], level: int) -> str:
+    labels = [_format_troop_hp(troop, level) for troop in troops]
+    names = [troop.name for troop in troops]
+    if len(set(labels)) == 1:
+        return f"{' / '.join(names)} ({labels[0]})"
+    return " / ".join(f"{name} ({label})" for name, label in zip(names, labels, strict=True))
+
+
 def _alert_penalty(deficit: float) -> float:
     return min(2.0, 1.0 + 0.5 * max(0.0, deficit - 1.0))
 
@@ -67,7 +161,8 @@ def analyze_deck_breakpoints(
     player_levels: Mapping[int, int],
     target_level: float,
 ) -> BreakpointReport:
-    """Detect fatal ``-1+`` Clash Royale spell/troop level-flip interactions."""
+    """Detect fatal ``-1+`` Clash Royale level-flip interactions via Level-11 simulation."""
+    table = load_card_stats()
     alerts: list[BreakpointAlert] = []
     seen_ids: set[int] = set()
 
@@ -88,48 +183,60 @@ def analyze_deck_breakpoints(
         card_name = get_card_metadata(card_id).name
         penalty = _alert_penalty(deficit)
 
-        if card_id in FIREBALL_ONE_SHOT_VICTIMS:
-            alerts.append(
-                BreakpointAlert(
-                    card_id=card_id,
-                    card_name=card_name,
-                    player_level=player_lvl,
-                    target_level=target_int,
-                    severity="critical",
-                    summary=f"{card_name} Lv{player_lvl} dies to Lv{target_int} Fireball",
-                    penalty=penalty,
+        troop = table.troops.get(card_id)
+        if troop is not None:
+            flipping_spells = [
+                spell
+                for spell_id, spell in table.spells.items()
+                if not spell_kills_troop(spell_id, target_int, card_id, target_int, stats=table)
+                and spell_kills_troop(spell_id, target_int, card_id, player_lvl, stats=table)
+            ]
+            if flipping_spells:
+                troop_hp_str = _format_troop_hp(troop, player_lvl)
+                spell_desc = " / ".join(
+                    f"{spell.name} ({_format_spell_damage(spell, target_int)})"
+                    for spell in flipping_spells
                 )
-            )
-        elif card_id in ZAP_ONE_SHOT_VICTIMS:
-            alerts.append(
-                BreakpointAlert(
-                    card_id=card_id,
-                    card_name=card_name,
-                    player_level=player_lvl,
-                    target_level=target_int,
-                    severity="critical",
-                    summary=(
-                        f"{card_name} Lv{player_lvl} gets one-shot by Lv{target_int} Zap/Snowball"
-                    ),
-                    penalty=penalty,
+                alerts.append(
+                    BreakpointAlert(
+                        card_id=card_id,
+                        card_name=card_name,
+                        player_level=player_lvl,
+                        target_level=target_int,
+                        severity="critical",
+                        summary=(
+                            f"{card_name} Lv{player_lvl} ({troop_hp_str}) "
+                            f"dies to Lv{target_int} {spell_desc}"
+                        ),
+                        penalty=penalty,
+                    )
                 )
-            )
-        elif card_id in SPELL_THRESHOLD_MISSES:
-            # Lv15 Arrows (537 dmg) still kills Lv16 Barrel/Firecracker/Archers/Princess.
-            if card_id == 28000001 and deficit < 2.0 - 1e-9:
-                continue
-            detail = SPELL_THRESHOLD_MISSES[card_id].format(target=target_int)
-            alerts.append(
-                BreakpointAlert(
-                    card_id=card_id,
-                    card_name=card_name,
-                    player_level=player_lvl,
-                    target_level=target_int,
-                    severity="critical",
-                    summary=f"{card_name} Lv{player_lvl} {detail}",
-                    penalty=penalty,
+
+        spell = table.spells.get(card_id)
+        if spell is not None:
+            flipped_troops = [
+                target_troop
+                for troop_id, target_troop in table.troops.items()
+                if spell_kills_troop(card_id, target_int, troop_id, target_int, stats=table)
+                and not spell_kills_troop(card_id, player_lvl, troop_id, target_int, stats=table)
+            ]
+            if flipped_troops:
+                spell_dmg_str = _format_spell_damage(spell, player_lvl)
+                targets_desc = _format_target_group(flipped_troops, target_int)
+                alerts.append(
+                    BreakpointAlert(
+                        card_id=card_id,
+                        card_name=card_name,
+                        player_level=player_lvl,
+                        target_level=target_int,
+                        severity="critical",
+                        summary=(
+                            f"{card_name} Lv{player_lvl} ({spell_dmg_str}) "
+                            f"fails to kill Lv{target_int} {targets_desc}"
+                        ),
+                        penalty=penalty,
+                    )
                 )
-            )
 
     total_penalty = sum(alert.penalty for alert in alerts)
     critical_count = sum(1 for alert in alerts if alert.severity == "critical")
@@ -142,10 +249,16 @@ def analyze_deck_breakpoints(
 
 __all__ = [
     "BREAKPOINT_DECAY_RATE",
-    "FIREBALL_ONE_SHOT_VICTIMS",
-    "SPELL_THRESHOLD_MISSES",
-    "ZAP_ONE_SHOT_VICTIMS",
+    "DEFAULT_CARD_STATS_PATH",
+    "LEVEL_SCALE_BASE",
+    "LEVEL_SCALE_FACTOR",
     "BreakpointAlert",
     "BreakpointReport",
+    "CardStatsTable",
+    "SpellBaseStats",
+    "TroopBaseStats",
     "analyze_deck_breakpoints",
+    "load_card_stats",
+    "scale_stat",
+    "spell_kills_troop",
 ]

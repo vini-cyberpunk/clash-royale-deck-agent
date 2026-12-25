@@ -1,0 +1,209 @@
+{
+  "patch_version": "2026-10-balance-lv16",
+  "base_level": 11,
+  "spells": {
+    "28000011": {
+      "name": "The Log",
+      "damage_per_wave": 266,
+      "waves": 1,
+      "ground_only": true
+    },
+    "28000015": {
+      "name": "Barbarian Barrel",
+      "damage_per_wave": 241,
+      "waves": 1,
+      "ground_only": true
+    },
+    "28000008": {
+      "name": "Zap",
+      "damage_per_wave": 192,
+      "waves": 1
+    },
+    "28000017": {
+      "name": "Giant Snowball",
+      "damage_per_wave": 179,
+      "waves": 1
+    },
+    "28000001": {
+      "name": "Arrows",
+      "damage_per_wave": 122,
+      "waves": 3
+    },
+    "28000000": {
+      "name": "Fireball",
+      "damage_per_wave": 689,
+      "waves": 1
+    },
+    "28000009": {
+      "name": "Poison",
+      "damage_per_wave": 91,
+      "waves": 8
+    },
+    "28000007": {
+      "name": "Lightning",
+      "damage_per_wave": 1056,
+      "waves": 1
+    },
+    "28000003": {
+      "name": "Rocket",
+      "damage_per_wave": 1484,
+      "waves": 1
+    }
+  },
+  "troops": {
+    "26000010": {
+      "name": "Skeletons",
+      "hp": 81,
+      "shield_hp": 0
+    },
+    "26000049": {
+      "name": "Bats",
+      "hp": 81,
+      "shield_hp": 0,
+      "flying": true
+    },
+    "26000019": {
+      "name": "Spear Goblins",
+      "hp": 133,
+      "shield_hp": 0
+    },
+    "26000002": {
+      "name": "Goblins",
+      "hp": 202,
+      "shield_hp": 0
+    },
+    "28000004": {
+      "name": "Goblin Barrel",
+      "hp": 202,
+      "shield_hp": 0
+    },
+    "26000041": {
+      "name": "Goblin Gang",
+      "hp": 202,
+      "shield_hp": 0
+    },
+    "26000005": {
+      "name": "Minions",
+      "hp": 230,
+      "shield_hp": 0,
+      "flying": true
+    },
+    "26000022": {
+      "name": "Minion Horde",
+      "hp": 230,
+      "shield_hp": 0,
+      "flying": true
+    },
+    "26000026": {
+      "name": "Princess",
+      "hp": 261,
+      "shield_hp": 0
+    },
+    "26000040": {
+      "name": "Dart Goblin",
+      "hp": 261,
+      "shield_hp": 0
+    },
+    "26000001": {
+      "name": "Archers",
+      "hp": 304,
+      "shield_hp": 0
+    },
+    "26000064": {
+      "name": "Firecracker",
+      "hp": 304,
+      "shield_hp": 0
+    },
+    "26000058": {
+      "name": "Wall Breakers",
+      "hp": 330,
+      "shield_hp": 0
+    },
+    "26000013": {
+      "name": "Bomber",
+      "hp": 332,
+      "shield_hp": 0
+    },
+    "26000025": {
+      "name": "Guards",
+      "hp": 81,
+      "shield_hp": 240
+    },
+    "26000083": {
+      "name": "Mother Witch",
+      "hp": 532,
+      "shield_hp": 0
+    },
+    "26000062": {
+      "name": "Magic Archer",
+      "hp": 532,
+      "shield_hp": 0
+    },
+    "26000052": {
+      "name": "Zappies",
+      "hp": 532,
+      "shield_hp": 0
+    },
+    "26000057": {
+      "name": "Flying Machine",
+      "hp": 614,
+      "shield_hp": 0,
+      "flying": true
+    },
+    "26000008": {
+      "name": "Barbarians",
+      "hp": 670,
+      "shield_hp": 0
+    },
+    "26000023": {
+      "name": "Ice Wizard",
+      "hp": 688,
+      "shield_hp": 0
+    },
+    "26000042": {
+      "name": "Electro Wizard",
+      "hp": 713,
+      "shield_hp": 0
+    },
+    "26000014": {
+      "name": "Musketeer",
+      "hp": 720,
+      "shield_hp": 0
+    },
+    "26000017": {
+      "name": "Wizard",
+      "hp": 720,
+      "shield_hp": 0
+    },
+    "26000007": {
+      "name": "Witch",
+      "hp": 839,
+      "shield_hp": 0
+    },
+    "26000044": {
+      "name": "Hunter",
+      "hp": 885,
+      "shield_hp": 0
+    },
+    "26000028": {
+      "name": "Three Musketeers",
+      "hp": 906,
+      "shield_hp": 0
+    },
+    "26000048": {
+      "name": "Night Witch",
+      "hp": 907,
+      "shield_hp": 0
+    },
+    "26000045": {
+      "name": "Executioner",
+      "hp": 1280,
+      "shield_hp": 0
+    },
+    "26000033": {
+      "name": "Sparky",
+      "hp": 1452,
+      "shield_hp": 0
+    }
+  }
+}
