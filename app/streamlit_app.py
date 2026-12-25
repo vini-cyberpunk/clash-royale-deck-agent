@@ -66,6 +66,7 @@ from cr_agent.optimizer.solver import (
     optimize_deck_sets,
     order_deck_slots,
 )
+from cr_agent.profiler.loss_diagnosis import diagnose_recent_losses
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle, top_skill_labels
 from cr_agent.scoring.evaluator import (
     DeckScoreBreakdown,
@@ -780,12 +781,12 @@ def _compute_player_fingerprint(profile: PlayerProfile) -> str:
     return hashlib.blake2b(repr(payload).encode("utf-8"), digest_size=8).hexdigest()
 
 
-def _load_player_data(
+def _load_player_bundle(
     use_demo: bool,
     tag_input: str,
     *,
     refresh_nonce: int = 0,
-) -> tuple[PlayerProfile, PlayerPlaystyle]:
+) -> tuple[PlayerProfile, PlayerPlaystyle, list[BattleLogEntry]]:
     if use_demo:
         player = PlayerProfile.model_validate(
             json.loads(_FIXTURE_PLAYER.read_text(encoding="utf-8"))
@@ -794,7 +795,7 @@ def _load_player_data(
             BattleLogEntry.model_validate(item)
             for item in json.loads(_FIXTURE_BATTLELOG.read_text(encoding="utf-8"))
         ]
-        return player, profile_playstyle(player, battlelog)
+        return player, profile_playstyle(player, battlelog), battlelog
 
     normalized_tag = normalize_player_tag(tag_input)
     token = _get_secret_or_env("CR_API_TOKEN")
@@ -812,7 +813,21 @@ def _load_player_data(
     )
     player = PlayerProfile.model_validate(player_raw)
     battlelog = [BattleLogEntry.model_validate(item) for item in battlelog_raw]
-    return player, profile_playstyle(player, battlelog)
+    return player, profile_playstyle(player, battlelog), battlelog
+
+
+def _load_player_data(
+    use_demo: bool,
+    tag_input: str,
+    *,
+    refresh_nonce: int = 0,
+) -> tuple[PlayerProfile, PlayerPlaystyle]:
+    player, playstyle, _ = _load_player_bundle(
+        use_demo,
+        tag_input,
+        refresh_nonce=refresh_nonce,
+    )
+    return player, playstyle
 
 
 def _render_deck_card_html(
@@ -1627,7 +1642,7 @@ def main() -> None:
 
     try:
         with st.spinner("Loading player profile and meta corpus..."):
-            player, playstyle = _load_player_data(
+            player, playstyle, player_battles = _load_player_bundle(
                 use_demo,
                 active_tag,
                 refresh_nonce=int(st.session_state["refresh_nonce"]),
@@ -2149,6 +2164,49 @@ def main() -> None:
 
     with tab_chat:
         st.subheader("AI Deck Strategist")
+        diagnosis = diagnose_recent_losses(player, player_battles)
+        nemesis_prompt: str | None = None
+        with st.expander("🩺 Recent 1v1 Loss Diagnosis", expanded=True):
+            if diagnosis.total_standard_games == 0:
+                st.caption(diagnosis.summary_bullets[0])
+            else:
+                wins_count = diagnosis.total_standard_games - diagnosis.total_losses
+                leak_str = (
+                    f"{diagnosis.avg_elixir_leaked_wins:.1f} vs. "
+                    f"{diagnosis.avg_elixir_leaked_losses:.1f}"
+                    if (
+                        diagnosis.avg_elixir_leaked_wins is not None
+                        and diagnosis.avg_elixir_leaked_losses is not None
+                    )
+                    else "n/a"
+                )
+                top_nem = (
+                    diagnosis.nemesis_archetypes[0].archetype.value.replace("_", " ").title()
+                    if diagnosis.nemesis_archetypes
+                    else "None"
+                )
+                top_threats = (
+                    ", ".join(t.card_name for t in diagnosis.top_threat_cards[:3])
+                    if diagnosis.top_threat_cards
+                    else "None"
+                )
+                d_c1, d_c2, d_c3 = st.columns(3)
+                d_c1.metric("Standard 1v1 W/L", f"{wins_count}W / {diagnosis.total_losses}L")
+                d_c2.metric("Elixir Leaked (W vs. L)", leak_str)
+                d_c3.metric("#1 Nemesis", top_nem)
+                st.caption(f"Top threat cards: **{top_threats}**")
+                for bullet in diagnosis.summary_bullets:
+                    st.markdown(f"- {bullet}")
+                if diagnosis.nemesis_archetypes and st.button(
+                    "Build Counter Deck vs. My Nemesis",
+                    key="diag_counter_btn",
+                    width="stretch",
+                ):
+                    nemesis_prompt = (
+                        f"Why am I losing lately to {top_nem}? "
+                        f"Build my best Ladder counter deck vs. {top_nem}."
+                    )
+
         starter_prompt: str | None = None
         if not st.session_state["chat_history"]:
             st.caption("Try a quick prompt to customize your lineup:")
@@ -2168,7 +2226,11 @@ def main() -> None:
         prompt = st.chat_input(
             "Ask e.g. 'ladder push, ban graveyard, ban hog and fireball, which evo next?'"
         )
-        active_prompt = starter_prompt if starter_prompt is not None else prompt
+        active_prompt = (
+            nemesis_prompt
+            if nemesis_prompt is not None
+            else (starter_prompt if starter_prompt is not None else prompt)
+        )
         if active_prompt is not None:
             cleaned_prompt = active_prompt.strip()
             if not cleaned_prompt:
@@ -2177,7 +2239,13 @@ def main() -> None:
                 st.session_state["chat_history"].append(("user", cleaned_prompt))
                 with st.spinner("Thinking through constraints and optimizing..."):
                     agent = DeckCoachAgent(
-                        CoachTools(player, playstyle, candidates_for_chat, synergy_scorer=scorer)
+                        CoachTools(
+                            player,
+                            playstyle,
+                            candidates_for_chat,
+                            battles=player_battles,
+                            synergy_scorer=scorer,
+                        )
                     )
                     response = agent.chat(
                         cleaned_prompt,
