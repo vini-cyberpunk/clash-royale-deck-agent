@@ -168,12 +168,12 @@ def extract_card_mastery_scores(profile: PlayerProfile) -> dict[int, float]:
         progress_val = float(badge.level)
         if (
             badge.target is not None
-            and badge.target > badge.level
-            and badge.progress > badge.level
+            and badge.target > 0
+            and badge.progress != badge.level
             and badge.level < max_lvl
         ):
-            frac = (badge.progress - badge.level) / float(badge.target - badge.level)
-            progress_val += min(1.0, max(0.0, frac))
+            frac = min(1.0, max(0.0, badge.progress / float(badge.target)))
+            progress_val += frac
         normalized = min(1.0, max(0.0, progress_val / float(max_lvl)))
         existing = scores.get(card_id, 0.0)
         if normalized > existing:
@@ -394,8 +394,11 @@ def profile_playstyle(
         mastery_w = raw_mastery[card.id]
         if mastery_w <= 0.0:
             continue
+        raw_card_skills = compute_card_skill_weights(card.id)
+        if sum(raw_card_skills.values()) <= 0.0:
+            continue
         has_skill_signal = True
-        card_skills = compute_card_skill_weights(card.id)
+        card_skills = _normalize_vector_l1(raw_card_skills)
         for dim in SKILL_DIMENSIONS:
             skill_accum[dim] += mastery_w * card_skills[dim]
 
