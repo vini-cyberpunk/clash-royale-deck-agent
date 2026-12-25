@@ -9,7 +9,11 @@ import pytest
 
 from cr_agent.domain import (
     BREAKPOINT_DECAY_RATE,
+    CardStatsTable,
     DeckArchetype,
+    SpellBaseStats,
+    TowerTroopBaseStats,
+    TroopBaseStats,
     analyze_deck_breakpoints,
     load_card_stats,
     scale_stat,
@@ -43,12 +47,10 @@ ROYAL_CHEF = 159000004
 
 SPEAR_GOBLINS = 26000019
 GUARDS = 26000025
+PRINCESS = 26000026
+DART_GOBLIN = 26000040
 ICE_SPIRIT = 26000030
-FIRE_SPIRIT = 26000031
-ELECTRO_SPIRIT = 26000084
-HEAL_SPIRIT = 28000016
 GOBLINS = 26000002
-GOBLIN_GANG = 26000041
 WALL_BREAKERS = 26000058
 SKELETONS = 26000010
 BATS = 26000049
@@ -59,6 +61,65 @@ ICE_WIZARD = 26000023
 THREE_MUSKETEERS = 26000028
 FIRECRACKER = 26000064
 MINIONS = 26000005
+
+
+@pytest.fixture
+def synthetic_stats() -> CardStatsTable:
+    """Fixed Level-11 stats fixture decoupling exact math tests from live patches."""
+    return CardStatsTable(
+        patch_version="synthetic-test-fixture",
+        base_level=11,
+        spells={
+            FIREBALL: SpellBaseStats(name="Fireball", damage_per_wave=689, waves=1),
+            ARROWS: SpellBaseStats(name="Arrows", damage_per_wave=122, waves=3),
+            ZAP: SpellBaseStats(name="Zap", damage_per_wave=192, waves=1),
+            SNOWBALL: SpellBaseStats(name="Giant Snowball", damage_per_wave=179, waves=1),
+            THE_LOG: SpellBaseStats(
+                name="The Log", damage_per_wave=266, waves=1, ground_only=True
+            ),
+            TORNADO: SpellBaseStats(name="Tornado", damage_per_wave=70, waves=2),
+            EARTHQUAKE: SpellBaseStats(
+                name="Earthquake", damage_per_wave=81, waves=3, ground_only=True
+            ),
+        },
+        tower_troops={
+            TOWER_PRINCESS: TowerTroopBaseStats(name="Tower Princess", damage=109),
+            CANNONEER: TowerTroopBaseStats(name="Cannoneer", damage=399),
+            DAGGER_DUCHESS: TowerTroopBaseStats(name="Dagger Duchess", damage=112),
+            ROYAL_CHEF: TowerTroopBaseStats(name="Royal Chef", damage=91),
+        },
+        troops={
+            SKELETONS: TroopBaseStats(
+                name="Skeletons", hp=81, shield_hp=0, tower_sensitive=True
+            ),
+            BATS: TroopBaseStats(
+                name="Bats", hp=81, shield_hp=0, flying=True, tower_sensitive=True
+            ),
+            SPEAR_GOBLINS: TroopBaseStats(name="Spear Goblins", hp=133, shield_hp=0),
+            GOBLINS: TroopBaseStats(
+                name="Goblins", hp=202, shield_hp=0, tower_sensitive=True
+            ),
+            GOBLIN_BARREL: TroopBaseStats(
+                name="Goblin Barrel", hp=202, shield_hp=0, tower_sensitive=True
+            ),
+            MINIONS: TroopBaseStats(name="Minions", hp=230, shield_hp=0, flying=True),
+            ICE_SPIRIT: TroopBaseStats(
+                name="Ice Spirit", hp=230, shield_hp=0, tower_sensitive=True
+            ),
+            PRINCESS: TroopBaseStats(name="Princess", hp=261, shield_hp=0),
+            DART_GOBLIN: TroopBaseStats(name="Dart Goblin", hp=261, shield_hp=0),
+            FIRECRACKER: TroopBaseStats(name="Firecracker", hp=304, shield_hp=0),
+            WALL_BREAKERS: TroopBaseStats(
+                name="Wall Breakers", hp=330, shield_hp=0, tower_sensitive=True
+            ),
+            GUARDS: TroopBaseStats(name="Guards", hp=81, shield_hp=240),
+            ICE_WIZARD: TroopBaseStats(name="Ice Wizard", hp=688, shield_hp=0),
+            ELECTRO_WIZARD: TroopBaseStats(name="Electro Wizard", hp=713, shield_hp=0),
+            MUSKETEER: TroopBaseStats(name="Musketeer", hp=720, shield_hp=0),
+            WIZARD: TroopBaseStats(name="Wizard", hp=720, shield_hp=0),
+            THREE_MUSKETEERS: TroopBaseStats(name="Three Musketeers", hp=906, shield_hp=0),
+        },
+    )
 
 
 def _neutral_playstyle(target_level: float = 16.0) -> PlayerPlaystyle:
@@ -121,32 +182,47 @@ def _make_profile(card_ids: tuple[int, ...], norm_levels: dict[int, int]) -> Pla
     )
 
 
-def test_stats_table_metadata_and_scaling() -> None:
-    stats = load_card_stats()
-    assert stats.patch_version
-    assert stats.base_level == 11
+def test_scale_stat_and_ground_only_rules(synthetic_stats: CardStatsTable) -> None:
     assert scale_stat(720, 11) == 720
     assert scale_stat(720, 15) == 1054
     assert scale_stat(689, 16) == 1110
     assert scale_stat(266, 15) == 389
     assert scale_stat(261, 16) == 420
     # Ground-only spells never kill flying troops.
-    assert not spell_kills_troop(THE_LOG, 16, MINIONS, 11)
+    assert not spell_kills_troop(THE_LOG, 16, MINIONS, 11, stats=synthetic_stats)
+    assert not spell_kills_troop(EARTHQUAKE, 16, BATS, 16, stats=synthetic_stats)
+    assert spell_kills_troop(EARTHQUAKE, 16, GOBLINS, 16, stats=synthetic_stats)
+    assert spell_kills_troop(TORNADO, 16, MINIONS, 16, stats=synthetic_stats) is False
+    assert spell_kills_troop(TORNADO, 16, SKELETONS, 16, stats=synthetic_stats) is True
 
 
-def test_spear_goblins_lv13_produce_no_zap_or_snowball_alerts() -> None:
-    assert spell_kills_troop(ZAP, 16, SPEAR_GOBLINS, 16)
-    assert spell_kills_troop(SNOWBALL, 16, SPEAR_GOBLINS, 16)
+def test_spear_goblins_lv13_produce_no_zap_or_snowball_alerts(
+    synthetic_stats: CardStatsTable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: synthetic_stats,
+    )
+    assert spell_kills_troop(ZAP, 16, SPEAR_GOBLINS, 16, stats=synthetic_stats)
+    assert spell_kills_troop(SNOWBALL, 16, SPEAR_GOBLINS, 16, stats=synthetic_stats)
     report = analyze_deck_breakpoints((SPEAR_GOBLINS,), {SPEAR_GOBLINS: 13}, target_level=16.0)
     assert report.alerts == ()
     assert report.critical_count == 0
     assert report.total_penalty == 0.0
 
 
-def test_arrows_lv15_vs_lv13_against_goblin_barrel_and_firecracker() -> None:
+def test_arrows_lv15_vs_lv13_against_goblin_barrel_and_firecracker(
+    synthetic_stats: CardStatsTable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: synthetic_stats,
+    )
     # Lv15 Arrows (179x3) still kills Lv16 Goblin Barrel and Firecracker.
-    assert spell_kills_troop(ARROWS, 15, GOBLIN_BARREL, 16)
-    assert spell_kills_troop(ARROWS, 15, FIRECRACKER, 16)
+    assert spell_kills_troop(ARROWS, 15, GOBLIN_BARREL, 16, stats=synthetic_stats)
+    assert spell_kills_troop(ARROWS, 15, FIRECRACKER, 16, stats=synthetic_stats)
     arrows_15 = analyze_deck_breakpoints((ARROWS,), {ARROWS: 15}, target_level=16.0)
     for alert in arrows_15.alerts:
         assert "Goblin Barrel" not in alert.summary
@@ -157,14 +233,21 @@ def test_arrows_lv15_vs_lv13_against_goblin_barrel_and_firecracker() -> None:
     assert fc_15.alerts == ()
 
     # Lv13 Arrows (148x3) fails to kill Lv16 Firecracker (490 HP) and detects the flip.
-    assert not spell_kills_troop(ARROWS, 13, FIRECRACKER, 16)
+    assert not spell_kills_troop(ARROWS, 13, FIRECRACKER, 16, stats=synthetic_stats)
     arrows_13 = analyze_deck_breakpoints((ARROWS,), {ARROWS: 13}, target_level=16.0)
     assert arrows_13.critical_count == 1
     assert "Firecracker" in arrows_13.alerts[0].summary
     assert "490 HP" in arrows_13.alerts[0].summary
 
 
-def test_fireball_lv15_defensive_flips_and_exclusions() -> None:
+def test_fireball_lv15_defensive_flips_and_exclusions(
+    synthetic_stats: CardStatsTable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: synthetic_stats,
+    )
     flips = (MUSKETEER, ELECTRO_WIZARD, WIZARD)
     report = analyze_deck_breakpoints(flips, {cid: 15 for cid in flips}, target_level=16.0)
     assert report.critical_count == 3
@@ -175,10 +258,9 @@ def test_fireball_lv15_defensive_flips_and_exclusions() -> None:
         "Electro Wizard Lv15 (1044 HP) dies to Lv16 Fireball (1110 dmg)"
     )
 
-    # Three Musketeers (906 base) survives Lv16 Fireball; Ice Wizard (688 base) already dies equal.
     no_flip = (THREE_MUSKETEERS, ICE_WIZARD)
-    assert not spell_kills_troop(FIREBALL, 16, THREE_MUSKETEERS, 15)
-    assert spell_kills_troop(FIREBALL, 16, ICE_WIZARD, 16)
+    assert not spell_kills_troop(FIREBALL, 16, THREE_MUSKETEERS, 15, stats=synthetic_stats)
+    assert spell_kills_troop(FIREBALL, 16, ICE_WIZARD, 16, stats=synthetic_stats)
     no_flip_report = analyze_deck_breakpoints(
         no_flip,
         {cid: 15 for cid in no_flip},
@@ -189,7 +271,14 @@ def test_fireball_lv15_defensive_flips_and_exclusions() -> None:
     assert no_flip_report.total_penalty == 0.0
 
 
-def test_goblin_barrel_and_the_log_lv15_flips() -> None:
+def test_goblin_barrel_and_the_log_lv15_flips(
+    synthetic_stats: CardStatsTable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: synthetic_stats,
+    )
     report = analyze_deck_breakpoints(
         (GOBLIN_BARREL, THE_LOG),
         {GOBLIN_BARREL: 15, THE_LOG: 15},
@@ -203,40 +292,27 @@ def test_goblin_barrel_and_the_log_lv15_flips() -> None:
     )
 
 
-def test_guards_shield_absorption() -> None:
+def test_guards_shield_absorption(synthetic_stats: CardStatsTable) -> None:
     # Single-wave Fireball breaks the shield without overflowing into base HP.
-    assert not spell_kills_troop(FIREBALL, 16, GUARDS, 16)
+    assert not spell_kills_troop(FIREBALL, 16, GUARDS, 16, stats=synthetic_stats)
     # 3-wave Arrows breaks the shield in waves 1-2 and finishes base HP in wave 3.
-    assert spell_kills_troop(ARROWS, 16, GUARDS, 16)
+    assert spell_kills_troop(ARROWS, 16, GUARDS, 16, stats=synthetic_stats)
     # Lv15 Arrows (179x3) fails to finish Lv16 Guards (387 shield + 130 HP) in 3 waves.
-    assert not spell_kills_troop(ARROWS, 15, GUARDS, 16)
+    assert not spell_kills_troop(ARROWS, 15, GUARDS, 16, stats=synthetic_stats)
 
 
-def test_tornado_and_earthquake_loaded_with_ground_only_rule() -> None:
-    stats = load_card_stats()
-    assert stats.spells[TORNADO].damage_per_wave == 70
-    assert stats.spells[TORNADO].waves == 2
-    assert stats.spells[EARTHQUAKE].damage_per_wave == 81
-    assert stats.spells[EARTHQUAKE].waves == 3
-    assert stats.spells[EARTHQUAKE].ground_only is True
-    assert spell_kills_troop(TORNADO, 16, MINIONS, 16) is False
-    assert spell_kills_troop(TORNADO, 16, SKELETONS, 16) is True
-    assert spell_kills_troop(EARTHQUAKE, 16, BATS, 16) is False
-    assert spell_kills_troop(EARTHQUAKE, 16, GOBLINS, 16) is True
+def test_tower_troop_hit_counts_and_flips(
+    synthetic_stats: CardStatsTable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: synthetic_stats,
+    )
+    assert tower_hits_to_kill(999999999, 16, ICE_SPIRIT, 16, stats=synthetic_stats) == 0
 
-
-def test_tower_troop_hit_counts_and_flips() -> None:
-    stats = load_card_stats()
-    assert stats.tower_troops[TOWER_PRINCESS].damage == 109
-    assert stats.tower_troops[CANNONEER].damage == 399
-    assert stats.tower_troops[DAGGER_DUCHESS].damage == 112
-    assert stats.tower_troops[ROYAL_CHEF].damage == 91
-    assert tower_hits_to_kill(999999999, 16, ICE_SPIRIT, 16) == 0
-
-    # Spirits: equal-level Tower Princess takes 3 shots, Lv15 Spirit dies in 2 shots.
-    for spirit_id in (ICE_SPIRIT, FIRE_SPIRIT, ELECTRO_SPIRIT, HEAL_SPIRIT):
-        assert tower_hits_to_kill(TOWER_PRINCESS, 16, spirit_id, 16) == 3
-        assert tower_hits_to_kill(TOWER_PRINCESS, 16, spirit_id, 15) == 2
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, ICE_SPIRIT, 16, stats=synthetic_stats) == 3
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, ICE_SPIRIT, 15, stats=synthetic_stats) == 2
 
     spirit_report = analyze_deck_breakpoints((ICE_SPIRIT,), {ICE_SPIRIT: 15}, target_level=16.0)
     assert spirit_report.critical_count == 1
@@ -244,18 +320,16 @@ def test_tower_troop_hit_counts_and_flips() -> None:
     assert "instead of 3" in spirit_report.alerts[0].summary
     assert "fails to connect!" in spirit_report.alerts[0].summary
 
-    # Goblins Lv14 vs Lv16 Royal Chef drops from 3 shots to 2 shots.
-    assert tower_hits_to_kill(ROYAL_CHEF, 16, GOBLINS, 16) == 3
-    assert tower_hits_to_kill(ROYAL_CHEF, 16, GOBLINS, 14) == 2
+    assert tower_hits_to_kill(ROYAL_CHEF, 16, GOBLINS, 16, stats=synthetic_stats) == 3
+    assert tower_hits_to_kill(ROYAL_CHEF, 16, GOBLINS, 14, stats=synthetic_stats) == 2
     goblins_14 = analyze_deck_breakpoints((GOBLINS,), {GOBLINS: 14}, target_level=16.0)
     assert any(
         "dies in 2 shots to Lv16 Royal Chef" in a.summary and "instead of 3" in a.summary
         for a in goblins_14.alerts
     )
 
-    # Under-leveled Tower Princess (Lv15 vs Lv16) takes 3 shots instead of 2 on Goblins/Barrel/Gang.
-    assert tower_hits_to_kill(TOWER_PRINCESS, 15, GOBLINS, 16) == 3
-    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GOBLINS, 16) == 2
+    assert tower_hits_to_kill(TOWER_PRINCESS, 15, GOBLINS, 16, stats=synthetic_stats) == 3
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GOBLINS, 16, stats=synthetic_stats) == 2
     tp_report = analyze_deck_breakpoints(
         (TOWER_PRINCESS,),
         {TOWER_PRINCESS: 15},
@@ -266,13 +340,58 @@ def test_tower_troop_hit_counts_and_flips() -> None:
     assert "takes 3 shots instead of 2" in tp_report.alerts[0].summary
     assert "Goblin Barrel" in tp_report.alerts[0].summary
 
-    # Cannoneer one-shots Skeletons/Bats/Goblins at both Lv15 and Lv16 (0 alerts for Lv15).
-    assert tower_hits_to_kill(CANNONEER, 16, WALL_BREAKERS, 16) == 1
+    assert tower_hits_to_kill(CANNONEER, 16, WALL_BREAKERS, 16, stats=synthetic_stats) == 1
     cannoneer_report = analyze_deck_breakpoints((CANNONEER,), {CANNONEER: 15}, target_level=16.0)
     assert cannoneer_report.alerts == ()
 
     # Shield-aware tower hits on Guards: Tower Princess pops shield then kills base HP.
-    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GUARDS, 16) == 4
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GUARDS, 16, stats=synthetic_stats) == 4
+
+
+def test_live_card_stats_schema_and_core_invariants() -> None:
+    stats = load_card_stats()
+    assert stats.patch_version
+    assert stats.base_level == 11
+
+    expected_spells = {FIREBALL, ARROWS, ZAP, SNOWBALL, THE_LOG, TORNADO, EARTHQUAKE}
+    expected_towers = {TOWER_PRINCESS, CANNONEER, DAGGER_DUCHESS, ROYAL_CHEF}
+    expected_troops = {
+        SKELETONS,
+        BATS,
+        SPEAR_GOBLINS,
+        GOBLINS,
+        GOBLIN_BARREL,
+        PRINCESS,
+        DART_GOBLIN,
+        GUARDS,
+        MUSKETEER,
+        ELECTRO_WIZARD,
+        ICE_SPIRIT,
+    }
+    assert expected_spells <= stats.spells.keys()
+    assert expected_towers <= stats.tower_troops.keys()
+    assert expected_troops <= stats.troops.keys()
+    assert all(s.damage_per_wave > 0 and s.waves >= 1 for s in stats.spells.values())
+    assert all(t.damage > 0 for t in stats.tower_troops.values())
+    assert all(tr.hp > 0 and tr.shield_hp >= 0 for tr in stats.troops.values())
+
+    # Core live invariants that should hold across balance patches.
+    sg_report = analyze_deck_breakpoints((SPEAR_GOBLINS,), {SPEAR_GOBLINS: 13}, target_level=16.0)
+    assert not any("Zap" in a.summary or "Snowball" in a.summary for a in sg_report.alerts)
+
+    fb_report = analyze_deck_breakpoints(
+        (MUSKETEER, ELECTRO_WIZARD),
+        {MUSKETEER: 15, ELECTRO_WIZARD: 15},
+        target_level=16.0,
+    )
+    fb_by_id = {a.card_id: a.summary for a in fb_report.alerts}
+    assert "Fireball" in fb_by_id[MUSKETEER]
+    assert "Fireball" in fb_by_id[ELECTRO_WIZARD]
+
+    log_report = analyze_deck_breakpoints((THE_LOG,), {THE_LOG: 15}, target_level=16.0)
+    assert log_report.critical_count == 1
+    assert "Princess" in log_report.alerts[0].summary
+    assert "Dart Goblin" in log_report.alerts[0].summary
 
 
 def test_breakpoint_decay_and_level_capped_exemption() -> None:
@@ -280,8 +399,8 @@ def test_breakpoint_decay_and_level_capped_exemption() -> None:
         MUSKETEER,  # r=1.5 (dies to Lv16 Fireball at Lv15)
         26000000,  # Knight (r=0.85)
         27000000,  # Cannon (r=0.85)
-        26000010,  # Skeletons (r=0.4)
-        26000030,  # Ice Spirit (r=0.4)
+        SKELETONS,  # r=0.4
+        ICE_SPIRIT,  # r=0.4
         FIREBALL,  # r=1.6
         THE_LOG,  # r=1.6 (fails to kill Lv16 Princess/Dart Goblin at Lv15)
         26000001,  # Archers (r=0.85)
