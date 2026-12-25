@@ -644,13 +644,13 @@ def _load_scorer() -> SynergyScorer | None:
     return None
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def _fetch_live_player_raw(
     tag: str,
     _api_token: str,
     base_url: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Cache raw Supercell API player & battlelog payloads for 5 minutes per tag.
+    """Cache raw Supercell API player & battlelog payloads for 60 seconds per tag.
 
     ``_api_token`` uses a leading underscore so Streamlit excludes it from cache hashing.
     """
@@ -1083,6 +1083,8 @@ def main() -> None:
         st.toast(toast_msg, icon=toast_icon)
     if st.session_state.pop("high_ladder_toast", False):
         st.toast("High-ladder account detected — using Pure Meta mode", icon="🏆")
+    if st.session_state.pop("refresh_toast", False):
+        st.toast("Refreshing live player data...", icon="🔄")
 
     scorer = _load_scorer()
 
@@ -1137,10 +1139,18 @@ def main() -> None:
             elif not st.session_state["use_demo"]:
                 st.warning("Enter a valid Clash Royale #TAG (or tap **Try Demo** below).")
 
-    c_fmt, c_mode, c_pers, c_demo = st.columns(
-        [1.6, 1.4, 1.3, 0.9],
-        vertical_alignment="bottom",
-    )
+    has_live_tag = not st.session_state["use_demo"] and bool(st.session_state["active_tag"])
+    if has_live_tag:
+        c_fmt, c_mode, c_pers, c_demo, c_refresh = st.columns(
+            [1.5, 1.3, 1.2, 0.8, 0.8],
+            vertical_alignment="bottom",
+        )
+    else:
+        c_fmt, c_mode, c_pers, c_demo = st.columns(
+            [1.6, 1.4, 1.3, 0.9],
+            vertical_alignment="bottom",
+        )
+        c_refresh = None
     with c_fmt:
         format_options = list(_FORMAT_LABELS.keys())
         cur_fmt_val = str(st.session_state["selected_format"])
@@ -1183,6 +1193,15 @@ def main() -> None:
             st.session_state["use_demo"] = True
             st.session_state["active_tag"] = "DEMO"
             st.rerun()
+    if c_refresh is not None:
+        with c_refresh:
+            if st.button("🔄 Refresh", width="stretch"):
+                _fetch_live_player_raw.clear()
+                st.session_state["opt_cache"] = {}
+                st.session_state["roadmap_cache"] = {}
+                st.session_state["matchup_cache"] = {}
+                st.session_state["refresh_toast"] = True
+                st.rerun()
 
     game_format = GameFormat(str(st.session_state["selected_format"]))
     mode = ScoringMode(str(st.session_state["selected_mode"]))
