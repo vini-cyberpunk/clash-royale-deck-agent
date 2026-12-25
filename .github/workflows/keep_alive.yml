@@ -21,7 +21,7 @@ jobs:
 
       - name: Wake Streamlit app if sleeping
         env:
-          APP_URL: "https://clash-royale-deck-agent-loyrmrtcsijxet7frsjpqh.streamlit.app/"
+          APP_URL: "https://clash-royale-deck-agent.streamlit.app/"
         run: |
           python - <<'EOF'
           import os
