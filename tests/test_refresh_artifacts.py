@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -183,3 +184,88 @@ def test_refresh_artifacts_promotes_and_writes_metadata_when_gates_pass(
         "ece": 0.012,
         "anti_bullshit_auroc": 0.99,
     }
+
+
+def test_merge_rolling_matches_dedups_and_prunes_stale_rows() -> None:
+    anchor = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    now_sec = int(anchor.timestamp())
+    existing_df = pd.DataFrame(
+        [
+            {
+                "match_id": "stale_20d",
+                "battle_time_sec": now_sec - 20 * 86400,
+                "pool": "equal_level",
+            },
+            {"match_id": "keep_5d", "battle_time_sec": now_sec - 5 * 86400, "pool": "equal_level"},
+            {"match_id": "dup_2d", "battle_time_sec": now_sec - 2 * 86400, "pool": "equal_level"},
+        ]
+    )
+    new_df = pd.DataFrame(
+        [
+            {"match_id": "dup_2d", "battle_time_sec": now_sec - 2 * 86400, "pool": "equal_level"},
+            {"match_id": "fresh_1h", "battle_time_sec": now_sec - 3600, "pool": "equal_level"},
+        ]
+    )
+
+    merged = refresh.merge_rolling_matches(
+        existing_df,
+        new_df,
+        rolling_days=14,
+        now_utc=anchor,
+    )
+    ids = merged["match_id"].tolist()
+    assert "stale_20d" not in ids
+    assert ids == ["keep_5d", "dup_2d", "fresh_1h"]
+
+
+def test_refresh_artifacts_merges_existing_rolling_parquet(tmp_path: Path) -> None:
+    anchor = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    now_sec = int(anchor.timestamp())
+    matches_out = tmp_path / "data" / "raw" / "matches.parquet"
+    matches_out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {"match_id": "old_20d", "battle_time_sec": now_sec - 20 * 86400, "pool": "equal_level"},
+            {"match_id": "keep_3d", "battle_time_sec": now_sec - 3 * 86400, "pool": "equal_level"},
+        ]
+    ).to_parquet(matches_out, index=False)
+
+    def _fake_crawl(**kwargs: Any) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "match_id": "keep_3d",
+                    "battle_time_sec": now_sec - 3 * 86400,
+                    "pool": "equal_level",
+                },
+                {"match_id": "new_1h", "battle_time_sec": now_sec - 3600, "pool": "equal_level"},
+            ]
+        )
+
+    def _fake_train(
+        matches_df: pd.DataFrame,
+        meta_decks: list[Any],
+        *,
+        models_dir: Path,
+    ) -> dict[str, Any]:
+        _write_staged_models(models_dir)
+        return _passing_report()
+
+    result = refresh.refresh_artifacts(
+        rolling_days=14,
+        matches_output=matches_out,
+        meta_output=tmp_path / "data" / "meta_decks.parquet",
+        models_dir=tmp_path / "models",
+        artifacts_dir=tmp_path / "artifacts",
+        crawl_fn=_fake_crawl,
+        build_corpus_fn=lambda df: _fake_corpus_df(200),
+        load_meta_fn=lambda path: [],
+        train_fn=_fake_train,
+        now_utc=anchor,
+        refreshed_at_utc="2026-12-25T12:00:00Z",
+    )
+    assert result.promoted is True
+    assert result.metadata is not None
+    assert result.metadata["total_matches"] == 2  # keep_3d + new_1h (old_20d pruned, dup merged)
+    persisted = pd.read_parquet(matches_out)
+    assert persisted["match_id"].tolist() == ["keep_3d", "new_1h"]

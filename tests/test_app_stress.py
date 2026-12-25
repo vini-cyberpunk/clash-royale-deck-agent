@@ -391,6 +391,11 @@ def test_tab3_starter_prompt_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Provider:" not in assistant_reply
     # Starter buttons disappear once chat_history is non-empty.
     assert not any("Build my best Ladder deck" in btn.label for btn in at.button)
+    # Tab 3 renders Loss Diagnosis gracefully and app stays at exactly 4 tabs.
+    assert len(at.tabs) == 4
+    assert any("Recent 1v1 Loss Diagnosis" in ex.label for ex in at.expander)
+    joined_captions = "\n".join(el.value for el in at.caption)
+    assert "unlock loss diagnosis" in joined_captions
 
 
 def test_tab4_opponent_scout_demo_and_hostile_tags(monkeypatch: pytest.MonkeyPatch) -> None:
