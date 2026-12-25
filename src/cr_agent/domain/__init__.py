@@ -18,6 +18,12 @@ from cr_agent.domain.cards import (
     get_card_metadata,
     get_safe_substitutes,
 )
+from cr_agent.domain.economy import (
+    BASE_LEVEL_BY_RARITY,
+    UPGRADE_COSTS,
+    UpgradeCost,
+    compute_upgrade_cost,
+)
 from cr_agent.domain.interactions import (
     BREAKPOINT_DECAY_RATE,
     FIREBALL_ONE_SHOT_VICTIMS,
@@ -44,6 +50,7 @@ from cr_agent.domain.synergy import (
 __all__ = [
     "ALLOWED_COMPETITIVE_TYPES",
     "BANNED_MODE_TOKENS",
+    "BASE_LEVEL_BY_RARITY",
     "BREAKPOINT_DECAY_RATE",
     "CARD_REGISTRY",
     "ESSENTIAL_DECK_CHECKS",
@@ -57,6 +64,7 @@ __all__ = [
     "SPELL_THRESHOLD_MISSES",
     "SUBSTITUTION_GROUPS",
     "TOWER_TROOP_NAMES",
+    "UPGRADE_COSTS",
     "ZAP_ONE_SHOT_VICTIMS",
     "BreakpointAlert",
     "BreakpointReport",
@@ -65,10 +73,12 @@ __all__ = [
     "DeckArchetype",
     "MatchPool",
     "SynergyReport",
+    "UpgradeCost",
     "analyze_deck_breakpoints",
     "analyze_deck_synergy",
     "classify_deck_archetype",
     "classify_match_pool",
+    "compute_upgrade_cost",
     "deck_average_elixir",
     "four_card_cycle_cost",
     "get_card_metadata",
