@@ -229,3 +229,57 @@ def test_upgrade_roadmap_supports_ladder_and_seasonal_arena() -> None:
     assert seasonal_roi.baseline_q_set > 0.0
     assert all(u.delta_q_set > 0.0 for u in seasonal_roi.card_upgrades)
     assert all(f.delta_q_set > 0.0 for f in seasonal_roi.form_unlocks)
+
+
+def test_real_maxed_fixture_and_parquet_returns_non_empty_evos_heroes_and_personalization() -> None:
+    import pandas as pd
+
+    from cr_agent.scoring import MetaDeck
+
+    parquet_path = Path(__file__).resolve().parents[1] / "artifacts" / "meta_decks.parquet"
+    df = pd.read_parquet(parquet_path)
+    meta_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["archetype"]),
+            card_ids=tuple(int(x) for x in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(x) for x in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(x) for x in row["required_hero_card_ids"]),
+        )
+        for row in df.to_dict(orient="records")
+    ]
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    battlelog = [
+        BattleLogEntry.model_validate(entry)
+        for entry in json.loads((_FIXTURES_DIR / "battlelog.json").read_text(encoding="utf-8"))
+    ]
+    playstyle = profile_playstyle(player, battlelog)
+
+    rm_meta = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.HIGH_LADDER,
+        personalization_strength=0.0,
+    )
+    rm_pers = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.HIGH_LADDER,
+        personalization_strength=1.0,
+    )
+
+    assert rm_meta.evo_unlocks, "Expected non-empty Evolution picks on maxed fixture"
+    assert rm_meta.hero_unlocks, "Expected non-empty Hero picks on maxed fixture"
+    assert rm_meta.elapsed_seconds < 4.0
+    for item in [*rm_meta.evo_unlocks, *rm_meta.hero_unlocks]:
+        assert item.reason_label
+        assert item.card_current_level > 0
+        assert item.meta_deck_usage_count > 0
+    assert rm_meta.baseline_q_set != rm_pers.baseline_q_set

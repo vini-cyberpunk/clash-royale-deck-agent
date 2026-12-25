@@ -478,3 +478,58 @@ def test_synergy_scorer_and_deck_set_score_formula() -> None:
     expected = 0.70 * 70.0 + 0.20 * 40.0 + 0.10 * 100.0
     assert math.isclose(set_score.total_score, expected, abs_tol=1e-9)
     assert set_score.archetype_diversity == pytest.approx(1.0)
+
+
+def test_form_slot_dedup_champion_exclusion_and_arena_capped_denominator() -> None:
+    ps = _neutral_playstyle(target_level=16.0)
+
+    # Duplicate hero IDs and a base Champion listed in required_hero_card_ids.
+    cards_with_champ = (*_HOG_26[:7], 26000065)  # 26000065 = Mighty Miner (Champion)
+    profile_10plus = _make_profile(
+        card_ids=cards_with_champ,
+        evo_levels={27000000: 1, 26000010: 1, 26000014: 2},
+    )
+    dup_hero_deck = _base_hog_deck(
+        card_ids=cards_with_champ,
+        required_evo_card_ids=(27000000, 27000000),
+        required_hero_card_ids=(26000014, 26000014, 26000065),
+    )
+    b_dup = evaluate_deck(dup_hero_deck, profile_10plus, ps, meta_percentile=0.5)
+    assert b_dup.active_evolutions == (27000000,)
+    assert b_dup.active_heroes == (26000014,)
+    assert 26000065 not in b_dup.missing_heroes
+    assert b_dup.evo_tower_score == pytest.approx(1.0)
+
+    # Arena 3-4 (1 Evo slot only): owning 1 Evo achieves E = 1.0 even if meta deck lists 2E+1H.
+    full_meta_deck = _base_hog_deck(
+        required_evo_card_ids=(27000000, 26000010),
+        required_hero_card_ids=(26000014,),
+    )
+    arena3_profile = _make_profile(evo_levels={27000000: 1}).model_copy(
+        update={"trophies": 900}
+    )
+    b_a3 = evaluate_deck(full_meta_deck, arena3_profile, ps, meta_percentile=0.5)
+    assert b_a3.active_evolutions == (27000000,)
+    assert b_a3.evo_tower_score == pytest.approx(1.0)
+
+    # Arena 5-9 (1 Evo + 1 Hero slot): filling both achieves E = 1.0 even if meta deck lists 2E+1H.
+    arena6_profile = _make_profile(evo_levels={27000000: 1, 26000014: 2}).model_copy(
+        update={"trophies": 2000}
+    )
+    b_a6 = evaluate_deck(full_meta_deck, arena6_profile, ps, meta_percentile=0.5)
+    assert b_a6.active_evolutions == (27000000,)
+    assert b_a6.active_heroes == (26000014,)
+    assert b_a6.evo_tower_score == pytest.approx(1.0)
+
+    # Champion Evolution (Archer Queen 26000072) uses 1 Evo + 1 Hero/Champ = 2 of 3 slots
+    # in Arena 10+, leaving the Wild slot open for 1 unrelated valid Hero.
+    from cr_agent.scoring.evaluator import _cap_active_forms
+
+    evos_aq, heroes_aq = _cap_active_forms(
+        (26000072,),
+        (26000014, 26000014, 26000072),
+        {26000072},
+        (2, 2, 3),
+    )
+    assert evos_aq == (26000072,)
+    assert heroes_aq == (26000014,)

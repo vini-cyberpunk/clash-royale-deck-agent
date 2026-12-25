@@ -248,3 +248,34 @@ def test_skill_transfer_favors_unseen_drill_cycle_over_golem_beatdown() -> None:
         res_meta.solutions[0].set_score.total_score
         != pytest.approx(res_comfort.solutions[0].set_score.total_score, abs=1e-4)
     )
+
+
+def test_mastery_fractional_progress_and_l1_skill_normalization() -> None:
+    # Raw task-point progress (500/1000 -> +0.5 level, NOT (500-4)/(1000-4)).
+    profile = _make_profile_with_badges(
+        {26000010: 16, 26000009: 16},  # Skeletons (cycle=1.5 raw) vs Golem (beatdown=1.25 raw)
+        [
+            {
+                "name": "MasterySkeletons",
+                "level": 4,
+                "maxLevel": 10,
+                "progress": 500,
+                "target": 1000,
+            },
+            {"name": "MasteryGolem", "level": 4, "maxLevel": 10, "progress": 1200, "target": 1000},
+        ],
+    )
+    mastery = extract_card_mastery_scores(profile)
+    assert mastery[26000010] == pytest.approx(0.45)  # (4 + 0.5) / 10
+    assert mastery[26000009] == pytest.approx(0.50)  # (4 + min(1.0, 1.2)) / 10
+
+    # With equal mastery scores, L1-normalized card vectors must give equal skill weights.
+    equal_profile = _make_profile_with_badges(
+        {26000010: 16, 26000009: 16},
+        [
+            {"name": "MasterySkeletons", "level": 8, "maxLevel": 10, "progress": 8},
+            {"name": "MasteryGolem", "level": 8, "maxLevel": 10, "progress": 8},
+        ],
+    )
+    ps_eq = profile_playstyle(equal_profile, [])
+    assert ps_eq.skill_vector["cycle_micro"] == pytest.approx(ps_eq.skill_vector["heavy_beatdown"])

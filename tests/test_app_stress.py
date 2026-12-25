@@ -331,6 +331,9 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
     forms_md = "\n".join(el.value for el in at.markdown)
     assert "Next Evolutions to Unlock" in forms_md
     assert "Next Heroes to Unlock" in forms_md
+    assert "cr-roi-card evo" in forms_md
+    assert "cr-roi-card hero" in forms_md
+    assert "Unlocks" in forms_md
 
     # Changing Personalization invalidates roadmap_key (cache misses until recomputed).
     pers_sel = next(s for s in at.selectbox if s.label == "Personalization")
@@ -339,6 +342,34 @@ def test_tab2_zero_input_per_rarity_roi_guide(monkeypatch: pytest.MonkeyPatch) -
     assert any(
         "Compute Upgrade Roadmap (Top 5)" in info.value for info in at.info
     )
+
+
+def test_live_refresh_is_session_scoped_and_clears_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CR_API_TOKEN", "synthetic-token")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("FEEDBACK_WEBHOOK_URL", raising=False)
+
+    at = AppTest.from_file(_APP_PATH, default_timeout=20)
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/players/%23ARENA1"
+        ).mock(return_value=httpx.Response(200, json=_arena1_player_payload()))
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/players/%23ARENA1/battlelog"
+        ).mock(return_value=httpx.Response(200, json=[]))
+
+        at.session_state["use_demo"] = False
+        at.session_state["active_tag"] = "#ARENA1"
+        at.session_state["chat_history"] = [("user", "hi"), ("assistant", "hello")]
+        at.run()
+        assert not at.exception
+        assert at.session_state["refresh_nonce"] == 0
+
+        _find_button(at, "Refresh").click().run()
+        assert not at.exception
+        assert at.session_state["refresh_nonce"] == 1
+        assert at.session_state["chat_history"] == []
 
 
 def test_tab3_starter_prompt_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
