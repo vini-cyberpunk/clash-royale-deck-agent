@@ -368,6 +368,21 @@ class ClashRoyaleClient:
         payload = await self.get_cards_raw()
         return CardCatalogResponse.model_validate(payload)
 
+    async def get_clan_members_raw(self, clan_tag: str) -> list[dict[str, Any]]:
+        """Fetch raw member entries for ``GET /clans/{clan_tag}/members``."""
+        normalized = normalize_player_tag(clan_tag)
+        encoded = quote(normalized, safe="")
+        payload = await self.request_json(
+            f"clans/{encoded}/members",
+            not_found_as_invalid_tag=True,
+            tag_context=normalized,
+        )
+        if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+            return [item for item in payload["items"] if isinstance(item, dict)]
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        raise ClashRoyaleAPIError("Unexpected payload shape for clan members")
+
     async def get_leaderboards(self) -> LeaderboardListResponse:
         """Fetch and validate available leaderboards."""
         payload = await self.request_json("leaderboards")
