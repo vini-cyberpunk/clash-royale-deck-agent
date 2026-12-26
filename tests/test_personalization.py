@@ -33,7 +33,7 @@ _DRILL_CYCLE = (
     28000009,  # Poison
     28000017,  # Giant Snowball
     26000000,  # Knight
-    26000095,  # Goblin Demolisher
+    26000023,  # Ice Wizard (2nd air defense for realistic Drill Cycle)
 )
 _GOLEM_BEATDOWN = (
     26000009,  # Golem

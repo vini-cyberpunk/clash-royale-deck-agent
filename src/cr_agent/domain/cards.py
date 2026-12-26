@@ -287,7 +287,7 @@ _ALL_CARDS: Final[tuple[CardMetadata, ...]] = (
     _meta(26000102, "Berserker", 2, frozenset({_CY}), _M),
     _meta(26000103, "Boss Bandit", 6, frozenset({_CH}), _M),
     _meta(26000106, "Ronin", 5, frozenset({_SP}), _M),
-    _meta(26000107, "Minion Giant", 4, frozenset({_AD}), _M),
+    _meta(26000107, "Minion Giant", 4, frozenset({_WC}), _WC_S),
     _meta(26000108, "Barbarian King", 7, frozenset({_CH}), _M),
     # Buildings (27000xxx)
     _meta(27000000, "Cannon", 3, frozenset({_BL}), _M),

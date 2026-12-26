@@ -72,6 +72,7 @@ def test_level_sensitivity_weights_match_domain_tiers() -> None:
         26000024,  # Royal Giant
         26000006,  # Balloon
         27000008,  # X-Bow
+        26000107,  # Minion Giant
     ]
     core_ids = [
         26000000,  # Knight
@@ -125,6 +126,9 @@ def test_safe_substitutes_symmetric_and_excludes_self() -> None:
 
     assert CardRole.SMALL_SPELL in get_card_metadata(28000011).roles
     assert CardRole.BIG_SPELL in get_card_metadata(28000000).roles
+    mg = get_card_metadata(26000107)
+    assert CardRole.WIN_CONDITION in mg.roles
+    assert CardRole.AIR_DEFENSE not in mg.roles
 
 
 def test_deck_average_elixir_skips_mirror_none() -> None:

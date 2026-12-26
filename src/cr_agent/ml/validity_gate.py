@@ -271,7 +271,9 @@ class DeckValidityGate:
         n_neg = len(neg_decks)
         x_pos = np.zeros((n_pos, len(VALIDITY_FEATURE_NAMES)), dtype=np.float32)
         x_neg = np.zeros((n_neg, len(VALIDITY_FEATURE_NAMES)), dtype=np.float32)
-        if n_pos >= 10:
+        # Use OOF co-occurrence stats when the corpus is large enough (>= 50 unique decks);
+        # on tiny (< 50) corpora, 5-fold splits drop too many pairs and invert LR signs.
+        if n_pos >= 50:
             n_splits = min(n_oof_folds, n_pos)
             kf = KFold(n_splits=n_splits, shuffle=True, random_state=self.random_state)
             for fold_id, (fold_train_idx, fold_val_idx) in enumerate(kf.split(np.arange(n_pos))):

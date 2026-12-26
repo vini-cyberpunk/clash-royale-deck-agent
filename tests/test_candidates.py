@@ -71,6 +71,11 @@ def _make_profile(card_levels: dict[int, int]) -> PlayerProfile:
         ELECTRO_WIZARD: ("legendary", 8, 8),
         BANDIT: ("legendary", 8, 8),
         ROYAL_GHOST: ("legendary", 8, 8),
+        26000017: ("rare", 14, 2),  # Wizard
+        26000007: ("epic", 11, 5),  # Witch
+        26000045: ("epic", 11, 5),  # Executioner
+        26000051: ("legendary", 8, 8),  # Ram Rider
+        28000003: ("rare", 14, 2),  # Rocket
         ELECTRO_SPIRIT: ("common", 16, 0),
         FIRECRACKER: ("common", 16, 0),
         CANNON: ("common", 16, 0),
@@ -454,3 +459,66 @@ def test_safe_non_core_swaps_still_generate_cleanly() -> None:
     assert len(bs_variants) == 1
     assert POISON in bs_variants[0].card_ids
     assert FIREBALL not in bs_variants[0].card_ids
+
+
+def test_reset_ranged_subrole_and_elixir_delta_guards() -> None:
+    wizard = 26000017
+    witch = 26000007
+    executioner = 26000045
+    ram_rider = 26000051
+    rocket = 28000003
+
+    # P.E.K.K.A Ram Bridge Spam: under-leveled E-Wiz must NEVER swap for Wizard/Witch/Executioner.
+    pekka_ram = MetaDeck(
+        deck_id="pekka_ram",
+        name="PEKKA Ram",
+        card_ids=(PEKKA, ram_rider, ELECTRO_WIZARD, BANDIT, ROYAL_GHOST, MINIONS, ZAP, FIREBALL),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=270,
+        matches=500,
+    )
+    ewiz_profile = _make_profile(
+        {
+            PEKKA: 16,
+            ram_rider: 16,
+            ELECTRO_WIZARD: 13,  # under-leveled (-3)
+            BANDIT: 16,
+            ROYAL_GHOST: 16,
+            MINIONS: 16,
+            ZAP: 16,
+            FIREBALL: 16,
+            wizard: 16,
+            witch: 16,
+            executioner: 16,
+            rocket: 16,
+        }
+    )
+    variants = generate_safe_one_card_variants(pekka_ram, ewiz_profile, max_deficit=1.0)
+    for var in variants:
+        assert wizard not in var.card_ids
+        assert witch not in var.card_ids
+        assert executioner not in var.card_ids
+
+    # Elixir delta > 1 guard: Fireball (4) -> Rocket (6) is blocked.
+    hog_deck = MetaDeck(
+        deck_id="hog_rocket_block",
+        name="Hog Cycle",
+        card_ids=(HOG_RIDER, MUSKETEER, ARCHERS, CANNON, ICE_SPIRIT, SKELETONS, FIREBALL, THE_LOG),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    rocket_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 12,
+            THE_LOG: 16,
+            rocket: 16,
+        }
+    )
+    assert generate_safe_one_card_variants(hog_deck, rocket_profile, max_deficit=1.0) == []

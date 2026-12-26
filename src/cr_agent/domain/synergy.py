@@ -349,10 +349,30 @@ def analyze_deck_synergy(
     checks_passed = tuple(name for name in ESSENTIAL_DECK_CHECKS if check_results[name])
     checks_missing = tuple(name for name in ESSENTIAL_DECK_CHECKS if not check_results[name])
 
+    # Structural sanity penalties applied to ALL decks (including unsubstituted corpus decks).
+    standard_anti_count = len(anti_synergies) - (1 if has_brick_risk else 0)
+    structural_penalty = 0.0
+    if not check_results["win_condition"]:
+        anti_synergies.append("Deck lacks a win condition")
+        structural_penalty += 0.25
+    has_any_spell = any(m.is_spell for m in metas)
+    if not has_any_spell:
+        anti_synergies.append("Deck has no spells")
+        structural_penalty += 0.25
+    elif not check_results["small_spell"]:
+        anti_synergies.append("Deck lacks a small spell")
+        structural_penalty += 0.08
+    if not check_results["air_defense"]:
+        anti_synergies.append("Deck has weak air defense (<= 1 air-targeting card)")
+        structural_penalty += 0.15
+
     check_ratio = len(checks_passed) / float(len(ESSENTIAL_DECK_CHECKS))
     motif_bonus = min(0.25, 0.10 * len(motifs))
-    standard_anti_count = len(anti_synergies) - (1 if has_brick_risk else 0)
-    anti_penalty = 0.20 * standard_anti_count + (0.12 if has_brick_risk else 0.0)
+    anti_penalty = (
+        0.20 * standard_anti_count
+        + (0.12 if has_brick_risk else 0.0)
+        + structural_penalty
+    )
     domain_score = max(0.0, min(1.0, 0.75 * check_ratio + motif_bonus - anti_penalty))
 
     return SynergyReport(

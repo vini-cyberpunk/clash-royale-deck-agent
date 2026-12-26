@@ -261,7 +261,7 @@ def test_build_meta_corpus_aggregation_and_loader(tmp_path: Path) -> None:
     assert top_row["wins"] == 9
     assert top_row["matches"] == 12
     assert top_row["raw_win_rate"] == pytest.approx(0.75)
-    assert top_row["smoothed_win_rate"] == pytest.approx((9 + 15) / (12 + 30))
+    assert top_row["smoothed_win_rate"] == pytest.approx((9 + 75) / (12 + 150))
 
     parquet_path = tmp_path / "meta_decks.parquet"
     corpus.to_parquet(parquet_path, index=False)

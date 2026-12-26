@@ -310,3 +310,40 @@ def test_starting_hand_brick_probability_anti_synergy_and_penalty() -> None:
     assert compute_brick_probability(five_heavy) == pytest.approx(5.0 / 70.0)
     safe_report = analyze_deck_synergy(five_heavy, DeckArchetype.BEATDOWN)
     assert all("brick risk" not in s for s in safe_report.anti_synergies)
+
+
+def test_structural_sanity_penalties_apply_to_unsubstituted_decks() -> None:
+    # 0 spells, 0 win conditions, <=1 air defense (unsubstituted!).
+    broken_no_spell_no_wc = (
+        26000000,  # Knight
+        26000011,  # Valkyrie
+        26000010,  # Skeletons
+        26000030,  # Ice Spirit
+        26000038,  # Ice Golem
+        27000000,  # Cannon
+        26000014,  # Musketeer (only 1 AD!)
+        26000046,  # Bandit
+    )
+    rep = analyze_deck_synergy(broken_no_spell_no_wc, DeckArchetype.HYBRID, is_substituted=False)
+    assert "Deck lacks a win condition" in rep.anti_synergies
+    assert "Deck has no spells" in rep.anti_synergies
+    assert "Deck has weak air defense (<= 1 air-targeting card)" in rep.anti_synergies
+    assert rep.domain_synergy_score == 0.0
+
+    # Big spell only (Rocket) with no small spell -> -0.08 penalty & warning (NOT -0.25!).
+    no_small_spell_bait = (
+        26000011,  # Valkyrie
+        26000026,  # Princess (AD)
+        26000030,  # Ice Spirit
+        26000040,  # Dart Goblin (AD)
+        26000041,  # Goblin Gang (AD, TK)
+        27000000,  # Cannon (Building)
+        28000003,  # Rocket (Big Spell)
+        28000004,  # Goblin Barrel (WC)
+    )
+    bait_rep = analyze_deck_synergy(no_small_spell_bait, DeckArchetype.BAIT, is_substituted=False)
+    assert "Deck lacks a small spell" in bait_rep.anti_synergies
+    assert "Deck has no spells" not in bait_rep.anti_synergies
+    # 6/7 checks passed, 1 motif (+0.10), -0.08 missing small spell.
+    expected = 0.75 * (6.0 / 7.0) + 0.10 - 0.08
+    assert bait_rep.domain_synergy_score == pytest.approx(expected, abs=1e-4)

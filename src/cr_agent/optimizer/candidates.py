@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Final
 
 from cr_agent.domain.cards import get_card_metadata, get_safe_substitutes
 from cr_agent.domain.synergy import analyze_deck_synergy, get_locked_card_ids
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.profiler.playstyle import compute_target_level
 from cr_agent.scoring.evaluator import MetaDeck, check_deck_feasibility
+
+# Ranged stun/reset units must never be swapped out for non-reset heavy splash.
+_RESET_RANGED_IDS: Final[frozenset[int]] = frozenset(
+    {
+        26000042,  # Electro Wizard
+        26000063,  # Electro Dragon
+        26000052,  # Zappies
+    }
+)
+_NON_RESET_HEAVY_SPLASH_IDS: Final[frozenset[int]] = frozenset(
+    {
+        26000017,  # Wizard
+        26000007,  # Witch
+        26000045,  # Executioner
+    }
+)
 
 
 def generate_safe_one_card_variants(
@@ -69,9 +86,39 @@ def generate_safe_one_card_variants(
             if old_level is not None and new_level <= old_level:
                 continue
 
+            # Preserve reset/stun sub-role on ranged air defenses.
+            if old_id in _RESET_RANGED_IDS and new_id in _NON_RESET_HEAVY_SPLASH_IDS:
+                continue
+
             swapped_cards = list(deck.card_ids)
             swapped_cards[slot_idx] = new_id
             new_meta = get_card_metadata(new_id)
+
+            # Reject large elixir swings (> 1 elixir) that break deck tempo.
+            old_elixir = (
+                elixir_overrides[old_id]
+                if elixir_overrides is not None and old_id in elixir_overrides
+                else (
+                    owned_old.elixir_cost
+                    if owned_old is not None and owned_old.elixir_cost is not None
+                    else old_meta.elixir_cost
+                )
+            )
+            new_elixir = (
+                elixir_overrides[new_id]
+                if elixir_overrides is not None and new_id in elixir_overrides
+                else (
+                    owned_new.elixir_cost
+                    if owned_new.elixir_cost is not None
+                    else new_meta.elixir_cost
+                )
+            )
+            if (
+                old_elixir is not None
+                and new_elixir is not None
+                and abs(new_elixir - old_elixir) > 1
+            ):
+                continue
             req_evos = tuple(cid for cid in deck.required_evo_card_ids if cid != old_id)
             req_heroes = tuple(cid for cid in deck.required_hero_card_ids if cid != old_id)
             variant = MetaDeck(

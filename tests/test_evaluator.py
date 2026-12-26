@@ -337,21 +337,32 @@ def test_evolution_and_hero_bitmask_monotonicity() -> None:
 
 def test_empirical_bayes_percentiles_and_level_capped_mode() -> None:
     assert empirical_bayes_win_rate(0, 0) == pytest.approx(0.5)
-    assert empirical_bayes_win_rate(30, 30) == pytest.approx(0.75)
+    assert empirical_bayes_win_rate(30, 30) == pytest.approx((30.0 + 75.0) / 180.0)
 
     d_low = _base_hog_deck(deck_id="low", wins=200, matches=500)
     d_mid = _base_hog_deck(deck_id="mid", wins=250, matches=500)
     d_high = _base_hog_deck(deck_id="high", wins=300, matches=500)
     pct = compute_corpus_percentiles([d_low, d_mid, d_high])
-    assert pct["low"] == pytest.approx(0.0)
+    # Equal match counts -> pop_pct = 0.5 for all three; rate_pct = 0.0 / 0.5 / 1.0.
+    assert pct["low"] == pytest.approx(0.65 * 0.0 + 0.35 * 0.5)
     assert pct["mid"] == pytest.approx(0.5)
-    assert pct["high"] == pytest.approx(1.0)
+    assert pct["high"] == pytest.approx(0.65 * 1.0 + 0.35 * 0.5)
 
     ties = compute_corpus_percentiles(
         [d_mid, _base_hog_deck(deck_id="mid2", wins=250, matches=500)]
     )
     assert ties["mid"] == pytest.approx(0.5)
     assert ties["mid2"] == pytest.approx(0.5)
+
+    # High-volume proven deck (N=1,494, 55.5% WR) strictly outranks fluke (N=30, 83.3% WR).
+    proven = _base_hog_deck(deck_id="proven", wins=829, matches=1494)
+    fluke = _base_hog_deck(deck_id="fluke", wins=25, matches=30)
+    filler = [
+        _base_hog_deck(deck_id=f"mid_{i}", wins=20 + i, matches=40 + i * 5)
+        for i in range(6)
+    ]
+    pop_pct = compute_corpus_percentiles([proven, fluke, *filler])
+    assert pop_pct["proven"] > pop_pct["fluke"]
 
     ps = _neutral_playstyle(target_level=16.0)
     maxed = _make_profile()
@@ -445,10 +456,42 @@ def test_empirical_bayes_percentiles_and_level_capped_mode() -> None:
         meta_percentile=0.5,
         mode=ScoringMode.GENERAL,
     )
-    # 1 swap drops DefaultSynergyScorer by 0.20, blended 50/50 -> S drops by 0.10.
+    # Unconditional 1-swap penalty: DefaultSynergyScorer no longer double-counts,
+    # so evaluate_deck applies -0.10 directly to synergy_score (meta=0.50 -> no shrink).
     # HIGH_LADDER weights S at 0.20 (2.0 pts) vs. GENERAL at 0.10 (1.0 pt).
     assert (hl_base_sub.total_score - hl_sub.total_score) == pytest.approx(2.0, abs=1e-2)
     assert (gen_base_sub.total_score - gen_sub.total_score) == pytest.approx(1.0, abs=1e-2)
+
+    # Custom/ML scorer also receives BOTH M shrinkage (0.80^swaps) AND -0.10 synergy penalty.
+    class _ConstantMlScorer:
+        def score(self, _deck: MetaDeck) -> float:
+            return 0.70
+
+    ml_base = evaluate_deck(
+        _base_hog_deck(deck_id="ml_base", card_ids=valid_sub_cards, wins=250, matches=500),
+        sub_profile,
+        ps,
+        meta_percentile=0.95,
+        mode=ScoringMode.GENERAL,
+        synergy_scorer=_ConstantMlScorer(),
+    )
+    ml_sub = evaluate_deck(
+        _base_hog_deck(
+            deck_id="ml_sub",
+            card_ids=valid_sub_cards,
+            wins=250,
+            matches=500,
+            is_substituted=True,
+            substitutions_count=1,
+        ),
+        sub_profile,
+        ps,
+        meta_percentile=0.95,
+        mode=ScoringMode.GENERAL,
+        synergy_scorer=_ConstantMlScorer(),
+    )
+    assert ml_sub.meta_score == pytest.approx(0.50 + (0.95 - 0.50) * 0.80, abs=1e-6)
+    assert ml_sub.synergy_score == pytest.approx(ml_base.synergy_score - 0.10, abs=1e-6)
 
 
 def test_synergy_scorer_and_deck_set_score_formula() -> None:
@@ -839,3 +882,30 @@ def test_win_condition_floor_penalty_crushes_severe_deficit() -> None:
         mode=ScoringMode.LEVEL_CAPPED,
     )
     assert b_capped_minus_5.total_score == pytest.approx(b_capped_max.total_score)
+
+
+def test_minion_giant_triggers_win_condition_floor_penalty() -> None:
+    minion_giant = 26000107
+    mg_cards = (
+        26000000,  # Knight
+        26000010,  # Skeletons
+        26000023,  # Ice Wizard
+        26000049,  # Bats
+        minion_giant,
+        27000000,  # Cannon
+        28000007,  # Lightning
+        28000015,  # Barbarian Barrel
+    )
+    mg_deck = _base_hog_deck(deck_id="mg_cycle", card_ids=mg_cards)
+    ps = _neutral_playstyle(target_level=16.0)
+    b_mg_16 = evaluate_deck(mg_deck, _make_profile(card_ids=mg_cards), ps, meta_percentile=0.5)
+    b_mg_11 = evaluate_deck(
+        mg_deck,
+        _make_profile(card_ids=mg_cards, norm_levels={minion_giant: 11}),
+        ps,
+        meta_percentile=0.5,
+    )
+    base_11 = math.exp(-0.35 * b_mg_11.weighted_deficit)
+    expected_floor = math.exp(-0.28 * ((5.0 - 2.0) ** 1.5))
+    assert b_mg_11.level_score == pytest.approx(base_11 * expected_floor, abs=1e-9)
+    assert b_mg_11.level_score < 0.25 * b_mg_16.level_score

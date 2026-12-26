@@ -35,9 +35,11 @@ from cr_agent.profiler.playstyle import (
 )
 
 DEFAULT_TOWER_TROOP_ID: Final[int] = 159000000  # Tower Princess
-DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES: Final[float] = 30.0
+DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES: Final[float] = 150.0
 DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE: Final[float] = 0.50
 DEFAULT_LEVEL_DECAY_LAMBDA: Final[float] = 0.35
+_SWAP_META_SHRINK_FACTOR: Final[float] = 0.80
+_SWAP_SYNERGY_PENALTY: Final[float] = 0.10
 
 _SUB_MIN_ELIXIR: Final[float] = 2.4
 _SUB_MAX_ELIXIR: Final[float] = 4.6
@@ -151,16 +153,18 @@ class _BatchSynergyScorer(Protocol):
 
 
 class DefaultSynergyScorer:
-    """Rule-based synergy baseline: 1.0 for unmodified meta decks, penalized per swap."""
+    """Rule-based synergy baseline returning ``1.0`` (swap penalty applied in ``evaluate_deck``)."""
 
-    def __init__(self, penalty_per_swap: float = 0.20) -> None:
+    def __init__(self, penalty_per_swap: float = 0.0) -> None:
         if not (0.0 <= penalty_per_swap <= 1.0):
             raise ValueError(f"penalty_per_swap must be in [0, 1], got {penalty_per_swap}")
         self._penalty_per_swap = penalty_per_swap
 
     def score(self, deck: MetaDeck) -> float:
-        """Return ``1.0`` for unmodified meta decks, decaying cleanly for substitutions."""
-        if not deck.is_substituted and deck.substitutions_count == 0:
+        """Return ``1.0`` by default; optional ``penalty_per_swap`` supports legacy callers."""
+        if self._penalty_per_swap == 0.0 or (
+            not deck.is_substituted and deck.substitutions_count == 0
+        ):
             return 1.0
         swaps = max(1, deck.substitutions_count)
         return max(0.0, 1.0 - self._penalty_per_swap * swaps)
@@ -226,22 +230,36 @@ def empirical_bayes_win_rate(
     return (wins + prior_matches * prior_winrate) / (matches + prior_matches)
 
 
+def _percentile_ranks(values: Mapping[str, float]) -> dict[str, float]:
+    all_values = list(values.values())
+    denom = float(len(all_values) - 1)
+    percentiles: dict[str, float] = {}
+    for key, value in values.items():
+        below = sum(1 for v in all_values if v < value)
+        equal = sum(1 for v in all_values if math.isclose(v, value, abs_tol=1e-12))
+        percentiles[key] = (below + 0.5 * (equal - 1)) / denom
+    return percentiles
+
+
 def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
-    """Map each ``deck_id`` to its smoothed win-rate percentile across ``decks``."""
+    """Map each ``deck_id`` to a popularity-stabilized smoothed win-rate percentile.
+
+    Blends ``0.65 * pct_rank(eb_win_rate_m150) + 0.35 * pct_rank(log1p(matches))``
+    so high-volume proven decks outrank low-sample win-streak noise.
+    """
     if not decks:
         return {}
     if len(decks) == 1:
         return {decks[0].deck_id: 0.5}
 
     rates = {deck.deck_id: empirical_bayes_win_rate(deck.wins, deck.matches) for deck in decks}
-    all_values = list(rates.values())
-    denom = float(len(all_values) - 1)
-    percentiles: dict[str, float] = {}
-    for deck_id, rate in rates.items():
-        below = sum(1 for value in all_values if value < rate)
-        equal = sum(1 for value in all_values if math.isclose(value, rate, abs_tol=1e-12))
-        percentiles[deck_id] = (below + 0.5 * (equal - 1)) / denom
-    return percentiles
+    log_matches = {deck.deck_id: math.log1p(deck.matches) for deck in decks}
+    rate_pcts = _percentile_ranks(rates)
+    pop_pcts = _percentile_ranks(log_matches)
+    return {
+        deck.deck_id: 0.65 * rate_pcts[deck.deck_id] + 0.35 * pop_pcts[deck.deck_id]
+        for deck in decks
+    }
 
 
 def _card_map(profile: PlayerProfile) -> dict[int, PlayerCard]:
@@ -558,13 +576,21 @@ def evaluate_deck(
     archetype = deck.resolved_archetype
     avg_elixir = deck_average_elixir(deck.card_ids, elixir_overrides=merged_elixir)
 
-    # M(d): Empirical Bayes smoothed win rate normalized via corpus percentile.
+    # M(d): Empirical Bayes smoothed win rate normalized via popularity-stabilized percentile.
+    num_swaps = (
+        deck.substitutions_count
+        if deck.substitutions_count > 0
+        else (1 if deck.is_substituted else 0)
+    )
     smoothed_wr = empirical_bayes_win_rate(deck.wins, deck.matches)
     meta_score = (
         max(0.0, min(1.0, meta_percentile))
         if meta_percentile is not None
         else smoothed_wr
     )
+    if num_swaps > 0:
+        meta_score = 0.50 + (meta_score - 0.50) * (_SWAP_META_SHRINK_FACTOR**num_swaps)
+        meta_score = max(0.0, min(1.0, meta_score))
 
     # L(d, P): Role-weighted convex level deficit decay + fatal breakpoint decay.
     total_sensitivity = 0.0
@@ -731,6 +757,8 @@ def evaluate_deck(
         synergy_score = raw_synergy
     else:
         synergy_score = 0.75 * raw_synergy + 0.25 * synergy_report.domain_synergy_score
+    if num_swaps > 0:
+        synergy_score -= _SWAP_SYNERGY_PENALTY * num_swaps
     synergy_score = max(0.0, min(1.0, synergy_score))
 
     total_score = 100.0 * (
