@@ -461,7 +461,9 @@ def classify_deck_archetype(
     if ids & _BEATDOWN_TANKS:
         return DeckArchetype.BEATDOWN
 
-    if (ids & _BAIT_CORES) or len(ids & _BAIT_SUPPORT) >= 3:
+    if ((ids & _BAIT_CORES) and (avg_elixir <= 3.85 or len(ids & _BAIT_SUPPORT) >= 2)) or len(
+        ids & _BAIT_SUPPORT
+    ) >= 3:
         return DeckArchetype.BAIT
 
     has_pekka = 26000004 in ids

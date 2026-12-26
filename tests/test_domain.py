@@ -146,3 +146,31 @@ def test_classify_deck_archetype_matches_all_seed_decks() -> None:
         assert classified is deck.archetype, f"{deck.deck_id}: {classified} != {deck.archetype}"
         seen_archetypes.add(classified)
     assert seen_archetypes == set(DeckArchetype)
+
+
+def test_heavy_single_barrel_clone_deck_is_not_classified_as_bait() -> None:
+    # Knight, Wizard, Giant Skeleton, Sparky, Electro Wizard, Skeleton Barrel, Tornado, Clone
+    heavy_clone = [
+        26000000,
+        26000017,
+        26000020,
+        26000033,
+        26000042,
+        26000056,
+        28000012,
+        28000013,
+    ]
+    assert classify_deck_archetype(heavy_clone) is not DeckArchetype.BAIT
+
+    # Genuine MK double-barrel bait stays BAIT even at 4.12 avg elixir.
+    mk_bait = [
+        26000011,  # Valkyrie
+        26000017,  # Wizard
+        26000040,  # Dart Goblin
+        26000051,  # Ram Rider
+        26000055,  # Mega Knight
+        26000056,  # Skeleton Barrel
+        28000001,  # Arrows
+        28000004,  # Goblin Barrel
+    ]
+    assert classify_deck_archetype(mk_bait) is DeckArchetype.BAIT
