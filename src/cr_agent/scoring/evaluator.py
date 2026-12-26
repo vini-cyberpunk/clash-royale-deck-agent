@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Final, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cr_agent.domain.cards import (
+    CardRole,
     DeckArchetype,
     classify_deck_archetype,
     deck_average_elixir,
@@ -141,6 +142,12 @@ class SynergyScorer(Protocol):
 
     def score(self, deck: MetaDeck) -> float:
         """Return synergy score in ``[0.0, 1.0]`` for ``deck``."""
+
+
+@runtime_checkable
+class _BatchSynergyScorer(Protocol):
+    def score_batch(self, decks: Sequence[MetaDeck]) -> list[float]:
+        """Return vectorized synergy scores in ``[0.0, 1.0]`` for ``decks``."""
 
 
 class DefaultSynergyScorer:
@@ -525,6 +532,7 @@ def evaluate_deck(
     level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
     elixir_overrides: Mapping[int, int] | None = None,
     personalization_strength: float = 0.0,
+    _precomputed_synergy: float | None = None,
 ) -> DeckScoreBreakdown:
     """Evaluate a feasible deck across all 5 scoring pillars."""
     feasibility = check_deck_feasibility(deck, profile, elixir_overrides=elixir_overrides)
@@ -617,6 +625,19 @@ def evaluate_deck(
     ):
         level_score *= math.exp(-BREAKPOINT_DECAY_RATE * breakpoint_report.total_penalty)
 
+    # Steep win-condition floor penalty so an unplayable -3+ WC isn't masked by maxed support.
+    if mode is not ScoringMode.LEVEL_CAPPED and weights.level > 0.0:
+        worst_wincon_deficit = max(
+            (
+                max(0.0, playstyle.target_level - float(player_card_levels[cid]))
+                for cid in deck.card_ids
+                if CardRole.WIN_CONDITION in get_card_metadata(cid).roles
+            ),
+            default=0.0,
+        )
+        if worst_wincon_deficit >= 3.0:
+            level_score *= math.exp(-0.28 * ((worst_wincon_deficit - 2.0) ** 1.5))
+
     # E(d, P): 0.70 * evo/hero match ratio + 0.30 * tower troop level readiness.
     deck_card_set = set(deck.card_ids)
     champ_ids = {
@@ -697,7 +718,13 @@ def evaluate_deck(
         archetype,
         is_substituted=deck.is_substituted or deck.substitutions_count > 0,
     )
-    raw_synergy = max(0.0, min(1.0, scorer.score(deck)))
+    raw_synergy = max(
+        0.0,
+        min(
+            1.0,
+            _precomputed_synergy if _precomputed_synergy is not None else scorer.score(deck),
+        ),
+    )
     if isinstance(scorer, DefaultSynergyScorer):
         synergy_score = 0.50 * raw_synergy + 0.50 * synergy_report.domain_synergy_score
     elif raw_synergy < 0.05:
@@ -757,11 +784,20 @@ def evaluate_corpus(
     scored: list[DeckScoreBreakdown] = []
     rejected: dict[str, FeasibilityResult] = {}
 
+    feasible_decks: list[MetaDeck] = []
     for deck in decks:
         result = check_deck_feasibility(deck, profile, elixir_overrides=elixir_overrides)
         if not result.feasible:
             rejected[deck.deck_id] = result
             continue
+        feasible_decks.append(deck)
+
+    batched_scores: list[float] | None = None
+    if feasible_decks and isinstance(synergy_scorer, _BatchSynergyScorer):
+        batched_scores = synergy_scorer.score_batch(feasible_decks)
+
+    for idx, deck in enumerate(feasible_decks):
+        precomputed = batched_scores[idx] if batched_scores is not None else None
         scored.append(
             evaluate_deck(
                 deck,
@@ -773,6 +809,7 @@ def evaluate_corpus(
                 level_decay_lambda=level_decay_lambda,
                 elixir_overrides=elixir_overrides,
                 personalization_strength=personalization_strength,
+                _precomputed_synergy=precomputed,
             )
         )
     return scored, rejected

@@ -1076,6 +1076,7 @@ def _render_deck_audit_expander(
         if syn is not None:
             st.caption(
                 f"4-card cycle: **{syn.four_card_cycle_cost:.1f} elixir** · "
+                f"Brick risk: **{syn.brick_probability * 100:.0f}%** · "
                 f"Checks: **{len(syn.checks_passed)}/7** · "
                 f"Domain synergy: **{syn.domain_synergy_score:.2f}**"
             )

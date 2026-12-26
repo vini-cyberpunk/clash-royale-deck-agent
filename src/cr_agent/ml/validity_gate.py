@@ -342,6 +342,10 @@ class DeckValidityGate:
         probs = np.asarray(self.pipeline.predict_proba(mat)[:, 1], dtype=np.float64)
         return np.clip(probs, 0.0, 1.0)
 
+    def score_batch(self, decks: Sequence[MetaDeck]) -> list[float]:
+        """Return vectorized validity probabilities in ``[0.0, 1.0]`` for ``decks``."""
+        return [float(p) for p in self.predict_proba_decks(decks)]
+
     def save(self, path: Path) -> None:
         """Persist fitted validity gate artifact with ``joblib``."""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -402,6 +406,17 @@ class HybridSynergyScorer:
     def score(self, deck: MetaDeck) -> float:
         """Phase 2 ``SynergyScorer`` protocol entrypoint."""
         return self.score_single_deck(deck)
+
+    def score_batch(self, decks: Sequence[MetaDeck]) -> list[float]:
+        """Vectorized batch scoring returning ``matchup_score * validity_prob`` per deck."""
+        if not decks:
+            return []
+        matchup_scores = self.matchup_model.score_batch(decks)
+        validity_probs = self.validity_gate.predict_proba_decks(decks)
+        return [
+            max(0.0, min(1.0, matchup_score * float(validity_prob)))
+            for matchup_score, validity_prob in zip(matchup_scores, validity_probs, strict=True)
+        ]
 
 
 __all__ = [

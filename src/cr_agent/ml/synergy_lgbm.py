@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -213,17 +214,27 @@ class SynergyLightGBMModel:
 
     def score_single_deck(self, deck: MetaDeck) -> float:
         """Score a single deck vs. the train-fold average deck reference in ``[0, 1]``."""
-        vec = build_deck_feature_vector(
-            deck.card_ids,
-            deck.required_evo_card_ids,
-            deck.required_hero_card_ids,
-            deck.tower_troop_id,
-            self.synergy_stats,
-        )
-        diff = np.asarray((vec - self.reference_deck_vector).reshape(1, -1), dtype=np.float32)
-        raw_logit = self.predict_raw_logit_from_matrix(diff)
-        prob = float(sigmoid(self.calibrate_logits(raw_logit))[0])
-        return max(0.0, min(1.0, prob))
+        return self.score_batch([deck])[0]
+
+    def score_batch(self, decks: Sequence[MetaDeck]) -> list[float]:
+        """Vectorized batch synergy scoring for ``decks`` in ``[0, 1]``."""
+        if not decks:
+            return []
+        vecs = [
+            build_deck_feature_vector(
+                deck.card_ids,
+                deck.required_evo_card_ids,
+                deck.required_hero_card_ids,
+                deck.tower_troop_id,
+                self.synergy_stats,
+            )
+            - self.reference_deck_vector
+            for deck in decks
+        ]
+        diffs = np.asarray(np.vstack(vecs), dtype=np.float32)
+        raw_logits = self.predict_raw_logit_from_matrix(diffs)
+        probs = np.clip(sigmoid(self.calibrate_logits(raw_logits)), 0.0, 1.0)
+        return [float(p) for p in probs]
 
     def save(self, path: Path) -> None:
         """Persist fitted model artifact with ``joblib``."""
@@ -253,6 +264,10 @@ class LightGBMSynergyScorer:
     def score(self, deck: MetaDeck) -> float:
         """Return Model A synergy score in ``[0.0, 1.0]`` for ``deck``."""
         return self._model.score_single_deck(deck)
+
+    def score_batch(self, decks: Sequence[MetaDeck]) -> list[float]:
+        """Return vectorized Model A synergy scores for ``decks``."""
+        return self._model.score_batch(decks)
 
 
 __all__ = [

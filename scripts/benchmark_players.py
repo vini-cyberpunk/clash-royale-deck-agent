@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import math
 import time
 from collections.abc import Mapping, Sequence
@@ -17,7 +16,7 @@ import typer
 
 from cr_agent.api.client import ClashRoyaleAPIError, ClashRoyaleClient
 from cr_agent.domain.cards import get_card_metadata
-from cr_agent.domain.synergy import four_card_cycle_cost
+from cr_agent.domain.synergy import compute_brick_probability, four_card_cycle_cost
 from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, PlayerProfile
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
@@ -112,19 +111,6 @@ def trophy_band(trophies: int) -> str:
     if trophies < 11000:
         return "7k-11k"
     return "11k+"
-
-
-def compute_brick_probability(card_ids: Sequence[int]) -> float:
-    """Return exact fraction of ``C(8, 4) = 70`` starting hands where all 4 cards cost >= 4."""
-    if len(card_ids) < 4:
-        return 0.0
-    hands = list(itertools.combinations(card_ids, 4))
-    bricked = 0
-    for hand in hands:
-        costs = [get_card_metadata(int(cid)).elixir_cost for cid in hand]
-        if all(cost is not None and cost >= 4 for cost in costs):
-            bricked += 1
-    return bricked / float(len(hands))
 
 
 def stratify_members_by_trophies(

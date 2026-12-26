@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from typing import Final
 
@@ -159,6 +160,7 @@ class SynergyReport(BaseModel):
     checks_passed: tuple[str, ...] = ()
     checks_missing: tuple[str, ...] = ()
     four_card_cycle_cost: float = Field(ge=0.0)
+    brick_probability: float = Field(default=0.0, ge=0.0, le=1.0)
     domain_synergy_score: float = Field(ge=0.0, le=1.0)
 
 
@@ -180,6 +182,19 @@ def get_locked_card_ids(card_ids: Sequence[int]) -> frozenset[int]:
         locked.add(win_conditions[0])
 
     return frozenset(locked)
+
+
+def compute_brick_probability(card_ids: Sequence[int]) -> float:
+    """Return exact fraction of ``C(8, 4) = 70`` starting hands where all 4 cards cost >= 4."""
+    if len(card_ids) < 4:
+        return 0.0
+    hands = list(itertools.combinations(card_ids, 4))
+    bricked = 0
+    for hand in hands:
+        costs = [get_card_metadata(int(cid)).elixir_cost for cid in hand]
+        if all(cost is not None and cost >= 4 for cost in costs):
+            bricked += 1
+    return bricked / float(len(hands))
 
 
 def four_card_cycle_cost(card_ids: Sequence[int]) -> float:
@@ -264,6 +279,7 @@ def analyze_deck_synergy(
     ids = frozenset(int(c) for c in card_ids)
     metas = [get_card_metadata(cid) for cid in ids]
     cycle_cost = round(four_card_cycle_cost(card_ids), 2)
+    brick_prob = compute_brick_probability(card_ids)
 
     # --- Positive Synergy Motifs ---
     motifs: list[str] = []
@@ -313,6 +329,12 @@ def analyze_deck_synergy(
             f"{archetype.value} deck"
         )
 
+    has_brick_risk = brick_prob >= 0.15
+    if has_brick_risk:
+        anti_synergies.append(
+            f"High starting-hand brick risk ({round(brick_prob * 100)}% all 4+ elixir hands)"
+        )
+
     # --- 7 Essential Deck Checks ---
     check_results: dict[str, bool] = {
         "win_condition": any(m.is_win_condition for m in metas),
@@ -329,7 +351,8 @@ def analyze_deck_synergy(
 
     check_ratio = len(checks_passed) / float(len(ESSENTIAL_DECK_CHECKS))
     motif_bonus = min(0.25, 0.10 * len(motifs))
-    anti_penalty = 0.20 * len(anti_synergies)
+    standard_anti_count = len(anti_synergies) - (1 if has_brick_risk else 0)
+    anti_penalty = 0.20 * standard_anti_count + (0.12 if has_brick_risk else 0.0)
     domain_score = max(0.0, min(1.0, 0.75 * check_ratio + motif_bonus - anti_penalty))
 
     return SynergyReport(
@@ -338,6 +361,7 @@ def analyze_deck_synergy(
         checks_passed=checks_passed,
         checks_missing=checks_missing,
         four_card_cycle_cost=cycle_cost,
+        brick_probability=round(brick_prob, 4),
         domain_synergy_score=round(domain_score, 4),
     )
 
@@ -347,6 +371,7 @@ __all__ = [
     "PROTECTED_CORE_PAIRS",
     "SynergyReport",
     "analyze_deck_synergy",
+    "compute_brick_probability",
     "compute_tower_troop_synergy",
     "four_card_cycle_cost",
     "get_locked_card_ids",

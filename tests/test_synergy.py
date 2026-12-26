@@ -8,6 +8,7 @@ from cr_agent.domain import (
     ESSENTIAL_DECK_CHECKS,
     DeckArchetype,
     analyze_deck_synergy,
+    compute_brick_probability,
     compute_tower_troop_synergy,
 )
 from cr_agent.models import PlayerProfile
@@ -271,3 +272,41 @@ def test_compute_tower_troop_synergy_archetype_profiles() -> None:
     assert r_cycle == 0.75
     assert r_bait == 0.75
     assert r_heavy > r_cycle
+
+
+def test_starting_hand_brick_probability_anti_synergy_and_penalty() -> None:
+    # 6 cards >= 4 elixir (15/70 = 21.4% >= 15%): triggers brick warning & -0.12 penalty.
+    six_heavy = (
+        26000009,  # Golem (8)
+        26000048,  # Night Witch (4)
+        26000015,  # Baby Dragon (4)
+        26000063,  # Electro Dragon (5)
+        26000035,  # Lumberjack (4)
+        28000007,  # Lightning (6)
+        28000008,  # Zap (2)
+        28000015,  # Barbarian Barrel (2)
+    )
+    assert compute_brick_probability(six_heavy) == pytest.approx(15.0 / 70.0)
+    heavy_report = analyze_deck_synergy(six_heavy, DeckArchetype.BEATDOWN)
+    assert heavy_report.brick_probability == pytest.approx(15.0 / 70.0, abs=1e-4)
+    assert "High starting-hand brick risk (21% all 4+ elixir hands)" in (
+        heavy_report.anti_synergies
+    )
+    # 7/7 checks passed, 1 motif (+0.10), -0.12 brick penalty.
+    expected_heavy = max(0.0, min(1.0, 0.75 * 1.0 + 0.10 - 0.12))
+    assert heavy_report.domain_synergy_score == pytest.approx(expected_heavy, abs=1e-4)
+
+    # 5 cards >= 4 elixir (5/70 = 7.1% < 15%): no brick warning.
+    five_heavy = (
+        26000029,  # Lava Hound (7)
+        26000006,  # Balloon (5)
+        26000080,  # Skeleton Dragons (4)
+        26000039,  # Mega Minion (3)
+        26000008,  # Barbarians (5)
+        27000009,  # Tombstone (3)
+        28000008,  # Zap (2)
+        28000000,  # Fireball (4)
+    )
+    assert compute_brick_probability(five_heavy) == pytest.approx(5.0 / 70.0)
+    safe_report = analyze_deck_synergy(five_heavy, DeckArchetype.BEATDOWN)
+    assert all("brick risk" not in s for s in safe_report.anti_synergies)

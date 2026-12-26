@@ -111,3 +111,28 @@ def test_validity_gate_scale_invariant_with_repeated_popular_decks() -> None:
     assert float(rep_probs.mean()) > 0.65
     assert float(np.median(rep_probs)) > 0.70
     assert float(broken_probs.mean()) < 0.25
+
+
+def test_score_batch_matches_single_deck_score_within_1e6() -> None:
+    equal_df = _synthetic_equal_df(n_matches=100, seed=29)
+    model_a = SynergyLightGBMModel(lgbm_params={"n_estimators": 20, "num_leaves": 15})
+    train_df, _ = model_a.fit(equal_df, val_fraction=0.2)
+    gate = DeckValidityGate().fit(train_df)
+    hybrid = HybridSynergyScorer(model_a, gate)
+
+    seed_decks = load_seed_meta_decks()
+    assert model_a.score_batch([]) == []
+    assert gate.score_batch([]) == []
+    assert hybrid.score_batch([]) == []
+
+    m_batch = model_a.score_batch(seed_decks)
+    m_single = [model_a.score_single_deck(d) for d in seed_decks]
+    assert np.allclose(m_batch, m_single, atol=1e-6)
+
+    g_batch = gate.score_batch(seed_decks)
+    g_single = [gate.predict_proba_cards(d.card_ids) for d in seed_decks]
+    assert np.allclose(g_batch, g_single, atol=1e-6)
+
+    h_batch = hybrid.score_batch(seed_decks)
+    h_single = [hybrid.score(d) for d in seed_decks]
+    assert np.allclose(h_batch, h_single, atol=1e-6)

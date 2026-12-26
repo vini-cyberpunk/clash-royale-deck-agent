@@ -787,3 +787,55 @@ def test_smart_owned_tower_troop_selection_and_copy_url() -> None:
     assert b_bd.tower_troop_id == DEFAULT_TOWER_TROOP_ID
     assert b_bd_chef.tower_troop_id == royal_chef_id
     assert b_bd_chef.evo_tower_score == pytest.approx(1.0)
+
+
+def test_win_condition_floor_penalty_crushes_severe_deficit() -> None:
+    from cr_agent.scoring import DEFAULT_LEVEL_DECAY_LAMBDA
+
+    deck = _base_hog_deck()
+    ps = _neutral_playstyle(target_level=16.0)
+    b_minus_1 = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={26000021: 15}),  # Hog Rider -1
+        ps,
+        meta_percentile=0.5,
+    )
+    b_minus_2 = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={26000021: 14}),  # Hog Rider -2 (no extra floor penalty)
+        ps,
+        meta_percentile=0.5,
+    )
+    b_minus_5 = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={26000021: 11}),  # Hog Rider -5 (steep floor penalty!)
+        ps,
+        meta_percentile=0.5,
+    )
+
+    base_minus_5 = math.exp(-DEFAULT_LEVEL_DECAY_LAMBDA * b_minus_5.weighted_deficit)
+    expected_floor = math.exp(-0.28 * ((5.0 - 2.0) ** 1.5))
+    assert b_minus_5.level_score == pytest.approx(base_minus_5 * expected_floor, abs=1e-9)
+    assert b_minus_2.level_score == pytest.approx(
+        math.exp(-DEFAULT_LEVEL_DECAY_LAMBDA * b_minus_2.weighted_deficit),
+        abs=1e-9,
+    )
+    assert b_minus_5.level_score < 0.25 * b_minus_1.level_score
+    assert b_minus_5.total_score < b_minus_1.total_score - 20.0
+
+    # LEVEL_CAPPED remains exempt from win-condition floor penalty.
+    b_capped_max = evaluate_deck(
+        deck,
+        _make_profile(),
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.LEVEL_CAPPED,
+    )
+    b_capped_minus_5 = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={26000021: 11}),
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.LEVEL_CAPPED,
+    )
+    assert b_capped_minus_5.total_score == pytest.approx(b_capped_max.total_score)
