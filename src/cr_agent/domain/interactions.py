@@ -17,6 +17,8 @@ DEFAULT_CARD_STATS_PATH: Final[Path] = (
 )
 LEVEL_SCALE_BASE: Final[int] = 11
 LEVEL_SCALE_FACTOR: Final[float] = 1.1
+EXACT_LEVEL_RANGE: Final[tuple[int, ...]] = (11, 12, 13, 14, 15, 16)
+BURST_TOWER_HIT_SPEED_THRESHOLD: Final[float] = 0.5
 BREAKPOINT_DECAY_RATE: Final[float] = 0.08
 SWARM_TARGET_IDS: Final[tuple[int, ...]] = (
     26000010,  # Skeletons
@@ -31,7 +33,6 @@ SWARM_TARGET_IDS: Final[tuple[int, ...]] = (
 )
 
 TOWER_PRINCESS_ID: Final[int] = 159000000
-DAGGER_DUCHESS_ID: Final[int] = 159000002
 ROYAL_CHEF_ID: Final[int] = 159000004
 WALL_BREAKERS_ID: Final[int] = 26000058
 HEAL_SPIRIT_ID: Final[int] = 28000016
@@ -60,6 +61,7 @@ class SpellBaseStats(BaseModel):
     damage_per_wave: int = Field(gt=0)
     waves: int = Field(default=1, ge=1)
     ground_only: bool = False
+    damage_by_level: dict[int, int] = Field(default_factory=dict)
 
 
 class TowerTroopBaseStats(BaseModel):
@@ -69,6 +71,8 @@ class TowerTroopBaseStats(BaseModel):
 
     name: str
     damage: int = Field(gt=0)
+    hit_speed: float = Field(default=1.0, gt=0.0)
+    damage_by_level: dict[int, int] = Field(default_factory=dict)
 
 
 class TroopBaseStats(BaseModel):
@@ -85,6 +89,10 @@ class TroopBaseStats(BaseModel):
     area_or_nova_damage: int = Field(default=0, ge=0)
     targets_air: bool = False
     swarm_clear_attacker: bool = False
+    hp_by_level: dict[int, int] = Field(default_factory=dict)
+    shield_by_level: dict[int, int] = Field(default_factory=dict)
+    attack_by_level: dict[int, int] = Field(default_factory=dict)
+    nova_by_level: dict[int, int] = Field(default_factory=dict)
 
 
 class CardStatsTable(BaseModel):
@@ -140,6 +148,19 @@ def scale_stat(base_lv11: int, level: int) -> int:
     return round(base_lv11 * (LEVEL_SCALE_FACTOR ** (level - LEVEL_SCALE_BASE)))
 
 
+def resolve_stat(
+    base_lv11: int,
+    level: int,
+    exact_by_level: Mapping[int, int] | None = None,
+) -> int:
+    """Return exact synced stat for ``level`` in ``11..16`` when present, else ``scale_stat``."""
+    if exact_by_level is not None and level in EXACT_LEVEL_RANGE:
+        exact = exact_by_level.get(level)
+        if exact is not None:
+            return exact
+    return scale_stat(base_lv11, level)
+
+
 def spell_kills_troop(
     spell_id: int,
     spell_level: int,
@@ -161,9 +182,13 @@ def spell_kills_troop(
     if spell.ground_only and troop.flying:
         return False
 
-    dmg = scale_stat(spell.damage_per_wave, spell_level)
-    hp = scale_stat(troop.hp, troop_level)
-    shield = scale_stat(troop.shield_hp, troop_level) if troop.shield_hp > 0 else 0
+    dmg = resolve_stat(spell.damage_per_wave, spell_level, spell.damage_by_level)
+    hp = resolve_stat(troop.hp, troop_level, troop.hp_by_level)
+    shield = (
+        resolve_stat(troop.shield_hp, troop_level, troop.shield_by_level)
+        if troop.shield_hp > 0
+        else 0
+    )
 
     for _ in range(spell.waves):
         if shield > 0:
@@ -193,9 +218,13 @@ def tower_hits_to_kill(
     if tower is None or troop is None:
         return 0
 
-    dmg = scale_stat(tower.damage, tower_lv)
-    hp = scale_stat(troop.hp, troop_lv)
-    shield = scale_stat(troop.shield_hp, troop_lv) if troop.shield_hp > 0 else 0
+    dmg = resolve_stat(tower.damage, tower_lv, tower.damage_by_level)
+    hp = resolve_stat(troop.hp, troop_lv, troop.hp_by_level)
+    shield = (
+        resolve_stat(troop.shield_hp, troop_lv, troop.shield_by_level)
+        if troop.shield_hp > 0
+        else 0
+    )
 
     shots = 0
     while hp > 0:
@@ -207,8 +236,18 @@ def tower_hits_to_kill(
     return shots
 
 
-def _troop_effective_damage(troop: TroopBaseStats) -> int:
-    return max(troop.attack_damage, troop.area_or_nova_damage)
+def _resolve_troop_effective_damage(troop: TroopBaseStats, level: int) -> int:
+    atk = (
+        resolve_stat(troop.attack_damage, level, troop.attack_by_level)
+        if troop.attack_damage > 0
+        else 0
+    )
+    nova = (
+        resolve_stat(troop.area_or_nova_damage, level, troop.nova_by_level)
+        if troop.area_or_nova_damage > 0
+        else 0
+    )
+    return max(atk, nova)
 
 
 def troop_one_shots_target(
@@ -234,11 +273,11 @@ def troop_one_shots_target(
     if target.flying and not attacker.targets_air:
         return False
 
-    base_dmg = _troop_effective_damage(attacker)
-    if base_dmg <= 0:
+    attacker_dmg = _resolve_troop_effective_damage(attacker, attacker_lv)
+    if attacker_dmg <= 0:
         return False
 
-    return scale_stat(base_dmg, attacker_lv) >= scale_stat(target.hp, target_lv)
+    return attacker_dmg >= resolve_stat(target.hp, target_lv, target.hp_by_level)
 
 
 def _format_shots(count: int) -> str:
@@ -246,16 +285,16 @@ def _format_shots(count: int) -> str:
 
 
 def _format_spell_damage(spell: SpellBaseStats, level: int) -> str:
-    dmg = scale_stat(spell.damage_per_wave, level)
+    dmg = resolve_stat(spell.damage_per_wave, level, spell.damage_by_level)
     if spell.waves > 1:
         return f"{dmg}x{spell.waves} dmg"
     return f"{dmg} dmg"
 
 
 def _format_troop_hp(troop: TroopBaseStats, level: int) -> str:
-    hp = scale_stat(troop.hp, level)
+    hp = resolve_stat(troop.hp, level, troop.hp_by_level)
     if troop.shield_hp > 0:
-        shield = scale_stat(troop.shield_hp, level)
+        shield = resolve_stat(troop.shield_hp, level, troop.shield_by_level)
         return f"{hp} HP + {shield} shield"
     return f"{hp} HP"
 
@@ -332,8 +371,11 @@ def analyze_deck_breakpoints(
                 tower_flips_by_ratio: dict[tuple[int, int], list[TowerTroopBaseStats]] = {}
                 has_connection_flip = False
                 for tower_id, tower in table.tower_troops.items():
-                    # Dagger Duchess's 0.35s burst already stops equal-level Spirits.
-                    if card_id in ALL_SPIRIT_IDS and tower_id == DAGGER_DUCHESS_ID:
+                    # Burst-fire towers (hit_speed <= 0.5s) already stop equal-level Spirits.
+                    if (
+                        card_id in ALL_SPIRIT_IDS
+                        and tower.hit_speed <= BURST_TOWER_HIT_SPEED_THRESHOLD
+                    ):
                         continue
                     hits_equal = tower_hits_to_kill(
                         tower_id, target_int, card_id, target_int, stats=table
@@ -359,7 +401,10 @@ def analyze_deck_breakpoints(
                         (
                             f"dies in {_format_shots(hits_under)} to Lv{target_int} "
                             + " / ".join(
-                                f"{t.name} ({scale_stat(t.damage, target_int)} dmg)"
+                                (
+                                    f"{t.name} "
+                                    f"({resolve_stat(t.damage, target_int, t.damage_by_level)} dmg)"
+                                )
                                 for t in towers
                             )
                             + f" instead of {hits_equal}"
@@ -397,7 +442,7 @@ def analyze_deck_breakpoints(
                     )
                 ]
                 if flipped_targets:
-                    atk_dmg = scale_stat(_troop_effective_damage(troop), player_lvl)
+                    atk_dmg = _resolve_troop_effective_damage(troop, player_lvl)
                     targets_desc = _format_target_group(flipped_targets, target_int)
                     alerts.append(
                         BreakpointAlert(
@@ -420,7 +465,10 @@ def analyze_deck_breakpoints(
             for troop_id, target_troop in table.troops.items():
                 if not target_troop.tower_sensitive:
                     continue
-                if card_id == DAGGER_DUCHESS_ID and troop_id in ALL_SPIRIT_IDS:
+                if (
+                    tower_troop.hit_speed <= BURST_TOWER_HIT_SPEED_THRESHOLD
+                    and troop_id in ALL_SPIRIT_IDS
+                ):
                     continue
                 hits_equal = tower_hits_to_kill(
                     card_id, target_int, troop_id, target_int, stats=table
@@ -434,7 +482,9 @@ def analyze_deck_breakpoints(
                     )
 
             if troop_flips_by_ratio:
-                tower_dmg = scale_stat(tower_troop.damage, player_lvl)
+                tower_dmg = resolve_stat(
+                    tower_troop.damage, player_lvl, tower_troop.damage_by_level
+                )
                 clauses = [
                     (
                         f"takes {_format_shots(hits_under)} instead of {hits_equal} to kill "
@@ -494,7 +544,9 @@ def analyze_deck_breakpoints(
 
 __all__ = [
     "BREAKPOINT_DECAY_RATE",
+    "BURST_TOWER_HIT_SPEED_THRESHOLD",
     "DEFAULT_CARD_STATS_PATH",
+    "EXACT_LEVEL_RANGE",
     "LEVEL_SCALE_BASE",
     "LEVEL_SCALE_FACTOR",
     "SWARM_TARGET_IDS",
@@ -506,6 +558,7 @@ __all__ = [
     "TroopBaseStats",
     "analyze_deck_breakpoints",
     "load_card_stats",
+    "resolve_stat",
     "scale_stat",
     "spell_kills_troop",
     "tower_hits_to_kill",

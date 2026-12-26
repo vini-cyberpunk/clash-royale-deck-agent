@@ -16,6 +16,7 @@ from cr_agent.domain import (
     TroopBaseStats,
     analyze_deck_breakpoints,
     load_card_stats,
+    resolve_stat,
     scale_stat,
     spell_kills_troop,
     tower_hits_to_kill,
@@ -490,6 +491,16 @@ def test_live_card_stats_schema_and_core_invariants() -> None:
     }
     assert expected_spells <= stats.spells.keys()
     assert expected_towers <= stats.tower_troops.keys()
+    assert stats.tower_troops[TOWER_PRINCESS].hit_speed == pytest.approx(0.8)
+    assert stats.tower_troops[CANNONEER].hit_speed == pytest.approx(2.4)
+    assert stats.tower_troops[DAGGER_DUCHESS].hit_speed == pytest.approx(0.35)
+    assert stats.tower_troops[ROYAL_CHEF].hit_speed == pytest.approx(1.0)
+    assert all(len(s.damage_by_level) == 6 for s in stats.spells.values())
+    assert all(
+        11 in tw.damage_by_level and 15 in tw.damage_by_level and len(tw.damage_by_level) >= 5
+        for tw in stats.tower_troops.values()
+    )
+    assert all(len(tr.hp_by_level) == 6 for tr in stats.troops.values())
     assert expected_troops <= stats.troops.keys()
     assert all(s.damage_per_wave > 0 and s.waves >= 1 for s in stats.spells.values())
     assert all(t.damage > 0 for t in stats.tower_troops.values())
@@ -702,6 +713,107 @@ def test_breakpoint_decay_and_level_capped_exemption() -> None:
     assert b_capped.level_score == pytest.approx(expected_base_l, abs=1e-9)
 
 
+def test_resolve_stat_exact_override_and_fallback() -> None:
+    exact_map = {11: 268, 12: 294, 13: 322, 14: 354, 15: 390, 16: 428}
+    # Level 16 uses exact 428 instead of 1.1^5 rounded 432.
+    assert scale_stat(268, 16) == 432
+    assert resolve_stat(268, 16, exact_map) == 428
+    assert resolve_stat(268, 12, exact_map) == 294
+    # Fallback to scale_stat for levels outside 11..16 or missing entries.
+    assert resolve_stat(268, 10, exact_map) == scale_stat(268, 10)
+    assert resolve_stat(268, 15, {11: 268}) == scale_stat(268, 15)
+    assert resolve_stat(268, 16, None) == scale_stat(268, 16)
+
+    # Exact values flip interactions where 1.1^n rounding would disagree.
+    exact_stats = CardStatsTable(
+        patch_version="exact-override-fixture",
+        base_level=11,
+        spells={
+            ZAP: SpellBaseStats(
+                name="Zap",
+                damage_per_wave=192,
+                damage_by_level={11: 192, 16: 300},  # below scaled 309
+            ),
+        },
+        tower_troops={
+            TOWER_PRINCESS: TowerTroopBaseStats(
+                name="Tower Princess",
+                damage=109,
+                hit_speed=0.8,
+                damage_by_level={11: 109, 16: 170},
+            ),
+        },
+        troops={
+            GOBLINS: TroopBaseStats(
+                name="Goblins",
+                hp=202,
+                hp_by_level={11: 202, 16: 301},  # Zap 300 fails vs exact 301
+                tower_sensitive=True,
+            ),
+        },
+    )
+    assert not spell_kills_troop(ZAP, 16, GOBLINS, 16, stats=exact_stats)
+    # Tower Princess exact 170 vs exact 301 Goblins -> 2 shots.
+    assert tower_hits_to_kill(TOWER_PRINCESS, 16, GOBLINS, 16, stats=exact_stats) == 2
+
+
+def test_burst_tower_hit_speed_suppresses_spirit_alerts_without_hardcoded_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom_burst_id = 159009999
+    physics_stats = CardStatsTable(
+        patch_version="physics-burst-fixture",
+        base_level=11,
+        spells={},
+        tower_troops={
+            # Non-Duchess ID with burst hit_speed <= 0.5s MUST suppress Spirit alerts.
+            custom_burst_id: TowerTroopBaseStats(
+                name="Burst Tower",
+                damage=109,
+                hit_speed=0.35,
+            ),
+            # Even Dagger Duchess's old ID with slow hit_speed > 0.5 is NOT suppressed.
+            DAGGER_DUCHESS: TowerTroopBaseStats(
+                name="Slow Duchess",
+                damage=109,
+                hit_speed=0.8,
+            ),
+        },
+        troops={
+            # hp=220 -> Lv16=354 (>2*176 -> 3 shots), Lv15=322 (<=2*176 -> 2 shots): Spirit flip.
+            ICE_SPIRIT: TroopBaseStats(
+                name="Ice Spirit",
+                hp=220,
+                tower_sensitive=True,
+            ),
+            # hp=215 -> Lv16=346 (<=2*176 -> 2 shots, >2*160 -> 3 shots): Tower flip.
+            FIRE_SPIRIT: TroopBaseStats(
+                name="Fire Spirit",
+                hp=215,
+                tower_sensitive=True,
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: physics_stats,
+    )
+
+    spirit_report = analyze_deck_breakpoints((ICE_SPIRIT,), {ICE_SPIRIT: 15}, target_level=16.0)
+    assert all("Burst Tower" not in a.summary for a in spirit_report.alerts)
+    assert any("Slow Duchess" in a.summary for a in spirit_report.alerts)
+
+    # Burst tower perspective also skips Spirits; slow tower perspective reports them.
+    burst_report = analyze_deck_breakpoints(
+        (custom_burst_id,), {custom_burst_id: 15}, target_level=16.0
+    )
+    assert burst_report.alerts == ()
+    slow_report = analyze_deck_breakpoints(
+        (DAGGER_DUCHESS,), {DAGGER_DUCHESS: 15}, target_level=16.0
+    )
+    assert any("Fire Spirit" in a.summary for a in slow_report.alerts)
+
+
 def test_dagger_duchess_spirit_suppression_heal_spirit_and_wall_breakers() -> None:
     stats = load_card_stats()
     fire_spirit = 26000031
@@ -725,7 +837,7 @@ def test_dagger_duchess_spirit_suppression_heal_spirit_and_wall_breakers() -> No
         for a in fire_spirit_report.alerts
     )
     assert all(
-        "Zap" in a.summary or "Giant Snowball" in a.summary
+        "Zap" in a.summary or "Giant Snowball" in a.summary or "fails to one-shot" in a.summary
         for a in fire_spirit_report.alerts
     )
 

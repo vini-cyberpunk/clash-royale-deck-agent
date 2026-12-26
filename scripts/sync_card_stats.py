@@ -12,10 +12,12 @@ of the prior value), prints a clean diff, and updates the JSON file unless
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -25,6 +27,16 @@ from typing import Annotated, Any, Final
 import httpx
 import typer
 
+SRC_DIR: Final[Path] = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from cr_agent.domain.interactions import (  # noqa: E402
+    EXACT_LEVEL_RANGE,
+    CardStatsTable,
+    scale_stat,
+)
+
 logger = logging.getLogger("sync_card_stats")
 
 MEDIAWIKI_API_URL: Final[str] = "https://clashroyale.fandom.com/api.php"
@@ -32,6 +44,7 @@ DEFAULT_STATS_PATH: Final[Path] = (
     Path(__file__).resolve().parents[1] / "data" / "card_stats_lv11.json"
 )
 MAX_CHANGE_RATIO: Final[float] = 0.40
+MAX_DRIFT_RATIO: Final[float] = 0.03
 TARGET_LEVEL_STR: Final[str] = "11"
 USER_AGENT: Final[str] = "clash-royale-deck-agent-stat-sync/1.0 (automated balance checker)"
 
@@ -219,25 +232,38 @@ def _find_header_col(
     return None
 
 
+def _lookup_levels_ints(
+    html: str,
+    predicates: tuple[Callable[[str], bool], ...],
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    for table in _extract_stats_tables(html):
+        level_idx = _find_level_col(table.headers)
+        if level_idx is None:
+            continue
+        col_idx = _find_header_col(table.headers, level_idx, predicates)
+        if col_idx is None:
+            continue
+        found: dict[int, int] = {}
+        for lv in levels:
+            row = _find_level_row(table, level_idx, target_level=str(lv))
+            if row is None or col_idx >= len(row):
+                continue
+            value = _extract_first_int(row[col_idx])
+            if value is not None:
+                found[lv] = value
+        if found:
+            return found
+    return {}
+
+
 def _lookup_row_int(
     html: str,
     predicates: tuple[Callable[[str], bool], ...],
     target_level: str = TARGET_LEVEL_STR,
 ) -> int | None:
-    for table in _extract_stats_tables(html):
-        level_idx = _find_level_col(table.headers)
-        if level_idx is None:
-            continue
-        row = _find_level_row(table, level_idx, target_level=target_level)
-        if row is None:
-            continue
-        col_idx = _find_header_col(table.headers, level_idx, predicates)
-        if col_idx is None or col_idx >= len(row):
-            continue
-        value = _extract_first_int(row[col_idx])
-        if value is not None:
-            return value
-    return None
+    level_int = int(target_level)
+    return _lookup_levels_ints(html, predicates, levels=(level_int,)).get(level_int)
 
 
 _SPELL_DAMAGE_PREDICATES: Final[tuple[Callable[[str], bool], ...]] = (
@@ -342,6 +368,54 @@ def parse_troop_nova_damage_from_html(html: str) -> int | None:
     return _lookup_row_int(html, _TROOP_NOVA_DAMAGE_PREDICATES)
 
 
+def parse_spell_damage_by_level_from_html(
+    html: str,
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    """Extract exact per-wave spell damage for ``levels`` in one pass."""
+    return _lookup_levels_ints(html, _SPELL_DAMAGE_PREDICATES, levels=levels)
+
+
+def parse_tower_damage_by_level_from_html(
+    html: str,
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    """Extract exact Tower Troop per-shot ``Damage`` for ``levels`` in one pass."""
+    return _lookup_levels_ints(html, _TOWER_DAMAGE_PREDICATES, levels=levels)
+
+
+def parse_troop_hp_by_level_from_html(
+    html: str,
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    """Extract exact troop ``Hitpoints`` for ``levels`` in one pass."""
+    return _lookup_levels_ints(html, _TROOP_HP_PREDICATES, levels=levels)
+
+
+def parse_troop_shield_by_level_from_html(
+    html: str,
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    """Extract exact troop ``Shield Hitpoints`` for ``levels`` in one pass."""
+    return _lookup_levels_ints(html, _TROOP_SHIELD_PREDICATES, levels=levels)
+
+
+def parse_troop_attack_damage_by_level_from_html(
+    html: str,
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    """Extract exact troop per-hit attack/area damage for ``levels`` in one pass."""
+    return _lookup_levels_ints(html, _TROOP_ATTACK_DAMAGE_PREDICATES, levels=levels)
+
+
+def parse_troop_nova_damage_by_level_from_html(
+    html: str,
+    levels: tuple[int, ...] = EXACT_LEVEL_RANGE,
+) -> dict[int, int]:
+    """Extract exact troop Death/Spawn/Zap nova damage for ``levels`` in one pass."""
+    return _lookup_levels_ints(html, _TROOP_NOVA_DAMAGE_PREDICATES, levels=levels)
+
+
 def parse_tower_damage_from_html(html: str) -> int | None:
     """Extract Level-11 Tower Troop per-shot ``Damage`` (never ``Hitpoints``)."""
     return _lookup_row_int(html, _TOWER_DAMAGE_PREDICATES)
@@ -427,6 +501,190 @@ def _apply_validated_update(
     )
 
 
+def _apply_validated_level_map(
+    *,
+    changes: list[StatChange],
+    section: str,
+    card_id: str,
+    card_name: str,
+    entry: dict[str, Any],
+    base_field: str,
+    map_field: str,
+    candidates: Mapping[int, int],
+    max_ratio: float,
+) -> None:
+    if not candidates:
+        return
+    base_lv11 = int(entry[base_field])
+    existing_raw = entry.get(map_field)
+    merged: dict[int, int] = (
+        {int(k): int(v) for k, v in existing_raw.items()}
+        if isinstance(existing_raw, dict)
+        else {}
+    )
+    updated_any = False
+    for lv in sorted(candidates):
+        candidate = int(candidates[lv])
+        if lv == 11 and candidate != base_lv11:
+            # Base Lv11 field was already validated (and rejected if out of guardrail).
+            continue
+        old_value = merged.get(lv)
+        ref_value = old_value if old_value is not None else scale_stat(base_lv11, lv)
+        if old_value is not None and candidate == old_value:
+            continue
+        if not is_within_guardrail(ref_value, candidate, max_ratio=max_ratio):
+            logger.warning(
+                "REJECTED %s %s (%s) %s[%s]: %s -> %s violates guardrail (>0 and ±%.0f%%); "
+                "keeping %s",
+                section,
+                card_name,
+                card_id,
+                map_field,
+                lv,
+                ref_value,
+                candidate,
+                max_ratio * 100.0,
+                old_value if old_value is not None else "unset",
+            )
+            continue
+        merged[lv] = candidate
+        updated_any = True
+        if old_value is not None:
+            changes.append(
+                StatChange(
+                    section=section,
+                    card_id=card_id,
+                    card_name=card_name,
+                    field=f"{map_field}[{lv}]",
+                    old_value=old_value,
+                    new_value=candidate,
+                )
+            )
+    if updated_any:
+        entry[map_field] = {str(lv): merged[lv] for lv in sorted(merged)}
+
+
+def _verify_stat_progression(
+    errors: list[str],
+    *,
+    section: str,
+    card_id: int,
+    card_name: str,
+    field: str,
+    base_lv11: int,
+    exact_by_level: Mapping[int, int],
+    max_drift_ratio: float,
+) -> None:
+    if not exact_by_level:
+        return
+    levels = sorted(exact_by_level)
+    for lv in levels:
+        val = exact_by_level[lv]
+        if val <= 0:
+            errors.append(
+                f"{section} {card_name} ({card_id}) {field}[{lv}] must be > 0, got {val}"
+            )
+    lv11_ref = exact_by_level.get(11, base_lv11)
+    if 11 in exact_by_level and exact_by_level[11] != base_lv11:
+        errors.append(
+            f"{section} {card_name} ({card_id}) {field}[11]={exact_by_level[11]} "
+            f"does not match base {base_lv11}"
+        )
+    for prev_lv, next_lv in itertools.pairwise(levels):
+        if exact_by_level[next_lv] < exact_by_level[prev_lv]:
+            errors.append(
+                f"{section} {card_name} ({card_id}) {field} is non-monotonic: "
+                f"Lv{prev_lv}={exact_by_level[prev_lv]} > Lv{next_lv}={exact_by_level[next_lv]}"
+            )
+    for lv in levels:
+        if lv <= 11:
+            continue
+        expected = scale_stat(lv11_ref, lv)
+        actual = exact_by_level[lv]
+        if expected > 0 and abs(actual - expected) > expected * max_drift_ratio + 1e-9:
+            pct = ((actual - expected) / expected) * 100.0
+            errors.append(
+                f"{section} {card_name} ({card_id}) {field}[{lv}]={actual} drifts "
+                f"{pct:+.2f}% from scaled {expected} (limit ±{max_drift_ratio * 100.0:.0f}%)"
+            )
+
+
+def verify_stats_table(
+    table: CardStatsTable,
+    *,
+    max_drift_ratio: float = MAX_DRIFT_RATIO,
+) -> list[str]:
+    """Validate monotonicity and ±3% scaling alignment for exact ``Lv11..16`` stats."""
+    errors: list[str] = []
+    for card_id, spell in table.spells.items():
+        _verify_stat_progression(
+            errors,
+            section="spell",
+            card_id=card_id,
+            card_name=spell.name,
+            field="damage_by_level",
+            base_lv11=spell.damage_per_wave,
+            exact_by_level=spell.damage_by_level,
+            max_drift_ratio=max_drift_ratio,
+        )
+    for card_id, tower in table.tower_troops.items():
+        _verify_stat_progression(
+            errors,
+            section="tower_troop",
+            card_id=card_id,
+            card_name=tower.name,
+            field="damage_by_level",
+            base_lv11=tower.damage,
+            exact_by_level=tower.damage_by_level,
+            max_drift_ratio=max_drift_ratio,
+        )
+    for card_id, troop in table.troops.items():
+        _verify_stat_progression(
+            errors,
+            section="troop",
+            card_id=card_id,
+            card_name=troop.name,
+            field="hp_by_level",
+            base_lv11=troop.hp,
+            exact_by_level=troop.hp_by_level,
+            max_drift_ratio=max_drift_ratio,
+        )
+        if troop.shield_hp > 0:
+            _verify_stat_progression(
+                errors,
+                section="troop",
+                card_id=card_id,
+                card_name=troop.name,
+                field="shield_by_level",
+                base_lv11=troop.shield_hp,
+                exact_by_level=troop.shield_by_level,
+                max_drift_ratio=max_drift_ratio,
+            )
+        if troop.attack_damage > 0:
+            _verify_stat_progression(
+                errors,
+                section="troop",
+                card_id=card_id,
+                card_name=troop.name,
+                field="attack_by_level",
+                base_lv11=troop.attack_damage,
+                exact_by_level=troop.attack_by_level,
+                max_drift_ratio=max_drift_ratio,
+            )
+        if troop.area_or_nova_damage > 0:
+            _verify_stat_progression(
+                errors,
+                section="troop",
+                card_id=card_id,
+                card_name=troop.name,
+                field="nova_by_level",
+                base_lv11=troop.area_or_nova_damage,
+                exact_by_level=troop.nova_by_level,
+                max_drift_ratio=max_drift_ratio,
+            )
+    return errors
+
+
 def sync_stats_payload(
     payload: dict[str, Any],
     html_by_title: dict[str, str],
@@ -443,7 +701,7 @@ def sync_stats_payload(
         html = html_by_title.get(_wiki_title(name))
         if html is None:
             continue
-        dmg = parse_spell_damage_from_html(html)
+        dmg_levels = parse_spell_damage_by_level_from_html(html)
         _apply_validated_update(
             changes=changes,
             section="spell",
@@ -451,7 +709,18 @@ def sync_stats_payload(
             card_name=name,
             entry=entry,
             field="damage_per_wave",
-            candidate=dmg,
+            candidate=dmg_levels.get(11),
+            max_ratio=max_ratio,
+        )
+        _apply_validated_level_map(
+            changes=changes,
+            section="spell",
+            card_id=str(card_id),
+            card_name=name,
+            entry=entry,
+            base_field="damage_per_wave",
+            map_field="damage_by_level",
+            candidates=dmg_levels,
             max_ratio=max_ratio,
         )
 
@@ -460,7 +729,7 @@ def sync_stats_payload(
         html = html_by_title.get(_wiki_title(name))
         if html is None:
             continue
-        dmg = parse_tower_damage_from_html(html)
+        dmg_levels = parse_tower_damage_by_level_from_html(html)
         _apply_validated_update(
             changes=changes,
             section="tower_troop",
@@ -468,7 +737,18 @@ def sync_stats_payload(
             card_name=name,
             entry=entry,
             field="damage",
-            candidate=dmg,
+            candidate=dmg_levels.get(11),
+            max_ratio=max_ratio,
+        )
+        _apply_validated_level_map(
+            changes=changes,
+            section="tower_troop",
+            card_id=str(card_id),
+            card_name=name,
+            entry=entry,
+            base_field="damage",
+            map_field="damage_by_level",
+            candidates=dmg_levels,
             max_ratio=max_ratio,
         )
 
@@ -478,7 +758,7 @@ def sync_stats_payload(
         if html is None:
             continue
         expects_shield = int(entry.get("shield_hp", 0)) > 0
-        hp, shield = parse_troop_stats_from_html(html, expects_shield=expects_shield)
+        hp_levels = parse_troop_hp_by_level_from_html(html)
         _apply_validated_update(
             changes=changes,
             section="troop",
@@ -486,10 +766,22 @@ def sync_stats_payload(
             card_name=name,
             entry=entry,
             field="hp",
-            candidate=hp,
+            candidate=hp_levels.get(11),
+            max_ratio=max_ratio,
+        )
+        _apply_validated_level_map(
+            changes=changes,
+            section="troop",
+            card_id=str(card_id),
+            card_name=name,
+            entry=entry,
+            base_field="hp",
+            map_field="hp_by_level",
+            candidates=hp_levels,
             max_ratio=max_ratio,
         )
         if expects_shield:
+            shield_levels = parse_troop_shield_by_level_from_html(html)
             _apply_validated_update(
                 changes=changes,
                 section="troop",
@@ -497,12 +789,23 @@ def sync_stats_payload(
                 card_name=name,
                 entry=entry,
                 field="shield_hp",
-                candidate=shield,
+                candidate=shield_levels.get(11),
+                max_ratio=max_ratio,
+            )
+            _apply_validated_level_map(
+                changes=changes,
+                section="troop",
+                card_id=str(card_id),
+                card_name=name,
+                entry=entry,
+                base_field="shield_hp",
+                map_field="shield_by_level",
+                candidates=shield_levels,
                 max_ratio=max_ratio,
             )
         if entry.get("swarm_clear_attacker"):
             if int(entry.get("attack_damage", 0)) > 0:
-                atk = parse_troop_attack_damage_from_html(html)
+                atk_levels = parse_troop_attack_damage_by_level_from_html(html)
                 _apply_validated_update(
                     changes=changes,
                     section="troop",
@@ -510,11 +813,22 @@ def sync_stats_payload(
                     card_name=name,
                     entry=entry,
                     field="attack_damage",
-                    candidate=atk,
+                    candidate=atk_levels.get(11),
+                    max_ratio=max_ratio,
+                )
+                _apply_validated_level_map(
+                    changes=changes,
+                    section="troop",
+                    card_id=str(card_id),
+                    card_name=name,
+                    entry=entry,
+                    base_field="attack_damage",
+                    map_field="attack_by_level",
+                    candidates=atk_levels,
                     max_ratio=max_ratio,
                 )
             if int(entry.get("area_or_nova_damage", 0)) > 0:
-                nova = parse_troop_nova_damage_from_html(html)
+                nova_levels = parse_troop_nova_damage_by_level_from_html(html)
                 _apply_validated_update(
                     changes=changes,
                     section="troop",
@@ -522,7 +836,18 @@ def sync_stats_payload(
                     card_name=name,
                     entry=entry,
                     field="area_or_nova_damage",
-                    candidate=nova,
+                    candidate=nova_levels.get(11),
+                    max_ratio=max_ratio,
+                )
+                _apply_validated_level_map(
+                    changes=changes,
+                    section="troop",
+                    card_id=str(card_id),
+                    card_name=name,
+                    entry=entry,
+                    base_field="area_or_nova_damage",
+                    map_field="nova_by_level",
+                    candidates=nova_levels,
                     max_ratio=max_ratio,
                 )
 
@@ -541,7 +866,7 @@ def sync_card_stats(
     max_ratio: float = MAX_CHANGE_RATIO,
     client: httpx.Client | None = None,
 ) -> list[StatChange]:
-    """Load stats JSON, fetch rendered MediaWiki HTML, validate, and optionally write."""
+    """Load stats JSON, fetch rendered MediaWiki HTML, validate, verify, and write."""
     payload: dict[str, Any] = json.loads(stats_path.read_text(encoding="utf-8"))
     titles: list[str] = []
     for section in ("spells", "tower_troops", "troops"):
@@ -562,7 +887,11 @@ def sync_card_stats(
             http_client.close()
 
     updated, changes = sync_stats_payload(payload, html_by_title, max_ratio=max_ratio)
-    if changes and not dry_run:
+    if not dry_run and updated != payload:
+        table = CardStatsTable.model_validate(updated)
+        errors = verify_stats_table(table)
+        if errors:
+            raise ValueError("Stats table verification failed:\n" + "\n".join(errors))
         stats_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
     return changes
 
@@ -577,13 +906,32 @@ def main(
         bool,
         typer.Option("--dry-run", help="Print detected stat diffs without writing the file."),
     ] = False,
+    verify_only: Annotated[
+        bool,
+        typer.Option(
+            "--verify-only",
+            help="Verify local card_stats_lv11.json monotonicity and ±3% scaling drift.",
+        ),
+    ] = False,
     max_ratio: Annotated[
         float,
         typer.Option("--max-ratio", help="Maximum allowed relative change per stat (0.40 = ±40%)."),
     ] = MAX_CHANGE_RATIO,
 ) -> None:
-    """Sync Level-11 Clash Royale stats from Fandom MediaWiki with anti-vandalism checks."""
+    """Sync Level-11..16 Clash Royale stats from Fandom MediaWiki with anti-vandalism checks."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if verify_only:
+        raw = json.loads(stats_path.read_text(encoding="utf-8"))
+        table = CardStatsTable.model_validate(raw)
+        errors = verify_stats_table(table)
+        if errors:
+            typer.echo(f"Verification FAILED ({len(errors)} error(s)):", err=True)
+            for err in errors:
+                typer.echo(f"  - {err}", err=True)
+            raise typer.Exit(code=1)
+        typer.echo("Stats table verification passed.")
+        return
+
     changes = sync_card_stats(stats_path, dry_run=dry_run, max_ratio=max_ratio)
     if not changes:
         typer.echo("No stat changes detected.")

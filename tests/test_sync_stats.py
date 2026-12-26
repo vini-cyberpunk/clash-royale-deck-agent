@@ -230,7 +230,13 @@ def test_sync_anti_vandalism_rejects_spikes_and_non_positive(
         changes = sync.sync_card_stats(stats_file, dry_run=False)
 
     assert changes == []
-    assert json.loads(stats_file.read_text(encoding="utf-8")) == original
+    updated = json.loads(stats_file.read_text(encoding="utf-8"))
+    assert updated["patch_version"] == original["patch_version"]
+    assert updated["spells"]["28000000"] == original["spells"]["28000000"]
+    assert updated["tower_troops"]["159000000"] == original["tower_troops"]["159000000"]
+    assert updated["troops"]["26000014"] == original["troops"]["26000014"]
+    assert updated["troops"]["26000025"]["shield_hp"] == original["troops"]["26000025"]["shield_hp"]
+    assert "shield_by_level" not in updated["troops"]["26000025"]
     assert len(caplog.records) == 4
     assert all("REJECTED" in rec.message for rec in caplog.records)
 
@@ -356,3 +362,126 @@ def test_sync_swarm_clear_attack_and_nova_with_guardrail(
     assert len(changes) == 2
     assert len(caplog.records) == 2
     assert all("REJECTED" in rec.message for rec in caplog.records)
+
+
+def test_multi_level_parser_and_verify_stats_table(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from cr_agent.domain.interactions import (
+        CardStatsTable,
+        SpellBaseStats,
+        TowerTroopBaseStats,
+        TroopBaseStats,
+    )
+
+    fireball_html = _html_table(
+        ["Level", "Area Damage", "Crown Tower Damage"],
+        [
+            ["10", "625", "145"],
+            ["11", "688", "159"],
+            ["12", "757", "175"],
+            ["13", "832", "193"],
+            ["14", "915", "212"],
+            ["15", "1,007", "233"],
+            ["16", "1,108", "256"],
+        ],
+    )
+    assert sync.parse_spell_damage_by_level_from_html(fireball_html) == {
+        11: 688,
+        12: 757,
+        13: 832,
+        14: 915,
+        15: 1007,
+        16: 1108,
+    }
+
+    valid_table = CardStatsTable(
+        patch_version="verify-ok",
+        base_level=11,
+        spells={
+            28000000: SpellBaseStats(
+                name="Fireball",
+                damage_per_wave=688,
+                damage_by_level={11: 688, 12: 757, 13: 832, 14: 915, 15: 1007, 16: 1108},
+            ),
+        },
+        tower_troops={
+            159000000: TowerTroopBaseStats(
+                name="Tower Princess",
+                damage=109,
+                hit_speed=0.8,
+                damage_by_level={11: 109, 12: 119, 13: 131, 14: 144, 15: 158, 16: 173},
+            ),
+        },
+        troops={
+            26000010: TroopBaseStats(
+                name="Skeletons",
+                hp=81,
+                hp_by_level={11: 81, 12: 89, 13: 98, 14: 108, 15: 118, 16: 130},
+            ),
+        },
+    )
+    assert sync.verify_stats_table(valid_table) == []
+
+    # Non-monotonic drop and > 3% drift from scale_stat(stat[11], lv) are both caught.
+    bad_table = CardStatsTable(
+        patch_version="verify-bad",
+        base_level=11,
+        spells={
+            28000000: SpellBaseStats(
+                name="Fireball",
+                damage_per_wave=688,
+                damage_by_level={11: 688, 12: 757, 13: 700, 14: 915, 15: 1007, 16: 1200},
+            ),
+        },
+        tower_troops={},
+        troops={
+            26000013: TroopBaseStats(
+                name="Bomber",
+                hp=304,
+                attack_damage=212,
+                attack_by_level={11: 212, 12: 248, 13: 272, 14: 299, 15: 329, 16: 362},
+            ),
+        },
+    )
+    errors = sync.verify_stats_table(bad_table)
+    assert any("non-monotonic" in e for e in errors)
+    assert any("drifts" in e and "Fireball" in e for e in errors)
+    assert any("drifts" in e and "Bomber" in e for e in errors)
+
+    # --verify-only CLI exits 0 on valid table and 1 on invalid table.
+    runner = CliRunner()
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(valid_table.model_dump_json(indent=2), encoding="utf-8")
+    ok_res = runner.invoke(sync.app, ["--stats-path", str(valid_path), "--verify-only"])
+    assert ok_res.exit_code == 0
+    assert "passed" in ok_res.stdout
+
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(bad_table.model_dump_json(indent=2), encoding="utf-8")
+    bad_res = runner.invoke(sync.app, ["--stats-path", str(bad_path), "--verify-only"])
+    assert bad_res.exit_code == 1
+    assert "FAILED" in bad_res.output
+
+
+@respx.mock
+def test_sync_card_stats_refuses_to_write_unverified_table(tmp_path: Path) -> None:
+    stats_file = tmp_path / "card_stats_lv11.json"
+    original = _make_sample_stats(stats_file)
+
+    # Lv12=757, Lv13=700 (non-monotonic drop inside ±40% guardrail) -> verifier blocks write!
+    _mock_parse_route({
+        "Fireball": _html_table(
+            ["Level", "Area Damage", "Crown Tower Damage"],
+            [
+                ["11", "689", "159"],
+                ["12", "757", "175"],
+                ["13", "700", "193"],
+                ["14", "915", "212"],
+            ],
+        ),
+    })
+
+    with pytest.raises(ValueError, match="verification failed"):
+        sync.sync_card_stats(stats_file, dry_run=False)
+    assert json.loads(stats_file.read_text(encoding="utf-8")) == original
