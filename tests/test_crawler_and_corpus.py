@@ -269,3 +269,99 @@ def test_build_meta_corpus_aggregation_and_loader(tmp_path: Path) -> None:
     assert len(loaded) == 2
     assert loaded[0].wins == 9
     assert loaded[0].matches == 12
+
+
+def test_build_meta_corpus_defragments_8card_core_and_picks_canonical_variant() -> None:
+    corpus_mod = _load_script("build_meta_corpus_defrag_test_mod", "build_meta_corpus.py")
+    rows: list[dict[str, Any]] = []
+    # Core A split across 3 (evo, hero, tower) variants: 4 + 4 + 4 = 12 games >= min_games=10.
+    # Each variant alone has only 4 games (< 10), so old grouping would have dropped Core A!
+    # Tie on variant_games (4 each) -> winner counts: v1=1, v2=3, v3=3 -> v2 vs v3 tie-broken
+    # lexicographically by (sorted_evos, sorted_heroes, tower_troop_id).
+    variants_a = [
+        ([_DECK_A[0]], [], 159000000, [1, 0, 0, 0]),  # 4 games, 1 win
+        ([_DECK_A[1]], [], 159000001, [1, 1, 1, 0]),  # 4 games, 3 wins (higher card ID evo)
+        ([_DECK_A[0]], [], 159000001, [1, 1, 1, 0]),  # 4 games, 3 wins (lower evo ID -> wins tie)
+    ]
+    idx = 0
+    for evo_a, hero_a, tower_a, outcomes in variants_a:
+        for win in outcomes:
+            rows.append(
+                {
+                    "match_id": f"defrag_{idx}",
+                    "battle_time_sec": 1700000000 + idx,
+                    "pool": "equal_level",
+                    "deck_a": list(reversed(_DECK_A)) if idx % 2 else list(_DECK_A),
+                    "deck_b": list(_DECK_B),
+                    "evo_a": evo_a,
+                    "evo_b": [],
+                    "hero_a": hero_a,
+                    "hero_b": [],
+                    "tower_a": tower_a,
+                    "tower_b": 159000000,
+                    "winner": win,
+                }
+            )
+            idx += 1
+
+    # Core B has 12 games split 7 (tower 159000001, 2 wins) + 5 (tower 159000000, 5 wins).
+    # Highest variant_games (7 > 5) must win even though the 5-game variant has more wins!
+    for i in range(12):
+        rows[i]["tower_b"] = 159000001 if i < 7 else 159000000
+        # For deck_b, wins = 1 - winner. Give 7-game variant 2 wins, 5-game variant 5 wins.
+        rows[i]["winner"] = (1 if i < 5 else 0) if i < 7 else 0
+
+    df = pd.DataFrame(rows)
+    corpus = corpus_mod.build_meta_corpus(df, pool_filter="equal_level", min_games=10, top_n=10)
+    assert len(corpus) == 2
+
+    # Zero duplicate 8-card cores.
+    cores = [tuple(sorted(c)) for c in corpus["card_ids"].tolist()]
+    assert len(cores) == len(set(cores))
+
+    by_core = {tuple(sorted(r["card_ids"])): r for r in corpus.to_dict(orient="records")}
+    core_a = by_core[tuple(sorted(_DECK_A))]
+    assert core_a["matches"] == 12
+    # Winner values set by Core B loop: 5 ones, 7 zeros -> Core A wins == 5.
+    assert core_a["wins"] == 5
+    # Verify Core B selects the 7-game variant (tower 159000001) despite fewer wins (2 vs 5).
+    core_b = by_core[tuple(sorted(_DECK_B))]
+    assert core_b["matches"] == 12
+    assert core_b["wins"] == 7
+    assert core_b["tower_troop_id"] == 159000001
+
+    # Separate clean check for Core A tie-breaking on (variant_games=4, variant_wins=3, lex key).
+    rows_tie = []
+    idx = 0
+    for evo_a, hero_a, tower_a, outcomes in variants_a:
+        for win in outcomes:
+            rows_tie.append(
+                {
+                    "match_id": f"tie_{idx}",
+                    "battle_time_sec": 1700001000 + idx,
+                    "pool": "equal_level",
+                    "deck_a": list(_DECK_A),
+                    "deck_b": list(_DECK_B),
+                    "evo_a": evo_a,
+                    "evo_b": [],
+                    "hero_a": hero_a,
+                    "hero_b": [],
+                    "tower_a": tower_a,
+                    "tower_b": 159000000,
+                    "winner": win,
+                }
+            )
+            idx += 1
+    tie_corpus = corpus_mod.build_meta_corpus(
+        pd.DataFrame(rows_tie),
+        pool_filter="equal_level",
+        min_games=10,
+        top_n=10,
+    )
+    tie_by_core = {tuple(sorted(r["card_ids"])): r for r in tie_corpus.to_dict(orient="records")}
+    tie_a = tie_by_core[tuple(sorted(_DECK_A))]
+    assert tie_a["matches"] == 12
+    assert tie_a["wins"] == 7
+    # _DECK_A[1] (26000014) < _DECK_A[0] (26000021) lexicographically, so [_DECK_A[1]] wins tie!
+    assert tie_a["required_evo_card_ids"] == [min(_DECK_A[0], _DECK_A[1])]
+    assert tie_a["tower_troop_id"] == 159000001

@@ -23,6 +23,25 @@ _DEFAULT_INPUT = Path("data/raw/matches.parquet")
 _DEFAULT_OUTPUT = Path("data/meta_decks.parquet")
 
 
+VariantKey = tuple[tuple[int, ...], tuple[int, ...], int]
+
+
+def _canonical_core_key(card_ids: list[int] | tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(sorted(int(c) for c in card_ids))
+
+
+def _canonical_variant_key(
+    evo_ids: list[int] | tuple[int, ...],
+    hero_ids: list[int] | tuple[int, ...],
+    tower_troop_id: int,
+) -> VariantKey:
+    return (
+        tuple(sorted(int(c) for c in evo_ids)),
+        tuple(sorted(int(c) for c in hero_ids)),
+        int(tower_troop_id),
+    )
+
+
 def _canonical_deck_key(
     card_ids: list[int] | tuple[int, ...],
     evo_ids: list[int] | tuple[int, ...],
@@ -30,10 +49,8 @@ def _canonical_deck_key(
     tower_troop_id: int,
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int]:
     return (
-        tuple(sorted(int(c) for c in card_ids)),
-        tuple(sorted(int(c) for c in evo_ids)),
-        tuple(sorted(int(c) for c in hero_ids)),
-        int(tower_troop_id),
+        _canonical_core_key(card_ids),
+        *_canonical_variant_key(evo_ids, hero_ids, tower_troop_id),
     )
 
 
@@ -52,7 +69,7 @@ def build_meta_corpus(
     min_games: int = 10,
     top_n: int = 1000,
 ) -> pd.DataFrame:
-    """Aggregate win/game counts per canonical deck and rank by smoothed win rate."""
+    """Aggregate win/game counts per canonical 8-card core and pick its top variant."""
     if matches_df.empty:
         return pd.DataFrame(
             columns=[
@@ -74,34 +91,46 @@ def build_meta_corpus(
         if pool_filter is not None and "pool" in matches_df.columns
         else matches_df
     )
-    stats: dict[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int], list[int]] = (
-        defaultdict(lambda: [0, 0])
+    core_totals: dict[tuple[int, ...], list[int]] = defaultdict(lambda: [0, 0])
+    core_variants: dict[tuple[int, ...], dict[VariantKey, list[int]]] = defaultdict(
+        lambda: defaultdict(lambda: [0, 0])
     )
 
     for row in filtered.itertuples(index=False):
         winner = int(row.winner)  # type: ignore[arg-type]
-        key_a = _canonical_deck_key(
-            list(row.deck_a),  # type: ignore[arg-type]
+        core_a = _canonical_core_key(list(row.deck_a))  # type: ignore[arg-type]
+        variant_a = _canonical_variant_key(
             list(row.evo_a),  # type: ignore[arg-type]
             list(row.hero_a),  # type: ignore[arg-type]
             int(row.tower_a),  # type: ignore[arg-type]
         )
-        key_b = _canonical_deck_key(
-            list(row.deck_b),  # type: ignore[arg-type]
+        core_b = _canonical_core_key(list(row.deck_b))  # type: ignore[arg-type]
+        variant_b = _canonical_variant_key(
             list(row.evo_b),  # type: ignore[arg-type]
             list(row.hero_b),  # type: ignore[arg-type]
             int(row.tower_b),  # type: ignore[arg-type]
         )
-        stats[key_a][0] += winner
-        stats[key_a][1] += 1
-        stats[key_b][0] += 1 - winner
-        stats[key_b][1] += 1
+        core_totals[core_a][0] += winner
+        core_totals[core_a][1] += 1
+        core_variants[core_a][variant_a][0] += winner
+        core_variants[core_a][variant_a][1] += 1
+
+        core_totals[core_b][0] += 1 - winner
+        core_totals[core_b][1] += 1
+        core_variants[core_b][variant_b][0] += 1 - winner
+        core_variants[core_b][variant_b][1] += 1
 
     records: list[dict[str, object]] = []
-    for key, (wins, games) in stats.items():
+    for card_ids, (wins, games) in core_totals.items():
         if games < min_games:
             continue
-        card_ids, evo_ids, hero_ids, tower_id = key
+        # Canonical variant: highest variant_games, then highest variant_wins, then lexicographic.
+        best_variant = min(
+            core_variants[card_ids].items(),
+            key=lambda item: (-item[1][1], -item[1][0], item[0]),
+        )[0]
+        evo_ids, hero_ids, tower_id = best_variant
+        key = (card_ids, evo_ids, hero_ids, tower_id)
         smoothed = empirical_bayes_win_rate(wins, games)
         records.append(
             {
