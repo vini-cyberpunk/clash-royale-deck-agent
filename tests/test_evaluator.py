@@ -322,8 +322,14 @@ def test_evolution_and_hero_bitmask_monotonicity() -> None:
     assert none_owned.active_evolutions == ()
     assert none_owned.active_heroes == ()
     assert wrong_bit.active_heroes == ()
-    assert wrong_bit.evo_tower_score == pytest.approx(none_owned.evo_tower_score)
-    assert none_owned.evo_tower_score < partial_owned.evo_tower_score < all_owned.evo_tower_score
+    # Musketeer Evo is NOT a Hero match, so it auto-slots as an alternative Evo (0.75 credit).
+    assert wrong_bit.active_evolutions == (26000014,)
+    assert (
+        none_owned.evo_tower_score
+        < wrong_bit.evo_tower_score
+        < partial_owned.evo_tower_score
+        < all_owned.evo_tower_score
+    )
     assert all_owned.evo_tower_score == pytest.approx(1.0)
     assert all_owned.active_evolutions == (27000000, 26000010)
     assert all_owned.active_heroes == (26000014,)
@@ -536,3 +542,113 @@ def test_form_slot_dedup_champion_exclusion_and_arena_capped_denominator() -> No
     )
     assert evos_aq == (26000072,)
     assert heroes_aq == (26000014,)
+
+
+def test_alternative_owned_evos_and_heroes_partial_credit_and_slot_ordering() -> None:
+    from cr_agent.optimizer import build_deck_copy_url
+
+    ps = _neutral_playstyle(target_level=16.0)
+    deck = _base_hog_deck(
+        required_evo_card_ids=(27000000, 26000010),  # Cannon, Skeletons
+        required_hero_card_ids=(),
+    )
+
+    # 2 exact meta Evos -> 1.0 match ratio (evo_tower_score = 1.0)
+    b_two_exact = evaluate_deck(
+        deck,
+        _make_profile(evo_levels={27000000: 1, 26000010: 1}),
+        ps,
+        meta_percentile=0.5,
+    )
+    # 1 exact (Cannon) + 1 alt owned Evo (Ice Spirit) in same 8 cards -> 1.75 / 2 = 0.875
+    b_one_exact_one_alt = evaluate_deck(
+        deck,
+        _make_profile(evo_levels={27000000: 1, 26000030: 1}),
+        ps,
+        meta_percentile=0.5,
+    )
+    # 1 exact (Cannon) + 0 alt Evos -> 1.0 / 2 = 0.50
+    b_one_exact_only = evaluate_deck(
+        deck,
+        _make_profile(evo_levels={27000000: 1}),
+        ps,
+        meta_percentile=0.5,
+    )
+
+    # Strict ordering: 1.0 > 0.875 > 0.50 (with tower_readiness = 1.0 -> 0.70*ratio + 0.30)
+    assert b_two_exact.evo_tower_score == pytest.approx(1.0)
+    assert b_one_exact_one_alt.evo_tower_score == pytest.approx(0.70 * 0.875 + 0.30)
+    assert b_one_exact_only.evo_tower_score == pytest.approx(0.70 * 0.50 + 0.30)
+    assert (
+        b_two_exact.evo_tower_score
+        > b_one_exact_one_alt.evo_tower_score
+        > b_one_exact_only.evo_tower_score
+    )
+
+    assert b_one_exact_one_alt.active_evolutions == (27000000, 26000030)
+    assert b_one_exact_one_alt.active_heroes == ()
+    assert b_one_exact_one_alt.missing_evolutions == (26000010,)
+
+    # Copy URL places exact Cannon Evo in Slot 1 and alternative Ice Spirit Evo in Wild Slot 3.
+    copy_url = build_deck_copy_url(
+        deck.card_ids,
+        deck.tower_troop_id,
+        active_evolutions=b_one_exact_one_alt.active_evolutions,
+        active_heroes=b_one_exact_one_alt.active_heroes,
+    )
+    deck_param = copy_url.split("deck=", maxsplit=1)[1].split("&", maxsplit=1)[0]
+    deck_cards = [int(cid) for cid in deck_param.split(";")]
+    assert deck_cards[0] == 27000000  # Slot 1: Evo Cannon
+    assert deck_cards[2] == 26000030  # Slot 3 (Wild): Alt Evo Ice Spirit
+
+    # Prefer Evolutions over Heroes and higher normalized card level among alternatives.
+    pref_deck = _base_hog_deck(
+        required_evo_card_ids=(27000000, 26000010),
+        required_hero_card_ids=(26000014,),
+    )
+    pref_profile = _make_profile(
+        norm_levels={26000030: 14, 26000038: 16},  # Ice Golem Lv16 > Ice Spirit Lv14
+        evo_levels={
+            27000000: 1,  # exact Evo
+            26000030: 1,  # alt Evo (Lv14)
+            26000038: 1,  # alt Evo (Lv16) -> should beat Ice Spirit for 2nd Evo slot
+            26000021: 2,  # alt Hero Hog Rider -> fills open Hero/Champ slot
+            28000000: 2,  # alt Hero Fireball -> capped out (total 3 slots full)
+        },
+    )
+    b_pref = evaluate_deck(pref_deck, pref_profile, ps, meta_percentile=0.5)
+    assert b_pref.active_evolutions == (27000000, 26000038)
+    assert b_pref.active_heroes == (26000021,)
+    assert len(b_pref.active_evolutions) + len(b_pref.active_heroes) == 3
+
+    # Arena 5-9 (1 Evo + 1 Hero/Champ, max 2 total) caps alternative forms too.
+    mid_profile = pref_profile.model_copy(update={"trophies": 2000})
+    b_mid = evaluate_deck(pref_deck, mid_profile, ps, meta_percentile=0.5)
+    assert b_mid.active_evolutions == (27000000,)
+    assert b_mid.active_heroes == (26000021,)
+    assert len(b_mid.active_evolutions) + len(b_mid.active_heroes) == 2
+
+    # Arena 3-4 (1 Evo only, 0 Heroes) never slots alternative Heroes.
+    low_profile = _make_profile(evo_levels={26000030: 1, 26000021: 2}).model_copy(
+        update={"trophies": 900}
+    )
+    b_low = evaluate_deck(pref_deck, low_profile, ps, meta_percentile=0.5)
+    assert b_low.active_evolutions == (26000030,)
+    assert b_low.active_heroes == ()
+    assert b_low.evo_tower_score == pytest.approx(0.70 * 0.75 + 0.30)
+
+    # 2026 3-slot cap with Champion reserves Hero/Champ slot; alt Evo beats alt Hero for Wild.
+    champ_cards = (*_HOG_26[:7], 26000065)  # 26000065 = Mighty Miner (Champion)
+    champ_deck = _base_hog_deck(
+        card_ids=champ_cards,
+        required_evo_card_ids=(27000000, 26000010),
+        required_hero_card_ids=(26000014,),
+    )
+    champ_profile = _make_profile(
+        card_ids=champ_cards,
+        evo_levels={27000000: 1, 26000030: 1, 26000021: 2},
+    )
+    b_champ = evaluate_deck(champ_deck, champ_profile, ps, meta_percentile=0.5)
+    assert b_champ.active_evolutions == (27000000, 26000030)
+    assert b_champ.active_heroes == ()
+    assert b_champ.evo_tower_score == pytest.approx(0.70 * 0.875 + 0.30)

@@ -36,6 +36,7 @@ DEFAULT_LEVEL_DECAY_LAMBDA: Final[float] = 0.35
 
 _SUB_MIN_ELIXIR: Final[float] = 2.4
 _SUB_MAX_ELIXIR: Final[float] = 4.6
+_ALT_FORM_CREDIT: Final[float] = 0.75
 
 
 class ScoringMode(StrEnum):
@@ -324,6 +325,67 @@ def _cap_active_forms(
     return tuple(kept_evos), tuple(kept_heroes)
 
 
+def _allocate_deck_forms(
+    card_ids: Sequence[int],
+    exact_evos: tuple[int, ...],
+    exact_heroes: tuple[int, ...],
+    champion_ids: set[int],
+    cards_by_id: Mapping[int, PlayerCard],
+    limits: tuple[int, int, int],
+) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    """Fill remaining open Arena form slots with alternative owned Evos/Heroes in ``card_ids``.
+
+    Prefers Evolutions first, then Heroes, sorted by higher normalized card level
+    (deterministic tie-break by ascending card ID). Returns
+    ``(active_evos, active_heroes, alt_count)``.
+    """
+    max_evos, max_hc, max_total = limits
+    champ_count = len(champion_ids)
+    rem_evo = max(0, max_evos - len(exact_evos))
+    rem_hc = max(0, max_hc - champ_count - len(exact_heroes))
+    rem_total = max(0, max_total - champ_count - len(exact_evos) - len(exact_heroes))
+
+    slotted: set[int] = set(exact_evos) | set(exact_heroes)
+    alt_evos: list[int] = []
+    alt_heroes: list[int] = []
+
+    if rem_evo > 0 and rem_total > 0:
+        evo_candidates = sorted(
+            (
+                cid
+                for cid in dict.fromkeys(card_ids)
+                if cid not in slotted and cards_by_id[cid].has_evolution
+            ),
+            key=lambda cid: (-(cards_by_id[cid].normalized_level or 0), cid),
+        )
+        for cid in evo_candidates:
+            if rem_evo <= 0 or rem_total <= 0:
+                break
+            alt_evos.append(cid)
+            slotted.add(cid)
+            rem_evo -= 1
+            rem_total -= 1
+
+    if rem_hc > 0 and rem_total > 0:
+        hero_candidates = sorted(
+            (
+                cid
+                for cid in dict.fromkeys(card_ids)
+                if cid not in slotted and cid not in champion_ids and cards_by_id[cid].has_hero
+            ),
+            key=lambda cid: (-(cards_by_id[cid].normalized_level or 0), cid),
+        )
+        for cid in hero_candidates:
+            if rem_hc <= 0 or rem_total <= 0:
+                break
+            alt_heroes.append(cid)
+            slotted.add(cid)
+            rem_hc -= 1
+            rem_total -= 1
+
+    return (*exact_evos, *alt_evos), (*exact_heroes, *alt_heroes), len(alt_evos) + len(alt_heroes)
+
+
 def check_deck_feasibility(
     deck: MetaDeck,
     profile: PlayerProfile,
@@ -552,14 +614,24 @@ def evaluate_deck(
     raw_active_evos = tuple(cid for cid in req_evos if cards_by_id[cid].has_evolution)
     raw_active_heroes = tuple(cid for cid in req_heroes if cards_by_id[cid].has_hero)
     slot_limits = get_form_slot_limits(profile.trophies)
-    active_evos, active_heroes = _cap_active_forms(
+    # Step A: Exact required meta Evolutions & Heroes (1.0 credit each).
+    exact_evos, exact_heroes = _cap_active_forms(
         raw_active_evos,
         raw_active_heroes,
         champ_ids,
         slot_limits,
     )
-    missing_evos = tuple(cid for cid in req_evos if cid not in active_evos)
-    missing_heroes = tuple(cid for cid in req_heroes if cid not in active_heroes)
+    # Step B: Fill remaining open form slots with alternative owned forms in deck (0.75 credit).
+    active_evos, active_heroes, alt_form_count = _allocate_deck_forms(
+        deck.card_ids,
+        exact_evos,
+        exact_heroes,
+        champ_ids,
+        cards_by_id,
+        slot_limits,
+    )
+    missing_evos = tuple(cid for cid in req_evos if cid not in exact_evos)
+    missing_heroes = tuple(cid for cid in req_heroes if cid not in exact_heroes)
 
     max_evos, max_hc, max_total = slot_limits
     available_hc_slots = max(0, max_hc - len(champ_ids))
@@ -570,9 +642,14 @@ def evaluate_deck(
     if total_required_forms == 0:
         evo_match_ratio = 1.0
     else:
-        evo_match_ratio = min(
-            1.0,
-            (len(active_evos) + len(active_heroes)) / total_required_forms,
+        exact_form_count = len(exact_evos) + len(exact_heroes)
+        evo_match_ratio = max(
+            0.0,
+            min(
+                1.0,
+                (1.0 * exact_form_count + _ALT_FORM_CREDIT * alt_form_count)
+                / total_required_forms,
+            ),
         )
 
     tt_delta = max(0.0, playstyle.target_level - float(tt_norm_level))
