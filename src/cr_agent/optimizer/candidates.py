@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from cr_agent.domain.cards import get_card_metadata, get_safe_substitutes
+from cr_agent.domain.cards import DeckArchetype, get_card_metadata, get_safe_substitutes
 from cr_agent.domain.synergy import analyze_deck_synergy, get_locked_card_ids
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.profiler.playstyle import compute_target_level
 from cr_agent.scoring.evaluator import MetaDeck, check_deck_feasibility
 
-# Ranged stun/reset units must never be swapped out for non-reset heavy splash.
+# Ranged stun/reset units must never be swapped out for non-reset heavy splash or fragile bait.
 _RESET_RANGED_IDS: Final[frozenset[int]] = frozenset(
     {
         26000042,  # Electro Wizard
@@ -24,6 +24,56 @@ _NON_RESET_HEAVY_SPLASH_IDS: Final[frozenset[int]] = frozenset(
         26000017,  # Wizard
         26000007,  # Witch
         26000045,  # Executioner
+    }
+)
+_FRAGILE_BAIT_RANGED_IDS: Final[frozenset[int]] = frozenset(
+    {
+        26000026,  # Princess
+        26000040,  # Dart Goblin
+        26000064,  # Firecracker
+    }
+)
+_ALL_RESET_IDS: Final[frozenset[int]] = frozenset(
+    {
+        28000008,  # Zap
+        26000042,  # Electro Wizard
+        26000084,  # Electro Spirit
+        26000063,  # Electro Dragon
+        26000052,  # Zappies
+        28000007,  # Lightning
+        28000005,  # Freeze
+    }
+)
+_BRIDGE_SPAM_PUNISH_IDS: Final[frozenset[int]] = frozenset(
+    {
+        26000046,  # Bandit
+        26000050,  # Royal Ghost
+    }
+)
+_PASSIVE_MINI_TANKS: Final[frozenset[int]] = frozenset(
+    {
+        26000000,  # Knight
+        26000038,  # Ice Golem
+    }
+)
+_GROUND_CHEAP_CYCLE: Final[frozenset[int]] = frozenset(
+    {
+        26000010,  # Skeletons
+        26000002,  # Goblins
+        26000019,  # Spear Goblins
+        26000102,  # Berserker
+    }
+)
+_FLYING_CHEAP_CYCLE: Final[frozenset[int]] = frozenset(
+    {
+        26000049,  # Bats
+    }
+)
+_GROUND_DISTRACTION_SWARMS: Final[frozenset[int]] = frozenset(
+    {
+        26000012,  # Skeleton Army
+        26000025,  # Guards
+        26000041,  # Goblin Gang
     }
 )
 
@@ -87,8 +137,30 @@ def generate_safe_one_card_variants(
                 continue
 
             # Preserve reset/stun sub-role on ranged air defenses.
-            if old_id in _RESET_RANGED_IDS and new_id in _NON_RESET_HEAVY_SPLASH_IDS:
+            if old_id in _RESET_RANGED_IDS:
+                if new_id in (_NON_RESET_HEAVY_SPLASH_IDS | _FRAGILE_BAIT_RANGED_IDS):
+                    continue
+                other_cards = deck_card_set - {old_id}
+                if not (other_cards & _ALL_RESET_IDS) and new_id not in _ALL_RESET_IDS:
+                    continue
+
+            # Preserve bridge-spam dual-lane punish pressure.
+            if (
+                parent_archetype is DeckArchetype.BRIDGE_SPAM
+                and old_id in _BRIDGE_SPAM_PUNISH_IDS
+                and new_id in _PASSIVE_MINI_TANKS
+            ):
                 continue
+
+            # Preserve cheap ground pull/surround defense on Cycle & Siege decks.
+            if (
+                parent_archetype in (DeckArchetype.CYCLE, DeckArchetype.SIEGE)
+                and old_id in _GROUND_CHEAP_CYCLE
+                and new_id in _FLYING_CHEAP_CYCLE
+            ):
+                other_cards = deck_card_set - {old_id}
+                if not (other_cards & (_GROUND_CHEAP_CYCLE | _GROUND_DISTRACTION_SWARMS)):
+                    continue
 
             swapped_cards = list(deck.card_ids)
             swapped_cards[slot_idx] = new_id

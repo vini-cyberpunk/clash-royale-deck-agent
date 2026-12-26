@@ -76,6 +76,11 @@ def _make_profile(card_levels: dict[int, int]) -> PlayerProfile:
         26000045: ("epic", 11, 5),  # Executioner
         26000051: ("legendary", 8, 8),  # Ram Rider
         28000003: ("rare", 14, 2),  # Rocket
+        26000049: ("common", 16, 0),  # Bats
+        26000025: ("epic", 11, 5),  # Guards
+        26000027: ("epic", 11, 5),  # Dark Prince
+        26000063: ("epic", 11, 5),  # Electro Dragon
+        26000052: ("rare", 14, 2),  # Zappies
         ELECTRO_SPIRIT: ("common", 16, 0),
         FIRECRACKER: ("common", 16, 0),
         CANNON: ("common", 16, 0),
@@ -522,3 +527,148 @@ def test_reset_ranged_subrole_and_elixir_delta_guards() -> None:
         }
     )
     assert generate_safe_one_card_variants(hog_deck, rocket_profile, max_deficit=1.0) == []
+
+
+def test_subrole_guards_bait_reset_bridge_spam_and_ground_cycle() -> None:
+    ram_rider = 26000051
+    bats = 26000049
+    guards = 26000025
+    dark_prince = 26000027
+    zappies = 26000052
+    edrag = 26000063
+
+    # 1. E-Wiz (with Zap present) still blocks fragile bait ranged (Dart Goblin, Firecracker)
+    #    while allowing Musketeer.
+    pekka_bs_zap = MetaDeck(
+        deck_id="pekka_bs_ewiz_zap",
+        name="PEKKA BS",
+        card_ids=(PEKKA, ram_rider, ELECTRO_WIZARD, BANDIT, ROYAL_GHOST, MINIONS, ZAP, FIREBALL),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=270,
+        matches=500,
+    )
+    ewiz_zap_profile = _make_profile(
+        {
+            PEKKA: 16,
+            ram_rider: 16,
+            ELECTRO_WIZARD: 13,
+            BANDIT: 16,
+            ROYAL_GHOST: 16,
+            MINIONS: 16,
+            ZAP: 16,
+            FIREBALL: 16,
+            DART_GOBLIN: 16,
+            FIRECRACKER: 16,
+            MUSKETEER: 16,
+        }
+    )
+    ewiz_zap_vars = generate_safe_one_card_variants(
+        pekka_bs_zap, ewiz_zap_profile, max_deficit=1.0
+    )
+    assert any(MUSKETEER in v.card_ids for v in ewiz_zap_vars)
+    assert all(
+        DART_GOBLIN not in v.card_ids and FIRECRACKER not in v.card_ids
+        for v in ewiz_zap_vars
+    )
+
+    # 2. E-Wiz as the deck's SOLE reset tool blocks Musketeer too, allowing only reset ranged.
+    pekka_bs_no_zap = MetaDeck(
+        deck_id="pekka_bs_ewiz_only_reset",
+        name="PEKKA BS Log",
+        card_ids=(
+            PEKKA,
+            ram_rider,
+            ELECTRO_WIZARD,
+            BANDIT,
+            ROYAL_GHOST,
+            MINIONS,
+            THE_LOG,
+            FIREBALL,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=270,
+        matches=500,
+    )
+    sole_reset_profile = _make_profile(
+        {
+            PEKKA: 16,
+            ram_rider: 16,
+            ELECTRO_WIZARD: 13,
+            BANDIT: 16,
+            ROYAL_GHOST: 16,
+            MINIONS: 16,
+            THE_LOG: 16,
+            FIREBALL: 16,
+            MUSKETEER: 16,
+            zappies: 16,
+            edrag: 16,
+        }
+    )
+    sole_reset_vars = generate_safe_one_card_variants(
+        pekka_bs_no_zap, sole_reset_profile, max_deficit=1.0
+    )
+    assert all(MUSKETEER not in v.card_ids for v in sole_reset_vars)
+    assert any(zappies in v.card_ids for v in sole_reset_vars)
+    assert any(edrag in v.card_ids for v in sole_reset_vars)
+
+    # 3. Bridge Spam: Bandit & Royal Ghost NEVER downgrade to passive Knight/Ice Golem,
+    #    while active punish swaps (Dark Prince, Royal Ghost <-> Bandit) stay allowed.
+    bs_punish_profile = _make_profile(
+        {
+            PEKKA: 16,
+            ram_rider: 16,
+            ELECTRO_WIZARD: 16,
+            BANDIT: 13,
+            ROYAL_GHOST: 13,
+            MINIONS: 16,
+            ZAP: 16,
+            FIREBALL: 16,
+            KNIGHT: 16,
+            ICE_GOLEM: 16,
+            dark_prince: 16,
+        }
+    )
+    bs_punish_vars = generate_safe_one_card_variants(
+        pekka_bs_zap, bs_punish_profile, max_deficit=1.0
+    )
+    assert all(KNIGHT not in v.card_ids and ICE_GOLEM not in v.card_ids for v in bs_punish_vars)
+    assert any(dark_prince in v.card_ids for v in bs_punish_vars)
+
+    # 4. Cycle/Siege: Skeletons -> Bats blocked when no other ground cheap cycle/swarm exists,
+    #    allowed when Guards is already in the remaining 7 cards.
+    hog_cycle = MetaDeck(
+        deck_id="hog_cycle_no_swarm",
+        name="Hog Cycle",
+        card_ids=(HOG_RIDER, MUSKETEER, ARCHERS, CANNON, ICE_SPIRIT, SKELETONS, FIREBALL, THE_LOG),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    skel_bats_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 13,
+            FIREBALL: 16,
+            THE_LOG: 16,
+            bats: 16,
+            guards: 16,
+        }
+    )
+    assert generate_safe_one_card_variants(hog_cycle, skel_bats_profile, max_deficit=1.0) == []
+
+    hog_cycle_guards = MetaDeck(
+        deck_id="hog_cycle_guards",
+        name="Hog Cycle Guards",
+        card_ids=(HOG_RIDER, MUSKETEER, ARCHERS, guards, ICE_SPIRIT, SKELETONS, FIREBALL, THE_LOG),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    guards_vars = generate_safe_one_card_variants(
+        hog_cycle_guards, skel_bats_profile, max_deficit=1.0
+    )
+    assert any(bats in v.card_ids for v in guards_vars)

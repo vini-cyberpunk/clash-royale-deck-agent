@@ -625,7 +625,7 @@ def evaluate_deck(
             tt_delta = max(0.0, playstyle.target_level - float(tt_norm))
             tt_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
         tt_synergy = compute_tower_troop_synergy(tt_id, deck.card_ids, archetype)
-        meta_bonus = 0.05 if tt_id == deck.tower_troop_id else 0.0
+        meta_bonus = 0.02 if tt_id == deck.tower_troop_id else 0.0
         tt_fit = min(1.0, tt_readiness * tt_synergy + meta_bonus)
         candidate_key = (tt_fit, 1 if tt_id == deck.tower_troop_id else 0, tt_norm, -tt_id)
         if candidate_key > best_tt_key:

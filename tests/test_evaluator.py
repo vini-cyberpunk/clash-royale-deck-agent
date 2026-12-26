@@ -823,11 +823,10 @@ def test_smart_owned_tower_troop_selection_and_copy_url() -> None:
         matches=500,
     )
     b_bd = evaluate_deck(golem_deck, bd_profile, ps, meta_percentile=0.5)
-    # Princess gets min(1.0, 0.95 + 0.05) = 1.00 (with meta bonus tie-break);
-    # when deck lists Royal Chef, Royal Chef gets 1.00 cleanly!
+    # Royal Chef (1.00) now beats Tower Princess (0.95 + 0.02 meta bonus = 0.97) on beatdown!
     golem_chef_deck = golem_deck.model_copy(update={"tower_troop_id": royal_chef_id})
     b_bd_chef = evaluate_deck(golem_chef_deck, bd_profile, ps, meta_percentile=0.5)
-    assert b_bd.tower_troop_id == DEFAULT_TOWER_TROOP_ID
+    assert b_bd.tower_troop_id == royal_chef_id
     assert b_bd_chef.tower_troop_id == royal_chef_id
     assert b_bd_chef.evo_tower_score == pytest.approx(1.0)
 

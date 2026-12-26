@@ -148,6 +148,11 @@ SUBSTITUTION_GROUPS: Final[dict[str, frozenset[int]]] = {
         26000046,  # Bandit
         26000050,  # Royal Ghost
     }),
+    "reset_ranged": frozenset({
+        26000042,  # Electro Wizard
+        26000052,  # Zappies
+        26000063,  # Electro Dragon
+    }),
     "ranged_air_defense": frozenset({
         26000001,  # Archers
         26000014,  # Musketeer
