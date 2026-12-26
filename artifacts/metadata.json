@@ -1,0 +1,9 @@
+{
+  "refreshed_at_utc": "2026-12-26T07:32:19.043477Z",
+  "total_matches": 21287,
+  "equal_level_matches": 19169,
+  "meta_deck_count": 553,
+  "matchup_auroc": 0.564327,
+  "ece": 0.001708,
+  "anti_bullshit_auroc": 1.0
+}

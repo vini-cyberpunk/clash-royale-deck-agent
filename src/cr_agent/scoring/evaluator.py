@@ -550,9 +550,13 @@ def evaluate_deck(
     level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
     elixir_overrides: Mapping[int, int] | None = None,
     personalization_strength: float = 0.0,
+    min_card_level: int | None = None,
     _precomputed_synergy: float | None = None,
 ) -> DeckScoreBreakdown:
     """Evaluate a feasible deck across all 5 scoring pillars."""
+    if min_card_level is not None and not (1 <= min_card_level <= 16):
+        raise ValueError(f"min_card_level must be in [1, 16], got {min_card_level}")
+
     feasibility = check_deck_feasibility(deck, profile, elixir_overrides=elixir_overrides)
     if not feasibility.feasible:
         joined = "; ".join(feasibility.reasons)
@@ -602,9 +606,12 @@ def evaluate_deck(
         norm_level = owned.normalized_level
         if norm_level is None:
             raise ValueError(f"Card {card_id} missing normalized level")
-        player_card_levels[card_id] = norm_level
+        effective_level = (
+            max(norm_level, min_card_level) if min_card_level is not None else norm_level
+        )
+        player_card_levels[card_id] = effective_level
         sensitivity = get_card_metadata(card_id).level_sensitivity
-        delta = max(0.0, playstyle.target_level - float(norm_level))
+        delta = max(0.0, playstyle.target_level - float(effective_level))
         if delta > 0.0:
             level_deficits[card_id] = round(delta, 4)
         total_sensitivity += sensitivity
@@ -619,37 +626,39 @@ def evaluate_deck(
         tt_norm = tt_obj.normalized_level
         if tt_norm is None:
             continue
+        effective_tt = (
+            max(tt_norm, min_card_level) if min_card_level is not None else tt_norm
+        )
         if mode is ScoringMode.LEVEL_CAPPED:
             tt_readiness = 1.0
         else:
-            tt_delta = max(0.0, playstyle.target_level - float(tt_norm))
+            tt_delta = max(0.0, playstyle.target_level - float(effective_tt))
             tt_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
         tt_synergy = compute_tower_troop_synergy(tt_id, deck.card_ids, archetype)
         meta_bonus = 0.02 if tt_id == deck.tower_troop_id else 0.0
         tt_fit = min(1.0, tt_readiness * tt_synergy + meta_bonus)
-        candidate_key = (tt_fit, 1 if tt_id == deck.tower_troop_id else 0, tt_norm, -tt_id)
+        candidate_key = (tt_fit, 1 if tt_id == deck.tower_troop_id else 0, effective_tt, -tt_id)
         if candidate_key > best_tt_key:
             best_tt_key = candidate_key
             best_tt_fit = tt_fit
             best_tt_id = tt_id
-            best_tt_level = tt_norm
+            best_tt_level = effective_tt
 
     if best_tt_fit < 0.0:
         raise ValueError(f"Deck {deck.deck_id!r} has no unlocked Tower Troop with normalized level")
 
     weighted_deficit = weighted_deficit_sum / total_sensitivity if total_sensitivity > 0.0 else 0.0
     level_score = math.exp(-level_decay_lambda * weighted_deficit)
-    breakpoint_report = analyze_deck_breakpoints(
-        (*deck.card_ids, best_tt_id),
-        {**player_card_levels, best_tt_id: best_tt_level},
-        playstyle.target_level,
-    )
-    if (
-        mode is not ScoringMode.LEVEL_CAPPED
-        and weights.level > 0.0
-        and breakpoint_report.total_penalty > 0.0
-    ):
-        level_score *= math.exp(-BREAKPOINT_DECAY_RATE * breakpoint_report.total_penalty)
+    if mode is ScoringMode.LEVEL_CAPPED:
+        breakpoint_report = BreakpointReport()
+    else:
+        breakpoint_report = analyze_deck_breakpoints(
+            (*deck.card_ids, best_tt_id),
+            {**player_card_levels, best_tt_id: best_tt_level},
+            playstyle.target_level,
+        )
+        if weights.level > 0.0 and breakpoint_report.total_penalty > 0.0:
+            level_score *= math.exp(-BREAKPOINT_DECAY_RATE * breakpoint_report.total_penalty)
 
     # Steep win-condition floor penalty so an unplayable -3+ WC isn't masked by maxed support.
     if mode is not ScoringMode.LEVEL_CAPPED and weights.level > 0.0:
@@ -806,6 +815,7 @@ def evaluate_corpus(
     level_decay_lambda: float = DEFAULT_LEVEL_DECAY_LAMBDA,
     elixir_overrides: Mapping[int, int] | None = None,
     personalization_strength: float = 0.0,
+    min_card_level: int | None = None,
 ) -> tuple[list[DeckScoreBreakdown], dict[str, FeasibilityResult]]:
     """Gate and score all candidate decks in ``decks`` against corpus win-rate percentiles."""
     percentiles = compute_corpus_percentiles(decks)
@@ -837,6 +847,7 @@ def evaluate_corpus(
                 level_decay_lambda=level_decay_lambda,
                 elixir_overrides=elixir_overrides,
                 personalization_strength=personalization_strength,
+                min_card_level=min_card_level,
                 _precomputed_synergy=precomputed,
             )
         )

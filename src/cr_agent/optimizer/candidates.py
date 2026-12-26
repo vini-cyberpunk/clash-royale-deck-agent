@@ -86,6 +86,7 @@ def generate_safe_one_card_variants(
     max_variants_per_deck: int = 8,
     target_level: float | None = None,
     elixir_overrides: Mapping[int, int] | None = None,
+    min_card_level: int | None = None,
 ) -> list[MetaDeck]:
     """Generate legal, role-equivalent 1-card substitutions for under-leveled slots.
 
@@ -114,9 +115,15 @@ def generate_safe_one_card_variants(
     candidates: list[tuple[float, int, int, MetaDeck]] = []
     for slot_idx, old_id in enumerate(deck.card_ids):
         owned_old = owned_by_id.get(old_id)
-        old_level = float(owned_old.normalized_level) if (
-            owned_old is not None and owned_old.normalized_level is not None
-        ) else None
+        old_level = (
+            float(
+                max(owned_old.normalized_level, min_card_level)
+                if min_card_level is not None
+                else owned_old.normalized_level
+            )
+            if (owned_old is not None and owned_old.normalized_level is not None)
+            else None
+        )
 
         # Never break a protected core pair or sole win condition if the player owns it.
         if old_id in locked_ids and owned_old is not None:
@@ -132,7 +139,11 @@ def generate_safe_one_card_variants(
             owned_new = owned_by_id.get(new_id)
             if owned_new is None or owned_new.normalized_level is None:
                 continue
-            new_level = float(owned_new.normalized_level)
+            new_level = float(
+                max(owned_new.normalized_level, min_card_level)
+                if min_card_level is not None
+                else owned_new.normalized_level
+            )
             if old_level is not None and new_level <= old_level:
                 continue
 
@@ -247,6 +258,7 @@ def expand_corpus_with_safe_variants(
     max_variants_per_deck: int = 4,
     target_level: float | None = None,
     elixir_overrides: Mapping[int, int] | None = None,
+    min_card_level: int | None = None,
 ) -> list[MetaDeck]:
     """Return base ``decks`` plus deduplicated safe 1-card substituted variants."""
     target = target_level if target_level is not None else compute_target_level(profile)
@@ -262,6 +274,7 @@ def expand_corpus_with_safe_variants(
             max_variants_per_deck=max_variants_per_deck,
             target_level=target,
             elixir_overrides=elixir_overrides,
+            min_card_level=min_card_level,
         ):
             key = (frozenset(variant.card_ids), variant.tower_troop_id)
             if key in seen:

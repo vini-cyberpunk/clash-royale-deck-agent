@@ -932,3 +932,23 @@ def test_evaluate_deck_includes_underleveled_tower_troop_breakpoints() -> None:
         for a in breakdown.breakpoint_report.alerts
     )
 
+
+def test_royal_delivery_exact_stats_and_breakpoints() -> None:
+    royal_delivery = 28000018
+    stats = load_card_stats()
+    rd = stats.spells[royal_delivery]
+    assert rd.damage_per_wave == 437
+    assert rd.damage_by_level == {
+        11: 437,
+        12: 481,
+        13: 529,
+        14: 582,
+        15: 640,
+        16: 704,
+    }
+    assert rd.ground_only is False
+    assert not spell_kills_troop(royal_delivery, 11, 26000001, 16, stats=stats)  # vs Lv16 Archers
+    report = analyze_deck_breakpoints((royal_delivery,), {royal_delivery: 11}, target_level=16.0)
+    assert report.critical_count >= 1
+    assert any("Royal Delivery Lv11" in a.summary for a in report.alerts)
+

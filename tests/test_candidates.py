@@ -672,3 +672,36 @@ def test_subrole_guards_bait_reset_bridge_spam_and_ground_cycle() -> None:
         hog_cycle_guards, skel_bats_profile, max_deficit=1.0
     )
     assert any(bats in v.card_ids for v in guards_vars)
+
+
+def test_min_card_level_prevents_swapping_boosted_card() -> None:
+    hog_deck = MetaDeck(
+        deck_id="hog_boost_swap",
+        name="Hog Cycle",
+        card_ids=(HOG_RIDER, MUSKETEER, ARCHERS, CANNON, ICE_SPIRIT, SKELETONS, FIREBALL, THE_LOG),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 11,  # Real Lv11 -> swapped without boost, boosted to Lv15 with floor=15
+            POISON: 16,
+            THE_LOG: 16,
+        }
+    )
+    unboosted = generate_safe_one_card_variants(
+        hog_deck, profile, max_deficit=2.0, target_level=16.0
+    )
+    assert any(POISON in v.card_ids for v in unboosted)
+
+    boosted = generate_safe_one_card_variants(
+        hog_deck, profile, max_deficit=2.0, target_level=16.0, min_card_level=15
+    )
+    assert boosted == []

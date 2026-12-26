@@ -1649,17 +1649,33 @@ def main() -> None:
     personalization_strength = float(st.session_state["personalization_strength"])
 
     seasonal_mode = "together"
+    effective_min_card_level: int | None = None
     if game_format is GameFormat.SEASONAL_ARENA:
-        seasonal_mode = str(
-            st.radio(
-                "Seasonal Arena Setup",
-                options=list(_SEASONAL_MODES.keys()),
-                format_func=lambda k: _SEASONAL_MODES[k],
-                horizontal=True,
-                key="seasonal_mode",
+        sc1, sc2 = st.columns([2, 1], vertical_alignment="bottom")
+        with sc1:
+            seasonal_mode = str(
+                st.radio(
+                    "Seasonal Arena Setup",
+                    options=list(_SEASONAL_MODES.keys()),
+                    format_func=lambda k: _SEASONAL_MODES[k],
+                    horizontal=True,
+                    key="seasonal_mode",
+                )
             )
-        )
-    is_arena2_only = game_format is GameFormat.SEASONAL_ARENA and seasonal_mode == "arena2_only"
+        is_arena2_only = seasonal_mode == "arena2_only"
+        with sc2:
+            boost_options: list[int | None] = [None, 14, 15, 16]
+            selected_boost = st.selectbox(
+                "Arena Level Boost",
+                options=boost_options,
+                index=2 if is_arena2_only else 0,
+                format_func=lambda v: "No boost" if v is None else f"Min Lv {v}",
+                help="Models Seasonal Arena card-level floor without altering your real levels.",
+                key=f"seasonal_level_boost_{seasonal_mode}",
+            )
+            effective_min_card_level = int(selected_boost) if selected_boost is not None else None
+    else:
+        is_arena2_only = False
     effective_num_decks = (
         1
         if (game_format is GameFormat.LADDER or is_arena2_only)
@@ -1817,6 +1833,7 @@ def main() -> None:
             meta_decks,
             player,
             target_level=playstyle.target_level,
+            min_card_level=effective_min_card_level,
         )
         if expand_variants
         else meta_decks
@@ -1836,6 +1853,7 @@ def main() -> None:
         effective_num_decks,
         mode.value,
         personalization_strength,
+        effective_min_card_level,
         expand_variants,
         must_include_ids,
         effective_excluded_ids,
@@ -1867,6 +1885,7 @@ def main() -> None:
                         num_decks=effective_num_decks,
                         mode=mode,
                         personalization_strength=personalization_strength,
+                        min_card_level=effective_min_card_level,
                         must_include_cards=frozenset(must_include_ids),
                         excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
@@ -1891,11 +1910,18 @@ def main() -> None:
             f'<span class="cr-kpi-chip">🧠 Top Skill Profile '
             f"<strong>{skill_str}</strong></span>"
         )
+    boost_chip_html = (
+        f'<span class="cr-kpi-chip">⚡ Boost <strong>Min Lv '
+        f"{effective_min_card_level}</strong></span>"
+        if effective_min_card_level is not None
+        else ""
+    )
     st.markdown(
         '<div class="cr-kpi-strip">'
         f'<span class="cr-kpi-chip">👤 <strong>{safe_player}</strong></span>'
         f'<span class="cr-kpi-chip">🎯 Target '
         f"<strong>Lv {playstyle.target_level:.0f}</strong></span>"
+        f"{boost_chip_html}"
         f'<span class="cr-kpi-chip">🃏 Unlocked <strong>{len(player_levels)}</strong></span>'
         f'<span class="cr-kpi-chip">🏆 {score_metric_name} '
         f"<strong>{best_score_label}</strong></span>"

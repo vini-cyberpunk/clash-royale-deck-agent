@@ -908,3 +908,45 @@ def test_minion_giant_triggers_win_condition_floor_penalty() -> None:
     expected_floor = math.exp(-0.28 * ((5.0 - 2.0) ** 1.5))
     assert b_mg_11.level_score == pytest.approx(base_11 * expected_floor, abs=1e-9)
     assert b_mg_11.level_score < 0.25 * b_mg_16.level_score
+
+
+def test_level_capped_returns_empty_breakpoint_report() -> None:
+    deck = _base_hog_deck()
+    ps = _neutral_playstyle(target_level=16.0)
+    profile = _make_profile(norm_levels={26000021: 11, 28000011: 12}, tt_norm_level=14)
+    capped = evaluate_deck(
+        deck,
+        profile,
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.LEVEL_CAPPED,
+    )
+    assert capped.breakpoint_report is not None
+    assert capped.breakpoint_report.alerts == ()
+    assert capped.breakpoint_report.critical_count == 0
+    assert capped.breakpoint_report.total_penalty == 0.0
+
+
+def test_min_card_level_seasonal_boost_without_mutating_profile() -> None:
+    deck = _base_hog_deck()
+    ps = _neutral_playstyle(target_level=16.0)
+    # Hog Rider Lv11 (-5), The Log Lv12 (-4), rest Lv16.
+    profile = _make_profile(norm_levels={26000021: 11, 28000011: 12})
+    unboosted = evaluate_deck(deck, profile, ps, meta_percentile=0.5)
+    boosted = evaluate_deck(deck, profile, ps, meta_percentile=0.5, min_card_level=15)
+
+    # Boosted cards act as Lv15 (deficit 1.0 each), eliminating the -5 WC floor penalty.
+    assert boosted.level_deficits[26000021] == pytest.approx(1.0)
+    assert boosted.level_deficits[28000011] == pytest.approx(1.0)
+    assert boosted.level_score > unboosted.level_score
+    assert boosted.total_score > unboosted.total_score + 20.0
+    # Boosted Lv15 The Log still triggers the Lv15 vs Lv16 Princess/Dart Goblin breakpoint!
+    assert boosted.breakpoint_report is not None
+    assert any("The Log Lv15" in a.summary for a in boosted.breakpoint_report.alerts)
+    # Original profile levels remain completely untouched.
+    by_id = {c.id: c.normalized_level for c in profile.cards}
+    assert by_id[26000021] == 11
+    assert by_id[28000011] == 12
+
+    with pytest.raises(ValueError, match="min_card_level"):
+        evaluate_deck(deck, profile, ps, meta_percentile=0.5, min_card_level=0)

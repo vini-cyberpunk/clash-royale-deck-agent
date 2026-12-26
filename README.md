@@ -20,7 +20,7 @@ AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** d
 - **Zero-Propensity Mastery + 6D Skill-Transfer Personalization**: Profiles player mastery and playstyle without propensity bias and transfers learned skill across 6D deck features.
 - **Per-Rarity Upgrade & Evo/Hero ROI Guide**: Counterfactual `ΔQ` simulator ranking the highest-impact upgrades and Evo/Hero unlocks per rarity, including exact fatal breakpoints rescued.
 - **5-Second Google Sheet Feedback Loop**: Lightweight in-app feedback capture feeding directly into a Google Sheet for continuous evaluation and tuning.
-- **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**259 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
+- **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**270 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
 
 ## Architecture
 
@@ -52,11 +52,11 @@ flowchart LR
 ## Verified Benchmarks
 
 - **Dataset**: 21,287 live deduplicated competitive 1v1 matches (`19,169` equal-level, `2,118` unequal-level) via Path of Legends global seeding & 1-hop BFS.
-- **Model A (LightGBM equal-level matchup)**: `ECE = 0.0092`, `AUROC = 0.5701`, `log_loss = 0.6853`.
+- **Model A (LightGBM equal-level matchup)**: `ECE = 0.0017`, `AUROC = 0.5643`, `log_loss = 0.6866`.
 - **Anti-Bullshit `DeckValidityGate`**: `real_mean = 0.9800` (median `0.9950`, p10 `0.9698`), `broken_mean = 0.0128`, **`AUROC = 1.0000`**.
 - **20-Player Real Clan Benchmark (`scripts/benchmark_players.py`)**: `553` de-fragmented 8-card cores, **`100%`** Ladder / Seasonal / War feasibility, `p50 = 1208 ms` solve latency, `WCDef = 1.60`, and **War 4-Deck CP-SAT** `Mean Q_set = 72.65` / `MinDeck = 65.06` vs. Greedy `70.19 / 59.89` vs. Top-Meta `65.39 / 56.97`.
 - **CP-SAT Solver**: `OPTIMAL` on 1,931 expanded candidates (stratified pruning to top 300, 8 workers), guaranteeing exact disjoint rosters across `Ladder 1` / `Seasonal 2` / `War 4`.
-- **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **259 passing tests** (enforced in CI before CD promotes `main` → `production`).
+- **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **270 passing tests** (enforced in CI before CD promotes `main` → `production`).
 
 ## Quickstart
 
@@ -118,7 +118,7 @@ cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_
 .venv/bin/pytest
 ```
 
-- **CI** (`.github/workflows/ci.yml`): Runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (259 tests) on pushes and PRs to `main`.
+- **CI** (`.github/workflows/ci.yml`): Runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (270 tests) on pushes and PRs to `main`.
 - **CD** (`.github/workflows/cd.yml`): Fast-forwards `main` → `production` automatically after `CI` succeeds.
 - **Meta Refresh** (`.github/workflows/refresh_meta.yml`): Runs daily (`cron: "0 4 * * *"`) + manual `workflow_dispatch`; runs a 14-day rolling match crawl, builds the 8-card core de-fragmented corpus, retrains LightGBM artifacts behind quality gates, verifies ML/optimizer tests, and opens a review PR scoped to `artifacts/`.
 - **Stat Auto-Sync** (`.github/workflows/sync_stats.yml`): Runs daily (`cron: "0 5 * * *"`) + manual `workflow_dispatch`; syncs exact `Lv11–16` stats from Fandom MediaWiki with `±40%` guardrails & verifier, verifies `pytest tests/test_interactions.py`, and opens a PR scoped strictly to `data/card_stats_lv11.json` via `peter-evans/create-pull-request@v6`.
@@ -157,5 +157,5 @@ src/cr_agent/
   ml/                       LightGBM, ValidityGate, calibrator, DeckSynergyNet
   feedback/                 Feedback store & Google Sheet loop
   agent/                    Tool-calling AI strategist with offline fallback
-tests/                      259 offline unit, invariance, sync, & CLI tests
+tests/                      270 offline unit, invariance, sync, & CLI tests
 ```

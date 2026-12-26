@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quality-gated weekly meta corpus & LightGBM artifact refresh pipeline.
+"""Quality-gated daily meta corpus & LightGBM artifact refresh pipeline.
 
 Orchestrates:
   1. ``collect_matches`` -> deduplicated competitive matches Parquet.
@@ -330,7 +330,7 @@ def main(
         typer.Option("--artifacts-dir", help="Target directory for promoted artifacts."),
     ] = DEFAULT_ARTIFACTS_DIR,
 ) -> None:
-    """Run quality-gated weekly meta & LightGBM artifact refresh."""
+    """Run quality-gated daily meta & LightGBM artifact refresh."""
     result = refresh_artifacts(
         seed_limit=seed_limit,
         max_players=max_players,
