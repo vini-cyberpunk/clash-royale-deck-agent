@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -205,9 +206,10 @@ async def test_get_clan_members_raw() -> None:
 
 def test_benchmark_cli_help() -> None:
     runner = CliRunner()
-    result = runner.invoke(bench.app, ["--help"])
+    result = runner.invoke(bench.app, ["--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert result.exit_code == 0
-    assert "--seed-tag" in result.output
-    assert "--max-players" in result.output
-    assert "--mode" in result.output
-    assert "--expand-variants" in result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--seed-tag" in plain
+    assert "--max-players" in plain
+    assert "--mode" in plain
+    assert "--expand-variants" in plain

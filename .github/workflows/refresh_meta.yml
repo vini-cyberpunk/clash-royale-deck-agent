@@ -20,7 +20,7 @@ jobs:
           CR_API_TOKEN: ${{ secrets.CR_API_TOKEN }}
         run: |
           if [ -z "$CR_API_TOKEN" ]; then
-            echo "::notice::CR_API_TOKEN secret is not configured; skipping weekly meta refresh."
+            echo "::notice::CR_API_TOKEN secret is not configured; skipping daily meta refresh."
             echo "configured=false" >> "$GITHUB_OUTPUT"
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
@@ -61,12 +61,12 @@ jobs:
         if: steps.check_token.outputs.configured == 'true'
         id: meta_summary
         run: |
-          python - <<'PY'
+          uv run --no-sync python - <<'PY'
           import json
           from pathlib import Path
           meta = json.loads(Path("artifacts/metadata.json").read_text(encoding="utf-8"))
           lines = [
-              "Automated weekly meta corpus & LightGBM refresh (`scripts/refresh_artifacts.py`).",
+              "Automated daily meta corpus & LightGBM refresh (`scripts/refresh_artifacts.py`).",
               "",
               "| Metric | Value |",
               "| --- | --- |",
@@ -90,8 +90,8 @@ jobs:
         uses: peter-evans/create-pull-request@v6
         with:
           add-paths: artifacts/
-          commit-message: "chore(ml): refresh weekly meta corpus and LightGBM artifacts"
-          title: "chore(ml): weekly meta & ML artifact refresh"
+          commit-message: "chore(ml): refresh daily meta corpus and LightGBM artifacts"
+          title: "chore(ml): daily meta & ML artifact refresh"
           branch: chore/refresh-meta-artifacts
           base: main
           delete-branch: true
