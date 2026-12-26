@@ -55,6 +55,7 @@ from cr_agent.domain.synergy import (
     PROTECTED_CORE_PAIRS,
     SynergyReport,
     analyze_deck_synergy,
+    compute_tower_troop_synergy,
     four_card_cycle_cost,
     get_locked_card_ids,
 )
@@ -96,6 +97,7 @@ __all__ = [
     "analyze_deck_synergy",
     "classify_deck_archetype",
     "classify_match_pool",
+    "compute_tower_troop_synergy",
     "compute_upgrade_cost",
     "deck_average_elixir",
     "four_card_cycle_cost",

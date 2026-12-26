@@ -20,7 +20,11 @@ from cr_agent.domain.interactions import (
     BreakpointReport,
     analyze_deck_breakpoints,
 )
-from cr_agent.domain.synergy import SynergyReport, analyze_deck_synergy
+from cr_agent.domain.synergy import (
+    SynergyReport,
+    analyze_deck_synergy,
+    compute_tower_troop_synergy,
+)
 from cr_agent.models.clash import CardRarity, PlayerCard, PlayerProfile, TowerTroop
 from cr_agent.profiler.playstyle import (
     MIN_STD_ELIXIR,
@@ -402,13 +406,13 @@ def check_deck_feasibility(
     elif len(set(deck.card_ids)) != 8:
         reasons.append("Deck contains duplicate card IDs")
 
-    tower_troop = supports_by_id.get(deck.tower_troop_id)
-    if tower_troop is None:
-        reasons.append(f"Tower troop {deck.tower_troop_id} is not unlocked")
-    elif tower_troop.normalized_level is None:
-        reasons.append(
-            f"Tower troop {deck.tower_troop_id} is missing rarity for level normalization"
-        )
+    usable_tower_troops = [
+        troop for troop in supports_by_id.values() if troop.normalized_level is not None
+    ]
+    if not supports_by_id:
+        reasons.append("No tower troop is unlocked")
+    elif not usable_tower_troops:
+        reasons.append("No unlocked tower troop has rarity for level normalization")
 
     champion_count = 0
     for card_id in deck.card_ids:
@@ -572,18 +576,38 @@ def evaluate_deck(
         total_sensitivity += sensitivity
         weighted_deficit_sum += sensitivity * (delta**1.5)
 
-    tower_troop = supports_by_id[deck.tower_troop_id]
-    tt_norm_level = tower_troop.normalized_level
-    if tt_norm_level is None:
-        raise ValueError(f"Tower troop {deck.tower_troop_id} missing normalized level")
+    # Select the player's best legal owned Tower Troop using readiness * synergy + meta bonus.
+    best_tt_id = deck.tower_troop_id
+    best_tt_level = 0
+    best_tt_fit = -1.0
+    best_tt_key: tuple[float, int, int, int] = (-1.0, -1, -1, 0)
+    for tt_id, tt_obj in supports_by_id.items():
+        tt_norm = tt_obj.normalized_level
+        if tt_norm is None:
+            continue
+        if mode is ScoringMode.LEVEL_CAPPED:
+            tt_readiness = 1.0
+        else:
+            tt_delta = max(0.0, playstyle.target_level - float(tt_norm))
+            tt_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
+        tt_synergy = compute_tower_troop_synergy(tt_id, deck.card_ids, archetype)
+        meta_bonus = 0.05 if tt_id == deck.tower_troop_id else 0.0
+        tt_fit = min(1.0, tt_readiness * tt_synergy + meta_bonus)
+        candidate_key = (tt_fit, 1 if tt_id == deck.tower_troop_id else 0, tt_norm, -tt_id)
+        if candidate_key > best_tt_key:
+            best_tt_key = candidate_key
+            best_tt_fit = tt_fit
+            best_tt_id = tt_id
+            best_tt_level = tt_norm
+
+    if best_tt_fit < 0.0:
+        raise ValueError(f"Deck {deck.deck_id!r} has no unlocked Tower Troop with normalized level")
 
     weighted_deficit = weighted_deficit_sum / total_sensitivity if total_sensitivity > 0.0 else 0.0
     level_score = math.exp(-level_decay_lambda * weighted_deficit)
-    breakpoint_levels = dict(player_card_levels)
-    breakpoint_levels[deck.tower_troop_id] = tt_norm_level
     breakpoint_report = analyze_deck_breakpoints(
-        (*deck.card_ids, deck.tower_troop_id),
-        breakpoint_levels,
+        (*deck.card_ids, best_tt_id),
+        {**player_card_levels, best_tt_id: best_tt_level},
         playstyle.target_level,
     )
     if (
@@ -652,9 +676,7 @@ def evaluate_deck(
             ),
         )
 
-    tt_delta = max(0.0, playstyle.target_level - float(tt_norm_level))
-    tower_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
-    evo_tower_score = 0.70 * evo_match_ratio + 0.30 * tower_readiness
+    evo_tower_score = 0.70 * evo_match_ratio + 0.30 * best_tt_fit
 
     # A(d, P): Classic battlelog affinity when personalization_strength == 0.0,
     # or zero-propensity skill transfer + debiased mastery when opted in.
@@ -698,7 +720,7 @@ def evaluate_deck(
         name=deck.name,
         archetype=archetype,
         card_ids=deck.card_ids,
-        tower_troop_id=deck.tower_troop_id,
+        tower_troop_id=best_tt_id,
         avg_elixir=round(avg_elixir, 2),
         meta_score=meta_score,
         level_score=level_score,

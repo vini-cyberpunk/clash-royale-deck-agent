@@ -7,7 +7,12 @@ from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from cr_agent.domain.cards import CardRole, DeckArchetype, get_card_metadata
+from cr_agent.domain.cards import (
+    CardRole,
+    DeckArchetype,
+    deck_average_elixir,
+    get_card_metadata,
+)
 
 ESSENTIAL_DECK_CHECKS: Final[tuple[str, ...]] = (
     "win_condition",
@@ -45,6 +50,11 @@ PROTECTED_CORE_PAIRS: Final[tuple[tuple[int, int], ...]] = (
 _TORNADO_ID: Final[int] = 28000012
 _GRAVEYARD_ID: Final[int] = 28000010
 _LAVA_HOUND_ID: Final[int] = 26000029
+
+_TOWER_PRINCESS_ID: Final[int] = 159000000
+_CANNONEER_ID: Final[int] = 159000001
+_DAGGER_DUCHESS_ID: Final[int] = 159000002
+_ROYAL_CHEF_ID: Final[int] = 159000004
 
 _BAIT_CARDS: Final[frozenset[int]] = frozenset({
     26000012,  # Skeleton Army
@@ -188,6 +198,62 @@ def four_card_cycle_cost(card_ids: Sequence[int]) -> float:
     return sum(cheapest)
 
 
+def compute_tower_troop_synergy(
+    tower_troop_id: int,
+    card_ids: Sequence[int],
+    archetype: DeckArchetype,
+) -> float:
+    """Return a ``[0.70, 1.00]`` fit score between a Tower Troop and a deck."""
+    metas = [get_card_metadata(int(cid)) for cid in card_ids]
+    avg_elixir = deck_average_elixir(card_ids)
+
+    if tower_troop_id == _TOWER_PRINCESS_ID:
+        if archetype in (
+            DeckArchetype.CYCLE,
+            DeckArchetype.BAIT,
+            DeckArchetype.CONTROL,
+            DeckArchetype.SIEGE,
+            DeckArchetype.GRAVEYARD,
+        ):
+            return 1.00
+        return 0.95
+
+    if tower_troop_id == _CANNONEER_ID:
+        swarm_clear_count = sum(
+            1
+            for m in metas
+            if CardRole.SPLASH in m.roles or CardRole.SMALL_SPELL in m.roles
+        )
+        return 1.00 if swarm_clear_count >= 2 else 0.75
+
+    if tower_troop_id == _DAGGER_DUCHESS_ID:
+        has_building_or_tk = any(
+            CardRole.BUILDING in m.roles or CardRole.TANK_KILLER in m.roles
+            for m in metas
+        )
+        is_fast_or_pressure = archetype in (
+            DeckArchetype.CYCLE,
+            DeckArchetype.BAIT,
+            DeckArchetype.BRIDGE_SPAM,
+            DeckArchetype.SIEGE,
+        ) or avg_elixir <= 3.3
+        if is_fast_or_pressure or has_building_or_tk:
+            return 0.98
+        return 0.78
+
+    if tower_troop_id == _ROYAL_CHEF_ID:
+        if (
+            archetype in (DeckArchetype.BEATDOWN, DeckArchetype.BRIDGE_SPAM)
+            or avg_elixir >= 3.6
+        ):
+            return 1.00
+        if archetype in (DeckArchetype.CYCLE, DeckArchetype.BAIT):
+            return 0.75
+        return 0.88
+
+    return 0.90
+
+
 def analyze_deck_synergy(
     card_ids: Sequence[int],
     archetype: DeckArchetype,
@@ -281,6 +347,7 @@ __all__ = [
     "PROTECTED_CORE_PAIRS",
     "SynergyReport",
     "analyze_deck_synergy",
+    "compute_tower_troop_synergy",
     "four_card_cycle_cost",
     "get_locked_card_ids",
 ]

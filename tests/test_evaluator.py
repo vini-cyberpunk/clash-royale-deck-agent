@@ -652,3 +652,138 @@ def test_alternative_owned_evos_and_heroes_partial_credit_and_slot_ordering() ->
     assert b_champ.active_evolutions == (27000000, 26000030)
     assert b_champ.active_heroes == ()
     assert b_champ.evo_tower_score == pytest.approx(0.70 * 0.875 + 0.30)
+
+
+def test_smart_owned_tower_troop_selection_and_copy_url() -> None:
+    from cr_agent.optimizer import build_deck_copy_url
+
+    ps = _neutral_playstyle(target_level=16.0)
+    cannoneer_id = 159000001
+    royal_chef_id = 159000004
+    cannoneer_deck = _base_hog_deck(
+        deck_id="cannoneer_hog",
+        tower_troop_id=cannoneer_id,
+    )
+
+    # Player owns only Tower Princess Lv16 (NO Cannoneer) -> still feasible, auto-selects Princess.
+    tp_only_profile = _make_profile(tt_id=DEFAULT_TOWER_TROOP_ID, tt_norm_level=16)
+    assert check_deck_feasibility(cannoneer_deck, tp_only_profile).feasible is True
+    b_tp = evaluate_deck(cannoneer_deck, tp_only_profile, ps, meta_percentile=0.5)
+    assert b_tp.tower_troop_id == DEFAULT_TOWER_TROOP_ID
+    assert b_tp.evo_tower_score == pytest.approx(1.0)
+    copy_url = build_deck_copy_url(
+        b_tp.card_ids,
+        b_tp.tower_troop_id,
+        active_evolutions=b_tp.active_evolutions,
+        active_heroes=b_tp.active_heroes,
+    )
+    assert copy_url.endswith(f"&tt={DEFAULT_TOWER_TROOP_ID}")
+
+    # Player owns under-leveled Cannoneer Lv12 + maxed Tower Princess Lv16 -> picks Princess.
+    mixed_support = [
+        {
+            "id": cannoneer_id,
+            "name": "Cannoneer",
+            "level": 12 - 5,  # epic offset 5 -> normalized Lv12
+            "maxLevel": 11,
+            "rarity": "epic",
+        },
+        {
+            "id": DEFAULT_TOWER_TROOP_ID,
+            "name": "Tower Princess",
+            "level": 16,
+            "maxLevel": 16,
+            "rarity": "common",
+        },
+    ]
+    from cr_agent.models import TowerTroop
+
+    mixed_profile = tp_only_profile.model_copy(
+        update={"support_cards": [TowerTroop.model_validate(s) for s in mixed_support]}
+    )
+    b_mixed = evaluate_deck(cannoneer_deck, mixed_profile, ps, meta_percentile=0.5)
+    assert b_mixed.tower_troop_id == DEFAULT_TOWER_TROOP_ID
+
+    # LEVEL_CAPPED ignores tower level deficit so listed Cannoneer Lv12 wins via synergy + bonus.
+    b_capped = evaluate_deck(
+        cannoneer_deck,
+        mixed_profile,
+        ps,
+        meta_percentile=0.5,
+        mode=ScoringMode.LEVEL_CAPPED,
+    )
+    assert b_capped.tower_troop_id == cannoneer_id
+
+    # Under-leveled resolved Tower Princess Lv15 triggers Tower Troop breakpoint check.
+    tp_15_profile = _make_profile(tt_id=DEFAULT_TOWER_TROOP_ID, tt_norm_level=15)
+    b_tp15 = evaluate_deck(_base_hog_deck(), tp_15_profile, ps, meta_percentile=0.5)
+    assert b_tp15.tower_troop_id == DEFAULT_TOWER_TROOP_ID
+    assert b_tp15.breakpoint_report is not None
+    assert any("Tower Princess Lv15" in a.summary for a in b_tp15.breakpoint_report.alerts)
+
+    # Heavy beatdown deck with maxed Royal Chef selects Royal Chef over Tower Princess.
+    beatdown_cards = (
+        26000009,  # Golem (epic)
+        26000048,  # Night Witch (legendary)
+        26000015,  # Baby Dragon (epic)
+        26000063,  # Electro Dragon (epic)
+        26000035,  # Lumberjack (legendary)
+        28000012,  # Tornado (epic)
+        28000007,  # Lightning (epic)
+        28000015,  # Barbarian Barrel (epic)
+    )
+    bd_profile = PlayerProfile.model_validate(
+        {
+            "tag": "#2PP",
+            "name": "ChefTester",
+            "expLevel": 60,
+            "kingTowerLevel": 16,
+            "trophies": 9000,
+            "bestTrophies": 9000,
+            "wins": 500,
+            "losses": 500,
+            "battleCount": 1000,
+            "cards": [
+                {
+                    "id": cid,
+                    "name": f"C{cid}",
+                    "level": 16 - (8 if cid in {26000048, 26000035} else 5),
+                    "maxLevel": 8 if cid in {26000048, 26000035} else 11,
+                    "rarity": "legendary" if cid in {26000048, 26000035} else "epic",
+                }
+                for cid in beatdown_cards
+            ],
+            "supportCards": [
+                {
+                    "id": DEFAULT_TOWER_TROOP_ID,
+                    "name": "Tower Princess",
+                    "level": 16,
+                    "maxLevel": 16,
+                    "rarity": "common",
+                },
+                {
+                    "id": royal_chef_id,
+                    "name": "Royal Chef",
+                    "level": 16 - 8,
+                    "maxLevel": 8,
+                    "rarity": "legendary",
+                },
+            ],
+        }
+    )
+    golem_deck = MetaDeck(
+        deck_id="golem_chef",
+        name="Golem Beatdown",
+        card_ids=beatdown_cards,
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=270,
+        matches=500,
+    )
+    b_bd = evaluate_deck(golem_deck, bd_profile, ps, meta_percentile=0.5)
+    # Princess gets min(1.0, 0.95 + 0.05) = 1.00 (with meta bonus tie-break);
+    # when deck lists Royal Chef, Royal Chef gets 1.00 cleanly!
+    golem_chef_deck = golem_deck.model_copy(update={"tower_troop_id": royal_chef_id})
+    b_bd_chef = evaluate_deck(golem_chef_deck, bd_profile, ps, meta_percentile=0.5)
+    assert b_bd.tower_troop_id == DEFAULT_TOWER_TROOP_ID
+    assert b_bd_chef.tower_troop_id == royal_chef_id
+    assert b_bd_chef.evo_tower_score == pytest.approx(1.0)

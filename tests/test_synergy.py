@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from cr_agent.domain import ESSENTIAL_DECK_CHECKS, DeckArchetype, analyze_deck_synergy
+from cr_agent.domain import (
+    ESSENTIAL_DECK_CHECKS,
+    DeckArchetype,
+    analyze_deck_synergy,
+    compute_tower_troop_synergy,
+)
 from cr_agent.models import PlayerProfile
 from cr_agent.profiler import PlayerPlaystyle
 from cr_agent.scoring import DEFAULT_TOWER_TROOP_ID, MetaDeck, ScoringMode, evaluate_deck
@@ -196,3 +201,73 @@ def test_evaluator_blending_and_anti_bullshit_zero_gate() -> None:
         synergy_scorer=_MlScorer(0.01),
     )
     assert b_zero.synergy_score == pytest.approx(0.01)
+
+
+def test_compute_tower_troop_synergy_archetype_profiles() -> None:
+    tower_princess = 159000000
+    cannoneer = 159000001
+    dagger_duchess = 159000002
+    royal_chef = 159000004
+
+    heavy_beatdown = (
+        26000009,  # Golem (8)
+        26000048,  # Night Witch (4)
+        26000015,  # Baby Dragon (4, Splash)
+        26000063,  # Electro Dragon (5, Splash)
+        26000035,  # Lumberjack (4, TK)
+        28000012,  # Tornado (3, Small Spell)
+        28000007,  # Lightning (6)
+        28000015,  # Barbarian Barrel (2, Small Spell)
+    )
+    low_splash_slow = (
+        26000003,  # Giant (5)
+        26000014,  # Musketeer (4)
+        26000001,  # Archers (3)
+        26000000,  # Knight (3)
+        26000046,  # Bandit (3)
+        26000057,  # Flying Machine (4)
+        26000039,  # Mega Minion (3)
+        28000007,  # Lightning (6)
+    )
+    fragile_cycle = (
+        26000021,  # Hog Rider
+        26000014,  # Musketeer
+        27000000,  # Cannon
+        26000038,  # Ice Golem
+        26000030,  # Ice Spirit
+        26000010,  # Skeletons
+        28000000,  # Fireball
+        28000011,  # The Log
+    )
+
+    # Tower Princess universal baseline.
+    assert compute_tower_troop_synergy(tower_princess, fragile_cycle, DeckArchetype.CYCLE) == 1.00
+    assert (
+        compute_tower_troop_synergy(tower_princess, heavy_beatdown, DeckArchetype.BEATDOWN)
+        == 0.95
+    )
+
+    # Cannoneer prefers >= 2 splash / small-spell cards.
+    c_high = compute_tower_troop_synergy(cannoneer, heavy_beatdown, DeckArchetype.BEATDOWN)
+    c_low = compute_tower_troop_synergy(cannoneer, low_splash_slow, DeckArchetype.HYBRID)
+    assert c_high == 1.00
+    assert c_low == 0.75
+    assert c_high > c_low
+
+    # Dagger Duchess prefers fast/pressure decks or decks with a building/tank killer.
+    d_fast = compute_tower_troop_synergy(dagger_duchess, fragile_cycle, DeckArchetype.CYCLE)
+    d_slow_no_def = compute_tower_troop_synergy(
+        dagger_duchess, low_splash_slow, DeckArchetype.HYBRID
+    )
+    assert d_fast == 0.98
+    assert d_slow_no_def == 0.78
+    assert d_fast > d_slow_no_def
+
+    # Royal Chef peaks on heavy beatdown/bridge spam and drops on fragile cycle/bait decks.
+    r_heavy = compute_tower_troop_synergy(royal_chef, heavy_beatdown, DeckArchetype.BEATDOWN)
+    r_cycle = compute_tower_troop_synergy(royal_chef, fragile_cycle, DeckArchetype.CYCLE)
+    r_bait = compute_tower_troop_synergy(royal_chef, fragile_cycle, DeckArchetype.BAIT)
+    assert r_heavy == 1.00
+    assert r_cycle == 0.75
+    assert r_bait == 0.75
+    assert r_heavy > r_cycle
