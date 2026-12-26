@@ -610,6 +610,121 @@ def _verify_stat_progression(
             )
 
 
+def _parse_int_level_map(raw: Any) -> dict[int, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {int(k): int(v) for k, v in raw.items()}
+
+
+def _verify_single_entry(
+    errors: list[str],
+    *,
+    section: str,
+    card_id: int,
+    entry: Mapping[str, Any],
+    max_drift_ratio: float = MAX_DRIFT_RATIO,
+) -> None:
+    card_name = str(entry["name"])
+    if section == "spell":
+        _verify_stat_progression(
+            errors,
+            section="spell",
+            card_id=card_id,
+            card_name=card_name,
+            field="damage_by_level",
+            base_lv11=int(entry["damage_per_wave"]),
+            exact_by_level=_parse_int_level_map(entry.get("damage_by_level")),
+            max_drift_ratio=max_drift_ratio,
+        )
+    elif section == "tower_troop":
+        _verify_stat_progression(
+            errors,
+            section="tower_troop",
+            card_id=card_id,
+            card_name=card_name,
+            field="damage_by_level",
+            base_lv11=int(entry["damage"]),
+            exact_by_level=_parse_int_level_map(entry.get("damage_by_level")),
+            max_drift_ratio=max_drift_ratio,
+        )
+    elif section == "troop":
+        _verify_stat_progression(
+            errors,
+            section="troop",
+            card_id=card_id,
+            card_name=card_name,
+            field="hp_by_level",
+            base_lv11=int(entry["hp"]),
+            exact_by_level=_parse_int_level_map(entry.get("hp_by_level")),
+            max_drift_ratio=max_drift_ratio,
+        )
+        shield_hp = int(entry.get("shield_hp", 0))
+        if shield_hp > 0:
+            _verify_stat_progression(
+                errors,
+                section="troop",
+                card_id=card_id,
+                card_name=card_name,
+                field="shield_by_level",
+                base_lv11=shield_hp,
+                exact_by_level=_parse_int_level_map(entry.get("shield_by_level")),
+                max_drift_ratio=max_drift_ratio,
+            )
+        attack_damage = int(entry.get("attack_damage", 0))
+        if attack_damage > 0:
+            _verify_stat_progression(
+                errors,
+                section="troop",
+                card_id=card_id,
+                card_name=card_name,
+                field="attack_by_level",
+                base_lv11=attack_damage,
+                exact_by_level=_parse_int_level_map(entry.get("attack_by_level")),
+                max_drift_ratio=max_drift_ratio,
+            )
+        nova_damage = int(entry.get("area_or_nova_damage", 0))
+        if nova_damage > 0:
+            _verify_stat_progression(
+                errors,
+                section="troop",
+                card_id=card_id,
+                card_name=card_name,
+                field="nova_by_level",
+                base_lv11=nova_damage,
+                exact_by_level=_parse_int_level_map(entry.get("nova_by_level")),
+                max_drift_ratio=max_drift_ratio,
+            )
+
+
+def _rollback_if_invalid(
+    *,
+    section_map: dict[str, Any],
+    section: str,
+    card_id: str,
+    card_name: str,
+    prior_entry: dict[str, Any],
+    changes: list[StatChange],
+    changes_start: int,
+) -> None:
+    entry_errors: list[str] = []
+    _verify_single_entry(
+        entry_errors,
+        section=section,
+        card_id=int(card_id),
+        entry=section_map[card_id],
+    )
+    if entry_errors:
+        logger.warning(
+            "SKIPPED %s %s (%s): %s; keeping prior valid entry",
+            section,
+            card_name,
+            card_id,
+            "; ".join(entry_errors),
+        )
+        section_map[card_id] = prior_entry
+        del changes[changes_start:]
+
+
 def verify_stats_table(
     table: CardStatsTable,
     *,
@@ -618,71 +733,29 @@ def verify_stats_table(
     """Validate monotonicity and ±3% scaling alignment for exact ``Lv11..16`` stats."""
     errors: list[str] = []
     for card_id, spell in table.spells.items():
-        _verify_stat_progression(
+        _verify_single_entry(
             errors,
             section="spell",
             card_id=card_id,
-            card_name=spell.name,
-            field="damage_by_level",
-            base_lv11=spell.damage_per_wave,
-            exact_by_level=spell.damage_by_level,
+            entry=spell.model_dump(),
             max_drift_ratio=max_drift_ratio,
         )
     for card_id, tower in table.tower_troops.items():
-        _verify_stat_progression(
+        _verify_single_entry(
             errors,
             section="tower_troop",
             card_id=card_id,
-            card_name=tower.name,
-            field="damage_by_level",
-            base_lv11=tower.damage,
-            exact_by_level=tower.damage_by_level,
+            entry=tower.model_dump(),
             max_drift_ratio=max_drift_ratio,
         )
     for card_id, troop in table.troops.items():
-        _verify_stat_progression(
+        _verify_single_entry(
             errors,
             section="troop",
             card_id=card_id,
-            card_name=troop.name,
-            field="hp_by_level",
-            base_lv11=troop.hp,
-            exact_by_level=troop.hp_by_level,
+            entry=troop.model_dump(),
             max_drift_ratio=max_drift_ratio,
         )
-        if troop.shield_hp > 0:
-            _verify_stat_progression(
-                errors,
-                section="troop",
-                card_id=card_id,
-                card_name=troop.name,
-                field="shield_by_level",
-                base_lv11=troop.shield_hp,
-                exact_by_level=troop.shield_by_level,
-                max_drift_ratio=max_drift_ratio,
-            )
-        if troop.attack_damage > 0:
-            _verify_stat_progression(
-                errors,
-                section="troop",
-                card_id=card_id,
-                card_name=troop.name,
-                field="attack_by_level",
-                base_lv11=troop.attack_damage,
-                exact_by_level=troop.attack_by_level,
-                max_drift_ratio=max_drift_ratio,
-            )
-        if troop.area_or_nova_damage > 0:
-            _verify_stat_progression(
-                errors,
-                section="troop",
-                card_id=card_id,
-                card_name=troop.name,
-                field="nova_by_level",
-                base_lv11=troop.area_or_nova_damage,
-                exact_by_level=troop.nova_by_level,
-                max_drift_ratio=max_drift_ratio,
-            )
     return errors
 
 
@@ -693,15 +766,23 @@ def sync_stats_payload(
     max_ratio: float = MAX_CHANGE_RATIO,
     today: str | None = None,
 ) -> tuple[dict[str, Any], list[StatChange]]:
-    """Apply parsed HTML table updates to a stats JSON dict with anti-vandalism checks."""
+    """Apply parsed HTML table updates to a stats JSON dict with anti-vandalism checks.
+
+    Any individual card whose updated entry fails ``Lv11..16`` monotonicity or ±3%
+    scaling verification is logged and reverted to its prior valid entry so a single
+    wiki typo never aborts syncing other cards.
+    """
     updated: dict[str, Any] = json.loads(json.dumps(payload))
     changes: list[StatChange] = []
 
-    for card_id, entry in updated.get("spells", {}).items():
+    spells_map: dict[str, Any] = updated.get("spells", {})
+    for card_id, entry in list(spells_map.items()):
         name = str(entry["name"])
         html = html_by_title.get(_wiki_title(name))
         if html is None:
             continue
+        prior_entry: dict[str, Any] = json.loads(json.dumps(entry))
+        changes_start = len(changes)
         dmg_levels = parse_spell_damage_by_level_from_html(html)
         _apply_validated_update(
             changes=changes,
@@ -724,12 +805,24 @@ def sync_stats_payload(
             candidates=dmg_levels,
             max_ratio=max_ratio,
         )
+        _rollback_if_invalid(
+            section_map=spells_map,
+            section="spell",
+            card_id=str(card_id),
+            card_name=name,
+            prior_entry=prior_entry,
+            changes=changes,
+            changes_start=changes_start,
+        )
 
-    for card_id, entry in updated.get("tower_troops", {}).items():
+    towers_map: dict[str, Any] = updated.get("tower_troops", {})
+    for card_id, entry in list(towers_map.items()):
         name = str(entry["name"])
         html = html_by_title.get(_wiki_title(name))
         if html is None:
             continue
+        prior_entry = json.loads(json.dumps(entry))
+        changes_start = len(changes)
         dmg_levels = parse_tower_damage_by_level_from_html(html)
         _apply_validated_update(
             changes=changes,
@@ -752,12 +845,24 @@ def sync_stats_payload(
             candidates=dmg_levels,
             max_ratio=max_ratio,
         )
+        _rollback_if_invalid(
+            section_map=towers_map,
+            section="tower_troop",
+            card_id=str(card_id),
+            card_name=name,
+            prior_entry=prior_entry,
+            changes=changes,
+            changes_start=changes_start,
+        )
 
-    for card_id, entry in updated.get("troops", {}).items():
+    troops_map: dict[str, Any] = updated.get("troops", {})
+    for card_id, entry in list(troops_map.items()):
         name = str(entry["name"])
         html = html_by_title.get(_wiki_title(name))
         if html is None:
             continue
+        prior_entry = json.loads(json.dumps(entry))
+        changes_start = len(changes)
         expects_shield = int(entry.get("shield_hp", 0)) > 0
         hp_levels = parse_troop_hp_by_level_from_html(html)
         _apply_validated_update(
@@ -851,6 +956,15 @@ def sync_stats_payload(
                     candidates=nova_levels,
                     max_ratio=max_ratio,
                 )
+        _rollback_if_invalid(
+            section_map=troops_map,
+            section="troop",
+            card_id=str(card_id),
+            card_name=name,
+            prior_entry=prior_entry,
+            changes=changes,
+            changes_start=changes_start,
+        )
 
     if changes:
         stamp = today or datetime.now(UTC).strftime("%Y-%m-%d")

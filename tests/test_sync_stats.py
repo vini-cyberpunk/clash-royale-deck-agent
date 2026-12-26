@@ -465,11 +465,15 @@ def test_multi_level_parser_and_verify_stats_table(tmp_path: Path) -> None:
 
 
 @respx.mock
-def test_sync_card_stats_refuses_to_write_unverified_table(tmp_path: Path) -> None:
+def test_sync_skips_single_failing_card_and_updates_valid_cards(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     stats_file = tmp_path / "card_stats_lv11.json"
     original = _make_sample_stats(stats_file)
 
-    # Lv12=757, Lv13=700 (non-monotonic drop inside ±40% guardrail) -> verifier blocks write!
+    # Fireball has a non-monotonic wiki row (Lv12=757, Lv13=700) inside ±40% guardrail;
+    # Musketeer has a valid update (720 -> 721) and MUST still be synced!
     _mock_parse_route({
         "Fireball": _html_table(
             ["Level", "Area Damage", "Crown Tower Damage"],
@@ -480,7 +484,41 @@ def test_sync_card_stats_refuses_to_write_unverified_table(tmp_path: Path) -> No
                 ["14", "915", "212"],
             ],
         ),
+        "Musketeer": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+            [
+                ["11", "721", "217", "217"],
+                ["12", "793", "238", "238"],
+            ],
+        ),
     })
+
+    with caplog.at_level("WARNING", logger="sync_card_stats"):
+        changes = sync.sync_card_stats(stats_file, dry_run=False)
+
+    updated = json.loads(stats_file.read_text(encoding="utf-8"))
+    assert updated["spells"]["28000000"] == original["spells"]["28000000"]
+    assert updated["troops"]["26000014"]["hp"] == 721
+    assert len(changes) == 1
+    assert changes[0].card_name == "Musketeer"
+    assert any("SKIPPED" in rec.message and "Fireball" in rec.message for rec in caplog.records)
+
+
+@respx.mock
+def test_sync_card_stats_refuses_to_write_unverified_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stats_file = tmp_path / "card_stats_lv11.json"
+    original = _make_sample_stats(stats_file)
+
+    _mock_parse_route({
+        "Musketeer": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage Per Second"],
+            [["11", "721", "217", "217"]],
+        ),
+    })
+    monkeypatch.setattr(sync, "verify_stats_table", lambda _table: ["synthetic global error"])
 
     with pytest.raises(ValueError, match="verification failed"):
         sync.sync_card_stats(stats_file, dry_run=False)
