@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from cr_agent.domain.cards import get_card_metadata, get_safe_substitutes
+from cr_agent.domain.synergy import analyze_deck_synergy, get_locked_card_ids
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.profiler.playstyle import compute_target_level
 from cr_agent.scoring.evaluator import MetaDeck, check_deck_feasibility
@@ -33,6 +34,15 @@ def generate_safe_one_card_variants(
         card.id: card for card in profile.cards if card.normalized_level is not None
     }
     deck_card_set = set(deck.card_ids)
+    locked_ids = get_locked_card_ids(deck.card_ids)
+    parent_archetype = deck.resolved_archetype
+    parent_anti_synergies = set(
+        analyze_deck_synergy(
+            deck.card_ids,
+            parent_archetype,
+            is_substituted=deck.is_substituted,
+        ).anti_synergies
+    )
 
     candidates: list[tuple[float, int, int, MetaDeck]] = []
     for slot_idx, old_id in enumerate(deck.card_ids):
@@ -40,6 +50,10 @@ def generate_safe_one_card_variants(
         old_level = float(owned_old.normalized_level) if (
             owned_old is not None and owned_old.normalized_level is not None
         ) else None
+
+        # Never break a protected core pair or sole win condition if the player owns it.
+        if old_id in locked_ids and owned_old is not None:
+            continue
 
         if old_level is not None and (target - old_level) < max_deficit:
             continue
@@ -76,6 +90,16 @@ def generate_safe_one_card_variants(
             if not check_deck_feasibility(
                 variant, profile, elixir_overrides=elixir_overrides
             ).feasible:
+                continue
+
+            variant_anti_synergies = set(
+                analyze_deck_synergy(
+                    variant.card_ids,
+                    parent_archetype,
+                    is_substituted=True,
+                ).anti_synergies
+            )
+            if variant_anti_synergies - parent_anti_synergies:
                 continue
 
             level_gain = new_level if old_level is None else (new_level - old_level)

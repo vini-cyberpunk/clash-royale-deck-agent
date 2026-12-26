@@ -4,28 +4,89 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
+from cr_agent.domain import PROTECTED_CORE_PAIRS, DeckArchetype, get_locked_card_ids
 from cr_agent.models import PlayerProfile
 from cr_agent.optimizer import expand_corpus_with_safe_variants, generate_safe_one_card_variants
 from cr_agent.scoring import DEFAULT_TOWER_TROOP_ID, MetaDeck, check_deck_feasibility
+
+# Canonical Clash Royale card IDs for readability in regression tests.
+KNIGHT = 26000000
+ARCHERS = 26000001
+PEKKA = 26000004
+MINIONS = 26000005
+BALLOON = 26000006
+SKELETONS = 26000010
+MUSKETEER = 26000014
+BABY_DRAGON = 26000015
+HOG_RIDER = 26000021
+ICE_WIZARD = 26000023
+ICE_SPIRIT = 26000030
+FIRE_SPIRIT = 26000031
+BATTLE_RAM = 26000036
+ICE_GOLEM = 26000038
+DART_GOBLIN = 26000040
+ELECTRO_WIZARD = 26000042
+BANDIT = 26000046
+ROYAL_GHOST = 26000050
+ELECTRO_SPIRIT = 26000084
+FIRECRACKER = 26000064
+
+CANNON = 27000000
+TESLA = 27000006
+X_BOW = 27000008
+TOMBSTONE = 27000009
+FURNACE = 27000010
+
+FIREBALL = 28000000
+ARROWS = 28000001
+ZAP = 28000008
+POISON = 28000009
+GRAVEYARD = 28000010
+THE_LOG = 28000011
+TORNADO = 28000012
+EARTHQUAKE = 28000014
+BARB_BARREL = 28000015
 
 
 def _make_profile(card_levels: dict[int, int]) -> PlayerProfile:
     # Map norm level -> API level assuming all test cards have known rarities.
     rarity_info: dict[int, tuple[str, int, int]] = {
-        26000021: ("rare", 14, 2),  # Hog Rider
-        26000014: ("rare", 14, 2),  # Musketeer
-        26000001: ("common", 16, 0),  # Archers (air defense substitute for Musketeer)
-        26000040: ("rare", 14, 2),  # Dart Goblin
-        27000000: ("common", 16, 0),  # Cannon
-        27000006: ("common", 16, 0),  # Tesla
-        26000038: ("rare", 14, 2),  # Ice Golem
-        26000030: ("common", 16, 0),  # Ice Spirit
-        26000084: ("common", 16, 0),  # Electro Spirit
-        26000010: ("common", 16, 0),  # Skeletons
-        28000000: ("rare", 14, 2),  # Fireball
-        28000009: ("epic", 11, 5),  # Poison
-        28000011: ("legendary", 8, 8),  # The Log
-        28000015: ("epic", 11, 5),  # Barbarian Barrel
+        KNIGHT: ("common", 16, 0),
+        ARCHERS: ("common", 16, 0),
+        PEKKA: ("epic", 11, 5),
+        MINIONS: ("common", 16, 0),
+        BALLOON: ("epic", 11, 5),
+        SKELETONS: ("common", 16, 0),
+        MUSKETEER: ("rare", 14, 2),
+        BABY_DRAGON: ("epic", 11, 5),
+        HOG_RIDER: ("rare", 14, 2),
+        ICE_WIZARD: ("legendary", 8, 8),
+        ICE_SPIRIT: ("common", 16, 0),
+        FIRE_SPIRIT: ("common", 16, 0),
+        BATTLE_RAM: ("rare", 14, 2),
+        ICE_GOLEM: ("rare", 14, 2),
+        DART_GOBLIN: ("rare", 14, 2),
+        ELECTRO_WIZARD: ("legendary", 8, 8),
+        BANDIT: ("legendary", 8, 8),
+        ROYAL_GHOST: ("legendary", 8, 8),
+        ELECTRO_SPIRIT: ("common", 16, 0),
+        FIRECRACKER: ("common", 16, 0),
+        CANNON: ("common", 16, 0),
+        TESLA: ("common", 16, 0),
+        X_BOW: ("epic", 11, 5),
+        TOMBSTONE: ("rare", 14, 2),
+        FURNACE: ("rare", 14, 2),
+        FIREBALL: ("rare", 14, 2),
+        ARROWS: ("common", 16, 0),
+        ZAP: ("common", 16, 0),
+        POISON: ("epic", 11, 5),
+        GRAVEYARD: ("legendary", 8, 8),
+        THE_LOG: ("legendary", 8, 8),
+        TORNADO: ("epic", 11, 5),
+        EARTHQUAKE: ("rare", 14, 2),
+        BARB_BARREL: ("epic", 11, 5),
     }
     cards: list[dict[str, Any]] = []
     for cid, norm_level in card_levels.items():
@@ -105,3 +166,291 @@ def test_generate_safe_one_card_variants_respects_deficit_and_feasibility() -> N
     assert len(expanded) == 2
     assert expanded[0].deck_id == base_deck.deck_id
     assert expanded[1].deck_id == swap.deck_id
+
+
+def test_protected_core_pairs_lock_splashyard_hog_eq_and_xbow_tesla(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(PROTECTED_CORE_PAIRS) == 18
+
+    # Splashyard: under-leveled Tornado + maxed Arrows -> Tornado MUST stay locked.
+    splashyard = MetaDeck(
+        deck_id="splashyard",
+        name="Splashyard",
+        card_ids=(
+            GRAVEYARD,
+            BABY_DRAGON,
+            ICE_WIZARD,
+            KNIGHT,
+            TOMBSTONE,
+            BARB_BARREL,
+            POISON,
+            TORNADO,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    assert {GRAVEYARD, POISON, TORNADO, ICE_WIZARD} <= get_locked_card_ids(splashyard.card_ids)
+    splash_profile = _make_profile(
+        {
+            GRAVEYARD: 16,
+            BABY_DRAGON: 16,
+            ICE_WIZARD: 16,
+            KNIGHT: 16,
+            TOMBSTONE: 16,
+            BARB_BARREL: 16,
+            POISON: 16,
+            TORNADO: 12,  # under-leveled (-4), but core partner of Ice Wizard
+            ARROWS: 16,  # maxed substitute candidate
+        }
+    )
+    # Even if get_safe_substitutes offers Arrows for Tornado, core lock blocks the swap.
+    monkeypatch.setattr(
+        "cr_agent.optimizer.candidates.get_safe_substitutes",
+        lambda cid: frozenset({ARROWS}) if cid == TORNADO else frozenset(),
+    )
+    assert generate_safe_one_card_variants(splashyard, splash_profile, max_deficit=1.0) == []
+
+    # Restore real get_safe_substitutes for end-to-end checks on Hog EQ and X-Bow Tesla.
+    monkeypatch.undo()
+
+    # Hog EQ: under-leveled Earthquake + maxed Fireball -> Earthquake NEVER swapped out.
+    hog_eq = MetaDeck(
+        deck_id="hog_eq",
+        name="Hog EQ",
+        card_ids=(
+            HOG_RIDER,
+            FIRECRACKER,
+            TESLA,
+            KNIGHT,
+            ICE_SPIRIT,
+            SKELETONS,
+            THE_LOG,
+            EARTHQUAKE,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    assert {HOG_RIDER, EARTHQUAKE} <= get_locked_card_ids(hog_eq.card_ids)
+    hog_eq_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            FIRECRACKER: 16,
+            TESLA: 16,
+            KNIGHT: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            THE_LOG: 16,
+            EARTHQUAKE: 12,  # under-leveled (-4), core partner of Hog Rider
+            FIREBALL: 16,  # maxed big_spell substitute
+        }
+    )
+    assert generate_safe_one_card_variants(hog_eq, hog_eq_profile, max_deficit=1.0) == []
+
+    # X-Bow Tesla: under-leveled Tesla + maxed Cannon -> Tesla NEVER swapped out.
+    xbow_tesla = MetaDeck(
+        deck_id="xbow_tesla",
+        name="X-Bow 3.0",
+        card_ids=(
+            X_BOW,
+            TESLA,
+            ARCHERS,
+            KNIGHT,
+            ICE_SPIRIT,
+            SKELETONS,
+            THE_LOG,
+            FIREBALL,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    assert {X_BOW, TESLA} <= get_locked_card_ids(xbow_tesla.card_ids)
+    xbow_profile = _make_profile(
+        {
+            X_BOW: 16,
+            TESLA: 12,  # under-leveled (-4), core partner of X-Bow
+            ARCHERS: 16,
+            KNIGHT: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            THE_LOG: 16,
+            FIREBALL: 16,
+            CANNON: 16,  # maxed defensive_building substitute
+        }
+    )
+    assert generate_safe_one_card_variants(xbow_tesla, xbow_profile, max_deficit=1.0) == []
+
+
+def test_sole_win_condition_locked_only_when_owned(monkeypatch: pytest.MonkeyPatch) -> None:
+    hog_deck = MetaDeck(
+        deck_id="hog_sole_wc",
+        name="Hog Cycle",
+        card_ids=(
+            HOG_RIDER,
+            MUSKETEER,
+            ARCHERS,
+            CANNON,
+            ICE_SPIRIT,
+            SKELETONS,
+            FIREBALL,
+            THE_LOG,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    assert get_locked_card_ids(hog_deck.card_ids) == frozenset({HOG_RIDER})
+
+    monkeypatch.setattr(
+        "cr_agent.optimizer.candidates.get_safe_substitutes",
+        lambda cid: frozenset({BALLOON}) if cid == HOG_RIDER else frozenset(),
+    )
+
+    # Owned but under-leveled sole win condition must NOT be swapped out.
+    owned_under = _make_profile(
+        {
+            HOG_RIDER: 11,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 16,
+            THE_LOG: 16,
+            BALLOON: 16,
+        }
+    )
+    assert generate_safe_one_card_variants(hog_deck, owned_under, max_deficit=1.0) == []
+
+    # Unowned sole win condition may still be replaced so the deck remains playable.
+    unowned_wc = _make_profile(
+        {
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 16,
+            THE_LOG: 16,
+            BALLOON: 16,
+        }
+    )
+    variants = generate_safe_one_card_variants(hog_deck, unowned_wc, max_deficit=1.0)
+    assert len(variants) == 1
+    assert BALLOON in variants[0].card_ids
+    assert HOG_RIDER not in variants[0].card_ids
+
+
+def test_anti_synergy_gate_rejects_cycle_bloat_on_cycle_deck() -> None:
+    # 4-card cycle = 1 + 2 + 3 + 3 = 9.0 (legal). Swapping Cannon (3) -> Furnace (4)
+    # pushes 4-card cycle to 1 + 2 + 3 + 4 = 10.0 > 9.0, triggering cycle bloat.
+    cycle_deck = MetaDeck(
+        deck_id="cycle_edge",
+        name="Hog Cycle Edge",
+        card_ids=(
+            HOG_RIDER,  # 4
+            MUSKETEER,  # 4
+            ARCHERS,  # 3
+            CANNON,  # 3
+            ICE_SPIRIT,  # 1
+            THE_LOG,  # 2
+            FIREBALL,  # 4
+            ELECTRO_WIZARD,  # 4
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=250,
+        matches=500,
+        archetype=DeckArchetype.CYCLE,
+    )
+    profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 12,  # under-leveled
+            FURNACE: 16,  # 4 elixir -> causes cycle bloat (10.0 > 9.0)
+            ICE_SPIRIT: 16,
+            THE_LOG: 16,
+            FIREBALL: 16,
+            ELECTRO_WIZARD: 16,
+        }
+    )
+    assert generate_safe_one_card_variants(cycle_deck, profile, max_deficit=1.0) == []
+
+
+def test_safe_non_core_swaps_still_generate_cleanly() -> None:
+    # Ice Spirit -> Electro Spirit in Hog 2.6-style cycle deck.
+    hog_cycle = MetaDeck(
+        deck_id="hog_cycle",
+        name="Hog Cycle",
+        card_ids=(
+            HOG_RIDER,
+            MUSKETEER,
+            ARCHERS,
+            CANNON,
+            ICE_SPIRIT,
+            SKELETONS,
+            FIREBALL,
+            THE_LOG,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    spirit_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 13,
+            ELECTRO_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 16,
+            THE_LOG: 16,
+        }
+    )
+    spirit_variants = generate_safe_one_card_variants(hog_cycle, spirit_profile, max_deficit=1.0)
+    assert len(spirit_variants) == 1
+    assert ELECTRO_SPIRIT in spirit_variants[0].card_ids
+    assert ICE_SPIRIT not in spirit_variants[0].card_ids
+
+    # Fireball -> Poison in non-locked PEKKA Bridge Spam deck.
+    pekka_bs = MetaDeck(
+        deck_id="pekka_bs",
+        name="PEKKA Bridge Spam",
+        card_ids=(
+            PEKKA,
+            BATTLE_RAM,
+            BANDIT,
+            ROYAL_GHOST,
+            ELECTRO_WIZARD,
+            MINIONS,
+            ZAP,
+            FIREBALL,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=270,
+        matches=500,
+    )
+    assert get_locked_card_ids(pekka_bs.card_ids) == frozenset({BATTLE_RAM})
+    bs_profile = _make_profile(
+        {
+            PEKKA: 16,
+            BATTLE_RAM: 16,
+            BANDIT: 16,
+            ROYAL_GHOST: 16,
+            ELECTRO_WIZARD: 16,
+            MINIONS: 16,
+            ZAP: 16,
+            FIREBALL: 13,
+            POISON: 16,
+        }
+    )
+    bs_variants = generate_safe_one_card_variants(pekka_bs, bs_profile, max_deficit=1.0)
+    assert len(bs_variants) == 1
+    assert POISON in bs_variants[0].card_ids
+    assert FIREBALL not in bs_variants[0].card_ids

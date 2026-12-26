@@ -19,6 +19,28 @@ ESSENTIAL_DECK_CHECKS: Final[tuple[str, ...]] = (
     "reset_or_building",
 )
 
+# Mandatory two-card synergy cores where swapping either owned half breaks the deck.
+PROTECTED_CORE_PAIRS: Final[tuple[tuple[int, int], ...]] = (
+    (26000029, 26000006),  # Lava Hound + Balloon
+    (26000024, 26000061),  # Royal Giant + Fisherman
+    (26000021, 28000014),  # Hog Rider + Earthquake
+    (26000059, 28000014),  # Royal Hogs + Earthquake
+    (26000032, 28000009),  # Miner + Poison
+    (27000013, 28000009),  # Goblin Drill + Poison
+    (28000010, 28000009),  # Graveyard + Poison
+    (28000010, 28000005),  # Graveyard + Freeze
+    (28000012, 26000045),  # Tornado + Executioner
+    (28000012, 26000023),  # Tornado + Ice Wizard
+    (28000012, 26000062),  # Tornado + Magic Archer
+    (28000012, 26000063),  # Tornado + Electro Dragon
+    (28000012, 26000034),  # Tornado + Bowler
+    (28000012, 26000033),  # Tornado + Sparky
+    (28000012, 26000085),  # Tornado + Electro Giant
+    (27000008, 27000006),  # X-Bow + Tesla
+    (26000009, 26000048),  # Golem + Night Witch
+    (28000004, 26000026),  # Goblin Barrel + Princess
+)
+
 # Card groups used for motif detection and anti-synergy checks.
 _TORNADO_ID: Final[int] = 28000012
 _GRAVEYARD_ID: Final[int] = 28000010
@@ -130,6 +152,26 @@ class SynergyReport(BaseModel):
     domain_synergy_score: float = Field(ge=0.0, le=1.0)
 
 
+def get_locked_card_ids(card_ids: Sequence[int]) -> frozenset[int]:
+    """Return card IDs that must not be swapped out of ``card_ids`` if owned.
+
+    Locks both halves of every matching pair in ``PROTECTED_CORE_PAIRS``, plus
+    the deck's sole win condition when the deck contains exactly one.
+    """
+    ids = frozenset(int(c) for c in card_ids)
+    locked: set[int] = set()
+    for card_a, card_b in PROTECTED_CORE_PAIRS:
+        if card_a in ids and card_b in ids:
+            locked.add(card_a)
+            locked.add(card_b)
+
+    win_conditions = [cid for cid in ids if get_card_metadata(cid).is_win_condition]
+    if len(win_conditions) == 1:
+        locked.add(win_conditions[0])
+
+    return frozenset(locked)
+
+
 def four_card_cycle_cost(card_ids: Sequence[int]) -> float:
     """Return the minimum elixir cost of the cheapest 4 cards in ``card_ids``."""
     costs = sorted(
@@ -236,7 +278,9 @@ def analyze_deck_synergy(
 
 __all__ = [
     "ESSENTIAL_DECK_CHECKS",
+    "PROTECTED_CORE_PAIRS",
     "SynergyReport",
     "analyze_deck_synergy",
     "four_card_cycle_cost",
+    "get_locked_card_ids",
 ]

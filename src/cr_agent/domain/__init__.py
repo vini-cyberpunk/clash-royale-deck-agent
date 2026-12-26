@@ -52,9 +52,11 @@ from cr_agent.domain.modes import (
 )
 from cr_agent.domain.synergy import (
     ESSENTIAL_DECK_CHECKS,
+    PROTECTED_CORE_PAIRS,
     SynergyReport,
     analyze_deck_synergy,
     four_card_cycle_cost,
+    get_locked_card_ids,
 )
 
 __all__ = [
@@ -73,6 +75,7 @@ __all__ = [
     "LEVEL_SENSITIVITY_HIGH",
     "LEVEL_SENSITIVITY_SPELL",
     "LEVEL_SENSITIVITY_WIN_CON",
+    "PROTECTED_CORE_PAIRS",
     "SUBSTITUTION_GROUPS",
     "SWARM_TARGET_IDS",
     "TOWER_TROOP_NAMES",
@@ -97,6 +100,7 @@ __all__ = [
     "deck_average_elixir",
     "four_card_cycle_cost",
     "get_card_metadata",
+    "get_locked_card_ids",
     "get_safe_substitutes",
     "is_standard_competitive_match",
     "load_card_stats",
