@@ -267,6 +267,7 @@ def _lookup_row_int(
 
 
 _SPELL_DAMAGE_PREDICATES: Final[tuple[Callable[[str], bool], ...]] = (
+    lambda h: "2-4 targets damage" in h and "crown" not in h and "tower" not in h,
     lambda h: "area damage" in h
     and "crown" not in h
     and "tower" not in h

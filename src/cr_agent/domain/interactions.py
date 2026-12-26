@@ -10,7 +10,7 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from cr_agent.domain.cards import get_card_metadata
+from cr_agent.domain.cards import CardRole, get_card_metadata
 
 DEFAULT_CARD_STATS_PATH: Final[Path] = (
     Path(__file__).resolve().parents[3] / "data" / "card_stats_lv11.json"
@@ -20,6 +20,11 @@ LEVEL_SCALE_FACTOR: Final[float] = 1.1
 EXACT_LEVEL_RANGE: Final[tuple[int, ...]] = (11, 12, 13, 14, 15, 16)
 BURST_TOWER_HIT_SPEED_THRESHOLD: Final[float] = 0.5
 BREAKPOINT_DECAY_RATE: Final[float] = 0.08
+SEVERITY_SMALL_SPELL_MISS: Final[float] = 1.6
+SEVERITY_CONNECTION_FLIP: Final[float] = 1.4
+SEVERITY_TOWER_SHOT_FLIP: Final[float] = 1.5
+SEVERITY_DEFENSIVE_SPELL_DIE: Final[float] = 1.0
+SEVERITY_SWARM_ONE_SHOT_MISS: Final[float] = 0.7
 SWARM_TARGET_IDS: Final[tuple[int, ...]] = (
     26000010,  # Skeletons
     26000049,  # Bats
@@ -363,7 +368,7 @@ def analyze_deck_breakpoints(
                             f"{card_name} Lv{player_lvl} ({troop_hp_str}) "
                             f"dies to Lv{target_int} {spell_desc}"
                         ),
-                        penalty=penalty,
+                        penalty=round(penalty * SEVERITY_DEFENSIVE_SPELL_DIE, 4),
                     )
                 )
 
@@ -424,7 +429,11 @@ def analyze_deck_breakpoints(
                                 + "; ".join(clauses)
                                 + suffix
                             ),
-                            penalty=penalty,
+                            penalty=round(
+                                penalty
+                                * (SEVERITY_CONNECTION_FLIP if has_connection_flip else 1.0),
+                                4,
+                            ),
                         )
                     )
 
@@ -455,7 +464,7 @@ def analyze_deck_breakpoints(
                                 f"{card_name} Lv{player_lvl} ({atk_dmg} dmg) "
                                 f"fails to one-shot Lv{target_int} {targets_desc}"
                             ),
-                            penalty=penalty,
+                            penalty=round(penalty * SEVERITY_SWARM_ONE_SHOT_MISS, 4),
                         )
                     )
 
@@ -503,7 +512,7 @@ def analyze_deck_breakpoints(
                             f"{tower_troop.name} Lv{player_lvl} ({tower_dmg} dmg) "
                             + "; ".join(clauses)
                         ),
-                        penalty=penalty,
+                        penalty=round(penalty * SEVERITY_TOWER_SHOT_FLIP, 4),
                     )
                 )
 
@@ -518,6 +527,11 @@ def analyze_deck_breakpoints(
             if flipped_troops:
                 spell_dmg_str = _format_spell_damage(spell, player_lvl)
                 targets_desc = _format_target_group(flipped_troops, target_int)
+                is_small_spell = CardRole.SMALL_SPELL in get_card_metadata(card_id).roles
+                spell_penalty = round(
+                    penalty * (SEVERITY_SMALL_SPELL_MISS if is_small_spell else 1.0),
+                    4,
+                )
                 alerts.append(
                     BreakpointAlert(
                         card_id=card_id,
@@ -529,7 +543,7 @@ def analyze_deck_breakpoints(
                             f"{card_name} Lv{player_lvl} ({spell_dmg_str}) "
                             f"fails to kill Lv{target_int} {targets_desc}"
                         ),
-                        penalty=penalty,
+                        penalty=spell_penalty,
                     )
                 )
 

@@ -687,10 +687,11 @@ def test_breakpoint_decay_and_level_capped_exemption() -> None:
     )
     assert b_gen.breakpoint_report is not None
     assert b_gen.breakpoint_report.critical_count == 2
-    assert b_gen.breakpoint_report.total_penalty == pytest.approx(2.0)
+    # Musketeer defensive Fireball flip (1.0) + The Log small-spell miss (1.6) = 2.6.
+    assert b_gen.breakpoint_report.total_penalty == pytest.approx(2.6)
 
     expected_base_l = math.exp(-DEFAULT_LEVEL_DECAY_LAMBDA * b_gen.weighted_deficit)
-    expected_decayed_l = expected_base_l * math.exp(-BREAKPOINT_DECAY_RATE * 2.0)
+    expected_decayed_l = expected_base_l * math.exp(-BREAKPOINT_DECAY_RATE * 2.6)
     assert b_gen.level_score == pytest.approx(expected_decayed_l, abs=1e-9)
     assert b_gen.level_score < expected_base_l
 
@@ -812,6 +813,32 @@ def test_burst_tower_hit_speed_suppresses_spirit_alerts_without_hardcoded_id(
         (DAGGER_DUCHESS,), {DAGGER_DUCHESS: 15}, target_level=16.0
     )
     assert any("Fire Spirit" in a.summary for a in slow_report.alerts)
+
+
+def test_new_meta_card_stats_and_severity_ordering() -> None:
+    stats = load_card_stats()
+    # Newly added high-frequency meta cards are present with exact Lv11-16 maps.
+    for spell_id in (28000002, 28000023):  # Rage, Void
+        assert spell_id in stats.spells
+        assert len(stats.spells[spell_id].damage_by_level) == 6
+    for troop_id in (26000012, 26000050, 26000055, 26000072, 26000106):
+        assert troop_id in stats.troops
+        assert len(stats.troops[troop_id].hp_by_level) == 6
+    assert stats.troops[26000050].targets_air is False  # Royal Ghost ground-only
+    assert stats.troops[26000055].area_or_nova_damage == 430  # Mega Knight spawn dmg
+
+    # Severity ordering: small-spell miss (1.6) > tower flip (1.5) > connect (1.4)
+    # > defensive die (1.0) > swarm 1-shot miss (0.7).
+    log_rep = analyze_deck_breakpoints((THE_LOG,), {THE_LOG: 15}, target_level=16.0)
+    tp_rep = analyze_deck_breakpoints((TOWER_PRINCESS,), {TOWER_PRINCESS: 15}, target_level=16.0)
+    wb_rep = analyze_deck_breakpoints((WALL_BREAKERS,), {WALL_BREAKERS: 14}, target_level=16.0)
+    musk_rep = analyze_deck_breakpoints((MUSKETEER,), {MUSKETEER: 15}, target_level=16.0)
+    ig_rep = analyze_deck_breakpoints((ICE_GOLEM,), {ICE_GOLEM: 14}, target_level=16.0)
+    assert log_rep.alerts[0].penalty == pytest.approx(1.6)
+    assert tp_rep.alerts[0].penalty == pytest.approx(1.5)
+    assert wb_rep.alerts[0].penalty == pytest.approx(1.5 * 1.4)  # deficit=2 -> base 1.5
+    assert musk_rep.alerts[0].penalty == pytest.approx(1.0)
+    assert ig_rep.alerts[0].penalty == pytest.approx(1.5 * 0.7)  # deficit=2 -> base 1.5
 
 
 def test_dagger_duchess_spirit_suppression_heal_spirit_and_wall_breakers() -> None:
