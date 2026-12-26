@@ -120,19 +120,28 @@
       "name": "Ice Spirit",
       "hp": 215,
       "shield_hp": 0,
-      "tower_sensitive": true
+      "tower_sensitive": true,
+      "attack_damage": 110,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000031": {
       "name": "Fire Spirit",
       "hp": 215,
       "shield_hp": 0,
-      "tower_sensitive": true
+      "tower_sensitive": true,
+      "attack_damage": 207,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000084": {
       "name": "Electro Spirit",
       "hp": 215,
       "shield_hp": 0,
-      "tower_sensitive": true
+      "tower_sensitive": true,
+      "attack_damage": 99,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "28000016": {
       "name": "Heal Spirit",
@@ -154,12 +163,18 @@
     "26000026": {
       "name": "Princess",
       "hp": 261,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 168,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000040": {
       "name": "Dart Goblin",
       "hp": 261,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 156,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000001": {
       "name": "Archers",
@@ -169,7 +184,10 @@
     "26000064": {
       "name": "Firecracker",
       "hp": 304,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 64,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000058": {
       "name": "Wall Breakers",
@@ -180,7 +198,10 @@
     "26000013": {
       "name": "Bomber",
       "hp": 304,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 212,
+      "targets_air": false,
+      "swarm_clear_attacker": true
     },
     "26000025": {
       "name": "Guards",
@@ -195,7 +216,10 @@
     "26000062": {
       "name": "Magic Archer",
       "hp": 529,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 133,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000052": {
       "name": "Zappies",
@@ -221,7 +245,11 @@
     "26000042": {
       "name": "Electro Wizard",
       "hp": 714,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 115,
+      "area_or_nova_damage": 192,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000014": {
       "name": "Musketeer",
@@ -231,12 +259,18 @@
     "26000017": {
       "name": "Wizard",
       "hp": 832,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 281,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000007": {
       "name": "Witch",
       "hp": 839,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 135,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000044": {
       "name": "Hunter",
@@ -256,12 +290,75 @@
     "26000045": {
       "name": "Executioner",
       "hp": 1280,
-      "shield_hp": 0
+      "shield_hp": 0,
+      "attack_damage": 168,
+      "targets_air": true,
+      "swarm_clear_attacker": true
     },
     "26000033": {
       "name": "Sparky",
       "hp": 1451,
       "shield_hp": 0
+    },
+    "26000080": {
+      "name": "Skeleton Dragons",
+      "hp": 560,
+      "shield_hp": 0,
+      "flying": true,
+      "attack_damage": 161,
+      "targets_air": true,
+      "swarm_clear_attacker": true
+    },
+    "26000063": {
+      "name": "Electro Dragon",
+      "hp": 1049,
+      "shield_hp": 0,
+      "flying": true,
+      "attack_damage": 192,
+      "targets_air": true,
+      "swarm_clear_attacker": true
+    },
+    "26000015": {
+      "name": "Baby Dragon",
+      "hp": 1152,
+      "shield_hp": 0,
+      "flying": true,
+      "attack_damage": 168,
+      "targets_air": true,
+      "swarm_clear_attacker": true
+    },
+    "26000027": {
+      "name": "Dark Prince",
+      "hp": 1200,
+      "shield_hp": 256,
+      "attack_damage": 266,
+      "targets_air": false,
+      "swarm_clear_attacker": true
+    },
+    "26000038": {
+      "name": "Ice Golem",
+      "hp": 1315,
+      "shield_hp": 0,
+      "attack_damage": 0,
+      "area_or_nova_damage": 92,
+      "targets_air": true,
+      "swarm_clear_attacker": true
+    },
+    "26000011": {
+      "name": "Valkyrie",
+      "hp": 1907,
+      "shield_hp": 0,
+      "attack_damage": 266,
+      "targets_air": false,
+      "swarm_clear_attacker": true
+    },
+    "26000034": {
+      "name": "Bowler",
+      "hp": 2081,
+      "shield_hp": 0,
+      "attack_damage": 289,
+      "targets_air": false,
+      "swarm_clear_attacker": true
     }
   }
 }

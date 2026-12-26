@@ -29,6 +29,7 @@ from cr_agent.domain.interactions import (
     DEFAULT_CARD_STATS_PATH,
     LEVEL_SCALE_BASE,
     LEVEL_SCALE_FACTOR,
+    SWARM_TARGET_IDS,
     BreakpointAlert,
     BreakpointReport,
     CardStatsTable,
@@ -40,6 +41,7 @@ from cr_agent.domain.interactions import (
     scale_stat,
     spell_kills_troop,
     tower_hits_to_kill,
+    troop_one_shots_target,
 )
 from cr_agent.domain.modes import (
     ALLOWED_COMPETITIVE_TYPES,
@@ -72,6 +74,7 @@ __all__ = [
     "LEVEL_SENSITIVITY_SPELL",
     "LEVEL_SENSITIVITY_WIN_CON",
     "SUBSTITUTION_GROUPS",
+    "SWARM_TARGET_IDS",
     "TOWER_TROOP_NAMES",
     "UPGRADE_COSTS",
     "BreakpointAlert",
@@ -100,4 +103,5 @@ __all__ = [
     "scale_stat",
     "spell_kills_troop",
     "tower_hits_to_kill",
+    "troop_one_shots_target",
 ]

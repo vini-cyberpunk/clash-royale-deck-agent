@@ -274,6 +274,36 @@ _TROOP_SHIELD_PREDICATES: Final[tuple[Callable[[str], bool], ...]] = (
     lambda h: "shield" in h and "second" not in h,
 )
 
+_TROOP_ATTACK_DAMAGE_PREDICATES: Final[tuple[Callable[[str], bool], ...]] = (
+    lambda h: h == "area damage",
+    lambda h: h == "damage",
+    lambda h: ("area damage" in h or "damage" in h)
+    and "crown" not in h
+    and "tower" not in h
+    and "building" not in h
+    and "second" not in h
+    and "dps" not in h
+    and "death" not in h
+    and "spawn" not in h
+    and "zap" not in h
+    and "charge" not in h
+    and "skeleton" not in h
+    and "hitpoint" not in h
+    and "hp" not in h,
+)
+
+_TROOP_NOVA_DAMAGE_PREDICATES: Final[tuple[Callable[[str], bool], ...]] = (
+    lambda h: "death damage" in h and "second" not in h and "dps" not in h,
+    lambda h: "spawn damage" in h and "second" not in h and "dps" not in h,
+    lambda h: "zap damage" in h and "second" not in h and "dps" not in h,
+    lambda h: ("death" in h or "spawn" in h)
+    and "damage" in h
+    and "crown" not in h
+    and "tower" not in h
+    and "second" not in h
+    and "dps" not in h,
+)
+
 _TOWER_DAMAGE_PREDICATES: Final[tuple[Callable[[str], bool], ...]] = (
     lambda h: h == "damage",
     lambda h: "damage" in h
@@ -300,6 +330,16 @@ def parse_troop_stats_from_html(
     hp = _lookup_row_int(html, _TROOP_HP_PREDICATES)
     shield = _lookup_row_int(html, _TROOP_SHIELD_PREDICATES) if expects_shield else None
     return hp, shield
+
+
+def parse_troop_attack_damage_from_html(html: str) -> int | None:
+    """Extract Level-11 per-hit attack/area damage (excluding DPS/death/spawn/charge)."""
+    return _lookup_row_int(html, _TROOP_ATTACK_DAMAGE_PREDICATES)
+
+
+def parse_troop_nova_damage_from_html(html: str) -> int | None:
+    """Extract Level-11 Death/Spawn/Zap nova damage from rendered Fandom HTML."""
+    return _lookup_row_int(html, _TROOP_NOVA_DAMAGE_PREDICATES)
 
 
 def parse_tower_damage_from_html(html: str) -> int | None:
@@ -460,6 +500,31 @@ def sync_stats_payload(
                 candidate=shield,
                 max_ratio=max_ratio,
             )
+        if entry.get("swarm_clear_attacker"):
+            if int(entry.get("attack_damage", 0)) > 0:
+                atk = parse_troop_attack_damage_from_html(html)
+                _apply_validated_update(
+                    changes=changes,
+                    section="troop",
+                    card_id=str(card_id),
+                    card_name=name,
+                    entry=entry,
+                    field="attack_damage",
+                    candidate=atk,
+                    max_ratio=max_ratio,
+                )
+            if int(entry.get("area_or_nova_damage", 0)) > 0:
+                nova = parse_troop_nova_damage_from_html(html)
+                _apply_validated_update(
+                    changes=changes,
+                    section="troop",
+                    card_id=str(card_id),
+                    card_name=name,
+                    entry=entry,
+                    field="area_or_nova_damage",
+                    candidate=nova,
+                    max_ratio=max_ratio,
+                )
 
     if changes:
         stamp = today or datetime.now(UTC).strftime("%Y-%m-%d")

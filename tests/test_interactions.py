@@ -19,6 +19,7 @@ from cr_agent.domain import (
     scale_stat,
     spell_kills_troop,
     tower_hits_to_kill,
+    troop_one_shots_target,
 )
 from cr_agent.models import PlayerProfile
 from cr_agent.profiler import PlayerPlaystyle
@@ -50,7 +51,21 @@ GUARDS = 26000025
 PRINCESS = 26000026
 DART_GOBLIN = 26000040
 ICE_SPIRIT = 26000030
+FIRE_SPIRIT = 26000031
+ELECTRO_SPIRIT = 26000084
+ICE_GOLEM = 26000038
+BABY_DRAGON = 26000015
+VALKYRIE = 26000011
+DARK_PRINCE = 26000027
+BOMBER = 26000013
+WITCH = 26000007
+EXECUTIONER = 26000045
+BOWLER = 26000034
+MAGIC_ARCHER = 26000062
+SKELETON_DRAGONS = 26000080
+ELECTRO_DRAGON = 26000063
 GOBLINS = 26000002
+GOBLIN_GANG = 26000041
 WALL_BREAKERS = 26000058
 SKELETONS = 26000010
 BATS = 26000049
@@ -102,21 +117,125 @@ def synthetic_stats() -> CardStatsTable:
             GOBLIN_BARREL: TroopBaseStats(
                 name="Goblin Barrel", hp=202, shield_hp=0, tower_sensitive=True
             ),
+            GOBLIN_GANG: TroopBaseStats(
+                name="Goblin Gang", hp=202, shield_hp=0, tower_sensitive=True
+            ),
             MINIONS: TroopBaseStats(name="Minions", hp=230, shield_hp=0, flying=True),
             ICE_SPIRIT: TroopBaseStats(
-                name="Ice Spirit", hp=230, shield_hp=0, tower_sensitive=True
+                name="Ice Spirit",
+                hp=230,
+                shield_hp=0,
+                tower_sensitive=True,
+                attack_damage=110,
+                targets_air=True,
+                swarm_clear_attacker=True,
             ),
-            PRINCESS: TroopBaseStats(name="Princess", hp=261, shield_hp=0),
-            DART_GOBLIN: TroopBaseStats(name="Dart Goblin", hp=261, shield_hp=0),
-            FIRECRACKER: TroopBaseStats(name="Firecracker", hp=304, shield_hp=0),
+            FIRE_SPIRIT: TroopBaseStats(
+                name="Fire Spirit",
+                hp=215,
+                shield_hp=0,
+                tower_sensitive=True,
+                attack_damage=207,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
+            ELECTRO_SPIRIT: TroopBaseStats(
+                name="Electro Spirit",
+                hp=215,
+                shield_hp=0,
+                tower_sensitive=True,
+                attack_damage=99,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
+            ICE_GOLEM: TroopBaseStats(
+                name="Ice Golem",
+                hp=1315,
+                shield_hp=0,
+                attack_damage=0,
+                area_or_nova_damage=92,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
+            VALKYRIE: TroopBaseStats(
+                name="Valkyrie",
+                hp=1907,
+                shield_hp=0,
+                attack_damage=266,
+                targets_air=False,
+                swarm_clear_attacker=True,
+            ),
+            DARK_PRINCE: TroopBaseStats(
+                name="Dark Prince",
+                hp=1200,
+                shield_hp=256,
+                attack_damage=266,
+                targets_air=False,
+                swarm_clear_attacker=True,
+            ),
+            BOMBER: TroopBaseStats(
+                name="Bomber",
+                hp=304,
+                shield_hp=0,
+                attack_damage=212,
+                targets_air=False,
+                swarm_clear_attacker=True,
+            ),
+            BOWLER: TroopBaseStats(
+                name="Bowler",
+                hp=2081,
+                shield_hp=0,
+                attack_damage=289,
+                targets_air=False,
+                swarm_clear_attacker=True,
+            ),
+            PRINCESS: TroopBaseStats(
+                name="Princess",
+                hp=261,
+                shield_hp=0,
+                attack_damage=168,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
+            DART_GOBLIN: TroopBaseStats(
+                name="Dart Goblin",
+                hp=261,
+                shield_hp=0,
+                attack_damage=156,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
+            FIRECRACKER: TroopBaseStats(
+                name="Firecracker",
+                hp=304,
+                shield_hp=0,
+                attack_damage=64,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
             WALL_BREAKERS: TroopBaseStats(
                 name="Wall Breakers", hp=330, shield_hp=0, tower_sensitive=True
             ),
             GUARDS: TroopBaseStats(name="Guards", hp=81, shield_hp=240),
             ICE_WIZARD: TroopBaseStats(name="Ice Wizard", hp=688, shield_hp=0),
-            ELECTRO_WIZARD: TroopBaseStats(name="Electro Wizard", hp=713, shield_hp=0),
+            ELECTRO_WIZARD: TroopBaseStats(
+                name="Electro Wizard",
+                hp=713,
+                shield_hp=0,
+                attack_damage=115,
+                area_or_nova_damage=192,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
             MUSKETEER: TroopBaseStats(name="Musketeer", hp=720, shield_hp=0),
-            WIZARD: TroopBaseStats(name="Wizard", hp=720, shield_hp=0),
+            WIZARD: TroopBaseStats(
+                name="Wizard",
+                hp=720,
+                shield_hp=0,
+                attack_damage=281,
+                targets_air=True,
+                swarm_clear_attacker=True,
+            ),
             THREE_MUSKETEERS: TroopBaseStats(name="Three Musketeers", hp=906, shield_hp=0),
         },
     )
@@ -250,13 +369,14 @@ def test_fireball_lv15_defensive_flips_and_exclusions(
     )
     flips = (MUSKETEER, ELECTRO_WIZARD, WIZARD)
     report = analyze_deck_breakpoints(flips, {cid: 15 for cid in flips}, target_level=16.0)
-    assert report.critical_count == 3
-    by_id = {alert.card_id: alert.summary for alert in report.alerts}
-    assert by_id[MUSKETEER] == "Musketeer Lv15 (1054 HP) dies to Lv16 Fireball (1110 dmg)"
-    assert by_id[WIZARD] == "Wizard Lv15 (1054 HP) dies to Lv16 Fireball (1110 dmg)"
-    assert by_id[ELECTRO_WIZARD] == (
-        "Electro Wizard Lv15 (1044 HP) dies to Lv16 Fireball (1110 dmg)"
-    )
+    assert report.critical_count == 4
+    summaries = {alert.summary for alert in report.alerts}
+    assert summaries == {
+        "Musketeer Lv15 (1054 HP) dies to Lv16 Fireball (1110 dmg)",
+        "Electro Wizard Lv15 (1044 HP) dies to Lv16 Fireball (1110 dmg)",
+        "Wizard Lv15 (1054 HP) dies to Lv16 Fireball (1110 dmg)",
+        "Wizard Lv15 (411 dmg) fails to one-shot Lv16 Princess / Dart Goblin (420 HP)",
+    }
 
     no_flip = (THREE_MUSKETEERS, ICE_WIZARD)
     assert not spell_kills_troop(FIREBALL, 16, THREE_MUSKETEERS, 15, stats=synthetic_stats)
@@ -392,6 +512,137 @@ def test_live_card_stats_schema_and_core_invariants() -> None:
     assert log_report.critical_count == 1
     assert "Princess" in log_report.alerts[0].summary
     assert "Dart Goblin" in log_report.alerts[0].summary
+
+
+def test_troop_one_shots_target_and_swarm_flips_synthetic(
+    synthetic_stats: CardStatsTable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cr_agent.domain.interactions.load_card_stats",
+        lambda path=None: synthetic_stats,
+    )
+    # Missing IDs and shielded targets always return False.
+    assert troop_one_shots_target(999999999, 16, SKELETONS, 16, stats=synthetic_stats) is False
+    assert troop_one_shots_target(WIZARD, 16, GUARDS, 11, stats=synthetic_stats) is False
+    assert troop_one_shots_target(WIZARD, 16, DARK_PRINCE, 11, stats=synthetic_stats) is False
+
+    # Electro Spirit (99 dmg Lv11): Lv13 (120 dmg) fails vs Lv16 Skeletons/Bats (130 HP);
+    # Lv14 (132 dmg) one-shots both.
+    assert troop_one_shots_target(ELECTRO_SPIRIT, 14, SKELETONS, 16, stats=synthetic_stats)
+    assert troop_one_shots_target(ELECTRO_SPIRIT, 14, BATS, 16, stats=synthetic_stats)
+    assert not troop_one_shots_target(ELECTRO_SPIRIT, 13, SKELETONS, 16, stats=synthetic_stats)
+    assert not troop_one_shots_target(ELECTRO_SPIRIT, 13, BATS, 16, stats=synthetic_stats)
+
+    es_13 = analyze_deck_breakpoints((ELECTRO_SPIRIT,), {ELECTRO_SPIRIT: 13}, target_level=16.0)
+    assert any(
+        a.summary
+        == "Electro Spirit Lv13 (120 dmg) fails to one-shot Lv16 Skeletons / Bats (130 HP)"
+        for a in es_13.alerts
+    )
+    es_14 = analyze_deck_breakpoints((ELECTRO_SPIRIT,), {ELECTRO_SPIRIT: 14}, target_level=16.0)
+    assert not any("fails to one-shot" in a.summary for a in es_14.alerts)
+
+    # Ice Golem death nova (92 dmg Lv11): Lv14 (122 dmg) fails vs Lv16 Skeletons/Bats (130 HP);
+    # Lv15 (135 dmg) one-shots both.
+    assert troop_one_shots_target(ICE_GOLEM, 15, SKELETONS, 16, stats=synthetic_stats)
+    assert troop_one_shots_target(ICE_GOLEM, 15, BATS, 16, stats=synthetic_stats)
+    assert not troop_one_shots_target(ICE_GOLEM, 14, SKELETONS, 16, stats=synthetic_stats)
+    assert not troop_one_shots_target(ICE_GOLEM, 14, BATS, 16, stats=synthetic_stats)
+
+    ig_14 = analyze_deck_breakpoints((ICE_GOLEM,), {ICE_GOLEM: 14}, target_level=16.0)
+    assert ig_14.critical_count == 1
+    assert ig_14.alerts[0].summary == (
+        "Ice Golem Lv14 (122 dmg) fails to one-shot Lv16 Skeletons / Bats (130 HP)"
+    )
+    ig_15 = analyze_deck_breakpoints((ICE_GOLEM,), {ICE_GOLEM: 15}, target_level=16.0)
+    assert ig_15.alerts == ()
+
+    # Electro Wizard spawn zap (192 dmg Lv11): Lv12 (211 dmg) fails vs Lv16 Spear Goblins (214 HP).
+    assert troop_one_shots_target(ELECTRO_WIZARD, 13, SPEAR_GOBLINS, 16, stats=synthetic_stats)
+    assert not troop_one_shots_target(ELECTRO_WIZARD, 12, SPEAR_GOBLINS, 16, stats=synthetic_stats)
+    ewiz_12 = analyze_deck_breakpoints((ELECTRO_WIZARD,), {ELECTRO_WIZARD: 12}, target_level=16.0)
+    assert any(
+        a.summary == "Electro Wizard Lv12 (211 dmg) fails to one-shot Lv16 Spear Goblins (214 HP)"
+        for a in ewiz_12.alerts
+    )
+
+    # Ground-only attackers never hit flying Bats/Minions or fire false air alerts.
+    for ground_id in (VALKYRIE, BOMBER, DARK_PRINCE, BOWLER):
+        assert not troop_one_shots_target(ground_id, 16, BATS, 11, stats=synthetic_stats)
+        assert not troop_one_shots_target(ground_id, 16, MINIONS, 11, stats=synthetic_stats)
+        report = analyze_deck_breakpoints((ground_id,), {ground_id: 11}, target_level=16.0)
+        for alert in report.alerts:
+            assert "Bats" not in alert.summary
+            assert "Minions" not in alert.summary
+
+    # Ground-only Bomber Lv15 (310 dmg) still catches Lv16 Goblins / Barrel / Gang (325 HP).
+    bomber_15 = analyze_deck_breakpoints((BOMBER,), {BOMBER: 15}, target_level=16.0)
+    assert bomber_15.critical_count == 1
+    assert bomber_15.alerts[0].summary == (
+        "Bomber Lv15 (310 dmg) fails to one-shot Lv16 Goblins / Goblin Barrel / Goblin Gang "
+        "(325 HP)"
+    )
+
+
+def test_live_swarm_clear_stats_schema_and_invariants() -> None:
+    stats = load_card_stats()
+    expected_attackers = {
+        ELECTRO_SPIRIT,
+        ICE_SPIRIT,
+        FIRE_SPIRIT,
+        ICE_GOLEM,
+        ELECTRO_WIZARD,
+        BABY_DRAGON,
+        VALKYRIE,
+        DARK_PRINCE,
+        BOMBER,
+        PRINCESS,
+        DART_GOBLIN,
+        FIRECRACKER,
+        WIZARD,
+        WITCH,
+        EXECUTIONER,
+        BOWLER,
+        MAGIC_ARCHER,
+        SKELETON_DRAGONS,
+        ELECTRO_DRAGON,
+    }
+    ground_only_attackers = {VALKYRIE, BOMBER, DARK_PRINCE, BOWLER}
+    flying_attackers = {BABY_DRAGON, SKELETON_DRAGONS, ELECTRO_DRAGON}
+
+    assert expected_attackers <= stats.troops.keys()
+    for cid in expected_attackers:
+        tr = stats.troops[cid]
+        assert tr.swarm_clear_attacker is True
+        assert max(tr.attack_damage, tr.area_or_nova_damage) > 0
+        assert tr.targets_air is (cid not in ground_only_attackers)
+        assert tr.flying is (cid in flying_attackers)
+
+    assert stats.troops[ICE_GOLEM].area_or_nova_damage > 0
+    assert stats.troops[ELECTRO_WIZARD].area_or_nova_damage > 0
+    assert stats.troops[DARK_PRINCE].shield_hp > 0
+
+    # Live breakpoint checks for Electro Spirit, Ice Golem death nova, and ground-only filtering.
+    es_report = analyze_deck_breakpoints((ELECTRO_SPIRIT,), {ELECTRO_SPIRIT: 13}, target_level=16.0)
+    assert any(
+        "fails to one-shot" in a.summary and "Skeletons" in a.summary and "Bats" in a.summary
+        for a in es_report.alerts
+    )
+
+    ig_report = analyze_deck_breakpoints((ICE_GOLEM,), {ICE_GOLEM: 14}, target_level=16.0)
+    assert any(
+        "fails to one-shot" in a.summary and "Skeletons" in a.summary and "Bats" in a.summary
+        for a in ig_report.alerts
+    )
+
+    for ground_id in ground_only_attackers:
+        assert not troop_one_shots_target(ground_id, 16, BATS, 11, stats=stats)
+        assert not troop_one_shots_target(ground_id, 16, MINIONS, 11, stats=stats)
+        g_report = analyze_deck_breakpoints((ground_id,), {ground_id: 11}, target_level=16.0)
+        assert all(
+            "Bats" not in a.summary and "Minions" not in a.summary for a in g_report.alerts
+        )
 
 
 def test_breakpoint_decay_and_level_capped_exemption() -> None:

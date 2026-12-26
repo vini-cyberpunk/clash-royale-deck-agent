@@ -18,6 +18,17 @@ DEFAULT_CARD_STATS_PATH: Final[Path] = (
 LEVEL_SCALE_BASE: Final[int] = 11
 LEVEL_SCALE_FACTOR: Final[float] = 1.1
 BREAKPOINT_DECAY_RATE: Final[float] = 0.08
+SWARM_TARGET_IDS: Final[tuple[int, ...]] = (
+    26000010,  # Skeletons
+    26000049,  # Bats
+    26000019,  # Spear Goblins
+    26000002,  # Goblins
+    28000004,  # Goblin Barrel
+    26000041,  # Goblin Gang
+    26000005,  # Minions
+    26000026,  # Princess
+    26000040,  # Dart Goblin
+)
 
 TOWER_PRINCESS_ID: Final[int] = 159000000
 DAGGER_DUCHESS_ID: Final[int] = 159000002
@@ -61,7 +72,7 @@ class TowerTroopBaseStats(BaseModel):
 
 
 class TroopBaseStats(BaseModel):
-    """Tournament Standard (Level 11) survivability profile for a troop card."""
+    """Tournament Standard (Level 11) survivability and swarm-clear profile for a troop."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -70,6 +81,10 @@ class TroopBaseStats(BaseModel):
     shield_hp: int = Field(default=0, ge=0)
     flying: bool = False
     tower_sensitive: bool = False
+    attack_damage: int = Field(default=0, ge=0)
+    area_or_nova_damage: int = Field(default=0, ge=0)
+    targets_air: bool = False
+    swarm_clear_attacker: bool = False
 
 
 class CardStatsTable(BaseModel):
@@ -190,6 +205,40 @@ def tower_hits_to_kill(
         else:
             hp -= dmg
     return shots
+
+
+def _troop_effective_damage(troop: TroopBaseStats) -> int:
+    return max(troop.attack_damage, troop.area_or_nova_damage)
+
+
+def troop_one_shots_target(
+    attacker_id: int,
+    attacker_lv: int,
+    target_id: int,
+    target_lv: int,
+    *,
+    stats: CardStatsTable | None = None,
+) -> bool:
+    """Return True iff attacker's hit or nova kills an unshielded target in one shot.
+
+    Respects air targeting (``targets_air`` vs. ``flying``) and returns ``False`` for
+    shielded targets (``shield_hp > 0``) so single hits never overflow past shields.
+    """
+    table = stats or load_card_stats()
+    attacker = table.troops.get(attacker_id)
+    target = table.troops.get(target_id)
+    if attacker is None or target is None:
+        return False
+    if target.shield_hp > 0:
+        return False
+    if target.flying and not attacker.targets_air:
+        return False
+
+    base_dmg = _troop_effective_damage(attacker)
+    if base_dmg <= 0:
+        return False
+
+    return scale_stat(base_dmg, attacker_lv) >= scale_stat(target.hp, target_lv)
 
 
 def _format_shots(count: int) -> str:
@@ -334,6 +383,37 @@ def analyze_deck_breakpoints(
                         )
                     )
 
+            if troop.swarm_clear_attacker:
+                flipped_targets = [
+                    target_troop
+                    for target_id in SWARM_TARGET_IDS
+                    if target_id != card_id
+                    and (target_troop := table.troops.get(target_id)) is not None
+                    and troop_one_shots_target(
+                        card_id, target_int, target_id, target_int, stats=table
+                    )
+                    and not troop_one_shots_target(
+                        card_id, player_lvl, target_id, target_int, stats=table
+                    )
+                ]
+                if flipped_targets:
+                    atk_dmg = scale_stat(_troop_effective_damage(troop), player_lvl)
+                    targets_desc = _format_target_group(flipped_targets, target_int)
+                    alerts.append(
+                        BreakpointAlert(
+                            card_id=card_id,
+                            card_name=card_name,
+                            player_level=player_lvl,
+                            target_level=target_int,
+                            severity="critical",
+                            summary=(
+                                f"{card_name} Lv{player_lvl} ({atk_dmg} dmg) "
+                                f"fails to one-shot Lv{target_int} {targets_desc}"
+                            ),
+                            penalty=penalty,
+                        )
+                    )
+
         tower_troop = table.tower_troops.get(card_id)
         if tower_troop is not None:
             troop_flips_by_ratio: dict[tuple[int, int], list[TroopBaseStats]] = {}
@@ -417,6 +497,7 @@ __all__ = [
     "DEFAULT_CARD_STATS_PATH",
     "LEVEL_SCALE_BASE",
     "LEVEL_SCALE_FACTOR",
+    "SWARM_TARGET_IDS",
     "BreakpointAlert",
     "BreakpointReport",
     "CardStatsTable",
@@ -428,4 +509,5 @@ __all__ = [
     "scale_stat",
     "spell_kills_troop",
     "tower_hits_to_kill",
+    "troop_one_shots_target",
 ]

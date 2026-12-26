@@ -285,7 +285,8 @@ def test_level_sensitivity_monotonicity() -> None:
     s_skeletons = _minus_one_score(26000010)
 
     assert s_musk == pytest.approx(s_ewiz)
-    assert s_knight == pytest.approx(s_dark_prince)
+    # Dark Prince Lv15 now loses its 1-shot vs Lv16 Princess / Dart Goblin via swarm breakpoints.
+    assert s_dark_prince < s_knight
     assert s_fireball < s_musk < s_knight < s_skeletons
     assert s_ewiz < s_dark_prince < s_skeletons
 

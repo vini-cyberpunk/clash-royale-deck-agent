@@ -233,3 +233,126 @@ def test_sync_anti_vandalism_rejects_spikes_and_non_positive(
     assert json.loads(stats_file.read_text(encoding="utf-8")) == original
     assert len(caplog.records) == 4
     assert all("REJECTED" in rec.message for rec in caplog.records)
+
+
+def test_troop_attack_and_nova_damage_parsers() -> None:
+    witch_html = _html_table(
+        [
+            "Level",
+            "Hitpoints",
+            "Area Damage",
+            "Damage per second",
+            "Skeleton Hitpoints",
+            "Skeleton Damage",
+            "Skeleton Damage per second",
+        ],
+        [["11", "839", "135", "122", "81", "81", "73"]],
+    )
+    dark_prince_html = _html_table(
+        [
+            "Level",
+            "Hitpoints",
+            "Shield Hitpoints",
+            "Area Damage",
+            "Charge Damage",
+            "Damage per second",
+        ],
+        [["11", "1200", "256", "266", "532", "204"]],
+    )
+    ice_golem_html = _html_table(
+        ["Level", "Hitpoints", "Damage", "Damage per second", "Death Damage"],
+        [["11", "1315", "92", "36", "92"]],
+    )
+    ewiz_html = _html_table(
+        ["Level", "Hitpoints", "Damage", "Damage per second", "Zap Damage"],
+        [["11", "714", "115 x2 (230)", "126", "192"]],
+    )
+    executioner_html = _html_table(
+        ["Level", "Hitpoints", "Area Damage", "Damage per second"],
+        [["11", "1280", "168 x2 (336)", "140"]],
+    )
+    spawn_html = _html_table(
+        ["Level", "Hitpoints", "Area Damage", "Spawn Damage", "Damage per second"],
+        [["11", "3993", "268", "537", "157"]],
+    )
+
+    assert sync.parse_troop_attack_damage_from_html(witch_html) == 135
+    assert sync.parse_troop_nova_damage_from_html(witch_html) is None
+    assert sync.parse_troop_attack_damage_from_html(dark_prince_html) == 266
+    assert sync.parse_troop_nova_damage_from_html(dark_prince_html) is None
+    assert sync.parse_troop_nova_damage_from_html(ice_golem_html) == 92
+    assert sync.parse_troop_attack_damage_from_html(ewiz_html) == 115
+    assert sync.parse_troop_nova_damage_from_html(ewiz_html) == 192
+    assert sync.parse_troop_attack_damage_from_html(executioner_html) == 168
+    assert sync.parse_troop_nova_damage_from_html(spawn_html) == 537
+
+
+@respx.mock
+def test_sync_swarm_clear_attack_and_nova_with_guardrail(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stats_file = tmp_path / "card_stats_lv11.json"
+    data: dict[str, Any] = {
+        "patch_version": "2026-12-25-auto-sync",
+        "base_level": 11,
+        "spells": {},
+        "tower_troops": {},
+        "troops": {
+            "26000038": {
+                "name": "Ice Golem",
+                "hp": 1315,
+                "shield_hp": 0,
+                "attack_damage": 0,
+                "area_or_nova_damage": 92,
+                "targets_air": True,
+                "swarm_clear_attacker": True,
+            },
+            "26000042": {
+                "name": "Electro Wizard",
+                "hp": 714,
+                "shield_hp": 0,
+                "attack_damage": 115,
+                "area_or_nova_damage": 192,
+                "targets_air": True,
+                "swarm_clear_attacker": True,
+            },
+            "26000084": {
+                "name": "Electro Spirit",
+                "hp": 215,
+                "shield_hp": 0,
+                "attack_damage": 99,
+                "targets_air": True,
+                "swarm_clear_attacker": True,
+            },
+        },
+    }
+    stats_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    _mock_parse_route({
+        "Ice Golem": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage per second", "Death Damage"],
+            [["11", "1315", "200", "36", "84"]],  # attack_damage=0 skipped; death dmg updated
+        ),
+        "Electro Wizard": _html_table(
+            ["Level", "Hitpoints", "Damage", "Damage per second", "Zap Damage"],
+            [["11", "714", "117 x2 (234)", "128", "999"]],  # valid atk, vandal zap spike
+        ),
+        "Electro Spirit": _html_table(
+            ["Level", "Hitpoints", "Damage"],
+            [["11", "215", "0"]],  # rejected zero damage
+        ),
+    })
+
+    with caplog.at_level("WARNING", logger="sync_card_stats"):
+        changes = sync.sync_card_stats(stats_file, dry_run=False)
+
+    updated = json.loads(stats_file.read_text(encoding="utf-8"))
+    assert updated["troops"]["26000038"]["attack_damage"] == 0
+    assert updated["troops"]["26000038"]["area_or_nova_damage"] == 84
+    assert updated["troops"]["26000042"]["attack_damage"] == 117
+    assert updated["troops"]["26000042"]["area_or_nova_damage"] == 192  # kept
+    assert updated["troops"]["26000084"]["attack_damage"] == 99  # kept
+    assert len(changes) == 2
+    assert len(caplog.records) == 2
+    assert all("REJECTED" in rec.message for rec in caplog.records)
