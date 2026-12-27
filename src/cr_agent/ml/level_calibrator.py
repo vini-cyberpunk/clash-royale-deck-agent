@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
+from cr_agent.ml.bilinear import SkewSymmetricBilinearModel
 from cr_agent.ml.features import (
     LEVEL_DIFF_FEATURE_NAMES,
     Float32Array,
@@ -22,6 +23,7 @@ from cr_agent.ml.features import (
 from cr_agent.ml.synergy_lgbm import SynergyLightGBMModel
 
 CalibratorBackend = Literal["lightgbm", "logistic"]
+BaseMatchupModel = SynergyLightGBMModel | SkewSymmetricBilinearModel
 
 
 class LevelCalibratorModel:
@@ -29,7 +31,7 @@ class LevelCalibratorModel:
 
     def __init__(
         self,
-        base_model: SynergyLightGBMModel,
+        base_model: BaseMatchupModel,
         *,
         backend: CalibratorBackend = "lightgbm",
         random_state: int = 42,

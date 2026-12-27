@@ -22,9 +22,12 @@ from sklearn.preprocessing import StandardScaler
 
 from cr_agent.domain.cards import CARD_REGISTRY, CardRole, deck_average_elixir, get_card_metadata
 from cr_agent.domain.synergy import four_card_cycle_cost as _four_card_cycle_cost
+from cr_agent.ml.bilinear import SkewSymmetricBilinearModel
 from cr_agent.ml.features import Float32Array, Float64Array
 from cr_agent.ml.synergy_lgbm import SynergyLightGBMModel
 from cr_agent.scoring.evaluator import MetaDeck
+
+EqualLevelBackend = SynergyLightGBMModel | SkewSymmetricBilinearModel
 
 VALIDITY_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "avg_elixir",
@@ -363,16 +366,16 @@ class DeckValidityGate:
 
 
 class HybridSynergyScorer:
-    """Combines LightGBM matchup strength with ``DeckValidityGate`` gating.
+    """Combines equal-level matchup strength with ``DeckValidityGate`` gating.
 
-    Implements both Phase 2's ``SynergyScorer`` protocol (``score(deck)``) and
-    Phase 3A's ``EqualLevelMatchupModel`` protocol (``predict_proba(df)``,
-    ``score_single_deck(deck)``, ``seen_deck_keys``).
+    Supports both ``SkewSymmetricBilinearModel`` (default) and legacy
+    ``SynergyLightGBMModel`` artifacts. Implements Phase 2's ``SynergyScorer``
+    protocol and Phase 3A's ``EqualLevelMatchupModel`` protocol.
     """
 
     def __init__(
         self,
-        matchup_model: SynergyLightGBMModel,
+        matchup_model: EqualLevelBackend,
         validity_gate: DeckValidityGate,
     ) -> None:
         self.matchup_model = matchup_model
@@ -390,8 +393,14 @@ class HybridSynergyScorer:
         validity_gate_path: Path,
     ) -> HybridSynergyScorer:
         """Load both joblib artifacts from disk and construct a ``HybridSynergyScorer``."""
+        loaded = joblib.load(synergy_model_path)
+        if not isinstance(loaded, (SkewSymmetricBilinearModel, SynergyLightGBMModel)):
+            raise TypeError(
+                f"Expected SkewSymmetricBilinearModel or SynergyLightGBMModel in "
+                f"{synergy_model_path}, got {type(loaded).__name__}"
+            )
         return cls(
-            SynergyLightGBMModel.load(synergy_model_path),
+            loaded,
             DeckValidityGate.load(validity_gate_path),
         )
 

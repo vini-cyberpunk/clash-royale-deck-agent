@@ -1,5 +1,6 @@
 """Pure-CPU LightGBM synergy, matchup, and level-disparity baseline models."""
 
+from cr_agent.ml.bilinear import SkewSymmetricBilinearModel
 from cr_agent.ml.evaluation import build_anti_bullshit_benchmark, run_error_analysis
 from cr_agent.ml.features import (
     CARD_IDS_VOCAB,
@@ -42,6 +43,7 @@ __all__ = [
     "MatchupReport",
     "PairwiseCooccurrenceStats",
     "PairwiseSynergyStats",
+    "SkewSymmetricBilinearModel",
     "SynergyLightGBMModel",
     "analyze_lineup_coverage",
     "build_anti_bullshit_benchmark",

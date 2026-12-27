@@ -6,17 +6,20 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pandas as pd
 import typer
 
+from cr_agent.ml.bilinear import SkewSymmetricBilinearModel
 from cr_agent.ml.evaluation import run_error_analysis
 from cr_agent.ml.level_calibrator import CalibratorBackend, LevelCalibratorModel
 from cr_agent.ml.synergy_lgbm import CalibrationMethod, SynergyLightGBMModel
 from cr_agent.ml.validity_gate import DeckValidityGate, HybridSynergyScorer
 from cr_agent.optimizer.solver import load_seed_meta_decks
 from cr_agent.scoring.evaluator import MetaDeck
+
+ModelArch = Literal["bilinear", "lgbm"]
 
 app = typer.Typer(
     add_completion=False,
@@ -100,18 +103,29 @@ def train_and_evaluate(
     *,
     models_dir: Path = _DEFAULT_MODELS_DIR,
     val_fraction: float = 0.2,
+    model_arch: ModelArch = "bilinear",
     calibration_method: CalibrationMethod = "temperature",
-    calibrator_backend: CalibratorBackend = "lightgbm",
+    calibrator_backend: CalibratorBackend = "logistic",
 ) -> dict[str, Any]:
-    """Train Model A + optional Model B, save artifacts, and return the error report."""
+    """Train Model A + optional Model B, save artifacts, and return the error report.
+
+    The default ``bilinear`` architecture learns a strictly anti-symmetric skew-symmetric
+    card-vs-card counter matrix with a 3-way chronological ``train / cal / untouched test``
+    split, keeping ``synergy_lgbm.joblib`` as the artifact filename for compatibility.
+    """
     equal_df = matches_df[matches_df["pool"] == "equal_level"].reset_index(drop=True)
     unequal_df = matches_df[matches_df["pool"] == "unequal_level"].reset_index(drop=True)
 
     if equal_df.empty:
         raise ValueError("No equal_level matches found; cannot train Model A")
 
-    model_a = SynergyLightGBMModel(calibration_method=calibration_method)
-    train_equal_df, val_equal_df = model_a.fit(equal_df, val_fraction=val_fraction)
+    model_a: SkewSymmetricBilinearModel | SynergyLightGBMModel
+    if model_arch == "bilinear":
+        model_a = SkewSymmetricBilinearModel()
+        train_equal_df, val_equal_df = model_a.fit(equal_df, val_fraction=val_fraction)
+    else:
+        model_a = SynergyLightGBMModel(calibration_method=calibration_method)
+        train_equal_df, val_equal_df = model_a.fit(equal_df, val_fraction=val_fraction)
     model_a.save(models_dir / "synergy_lgbm.joblib")
 
     validity_gate = DeckValidityGate()
@@ -163,17 +177,24 @@ def main(
         float,
         typer.Option("--val-fraction", min=0.05, max=0.5, help="Temporal validation fraction."),
     ] = 0.2,
+    model_arch: Annotated[
+        ModelArch,
+        typer.Option(
+            "--arch",
+            help="Model A architecture ('bilinear' [default] or 'lgbm').",
+        ),
+    ] = "bilinear",
     calibration: Annotated[
         CalibrationMethod,
         typer.Option(
             "--calibration",
-            help="Model A calibration method ('temperature' or 'isotonic').",
+            help="LightGBM calibration method ('temperature' or 'isotonic').",
         ),
     ] = "temperature",
     calibrator_backend: Annotated[
         CalibratorBackend,
-        typer.Option("--calibrator-backend", help="Model B backend ('lightgbm' or 'logistic')."),
-    ] = "lightgbm",
+        typer.Option("--calibrator-backend", help="Model B backend ('logistic' or 'lightgbm')."),
+    ] = "logistic",
 ) -> None:
     """Train Model A + Model B and emit JSON + terminal Error Analysis Report."""
     if not matches_path.exists():
@@ -187,6 +208,7 @@ def main(
         meta_decks,
         models_dir=models_dir,
         val_fraction=val_fraction,
+        model_arch=model_arch,
         calibration_method=calibration,
         calibrator_backend=calibrator_backend,
     )
