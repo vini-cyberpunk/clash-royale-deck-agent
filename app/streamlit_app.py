@@ -37,10 +37,12 @@ from cr_agent.feedback.store import (
     hash_player_tag,
     submit_feedback,
 )
+from cr_agent.ml.level_calibrator import LevelCalibratorModel
 from cr_agent.ml.matchups import (
     MatchupReport,
     analyze_lineup_coverage,
     compute_archetype_matchups,
+    rerank_lineups_by_coverage,
 )
 from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, CardRarity, PlayerProfile
@@ -859,6 +861,18 @@ def _load_scorer() -> SynergyScorer | None:
     return None
 
 
+@st.cache_resource
+def _load_level_calibrator() -> LevelCalibratorModel | None:
+    for base_dir in (_ARTIFACTS_DIR, _MODELS_DIR):
+        cal_path = base_dir / "level_calibrator.joblib"
+        if cal_path.exists():
+            try:
+                return LevelCalibratorModel.load(cal_path)
+            except (OSError, TypeError, ValueError):
+                return None
+    return None
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _fetch_live_player_raw(
     tag: str,
@@ -956,6 +970,7 @@ def _render_deck_card_html(
     slot_label: str | None = None,
     personalization_strength: float = 0.0,
     boost_min_level: int | None = None,
+    est_meta_wr: float | None = None,
 ) -> str:
     safe_name = html.escape(deck.name)
     safe_arch = html.escape(deck.archetype.value)
@@ -1084,6 +1099,12 @@ def _render_deck_card_html(
         )
         flag_chips.append(
             f'<span class="cr-flag-chip warn">⚡ {html.escape(short_anti + extra)}</span>'
+        )
+    if est_meta_wr is not None:
+        wr_pct = round(est_meta_wr * 100)
+        wr_cls = "ok" if wr_pct >= 50 else ("warn" if wr_pct >= 40 else "bad")
+        flag_chips.append(
+            f'<span class="cr-flag-chip {wr_cls}">🎯 Est. WR ~{wr_pct}%</span>'
         )
     flags_html = f'<div class="cr-deck-flags">{"".join(flag_chips)}</div>'
 
@@ -1541,6 +1562,7 @@ def _render_single_deck_tile(
     matchup_report: MatchupReport | None = None,
     personalization_strength: float = 0.0,
     boost_min_level: int | None = None,
+    est_meta_wr: float | None = None,
 ) -> None:
     ordered_ids = order_deck_slots(
         deck.card_ids,
@@ -1559,6 +1581,7 @@ def _render_single_deck_tile(
             slot_label=slot_label,
             personalization_strength=personalization_strength,
             boost_min_level=boost_min_level,
+            est_meta_wr=est_meta_wr,
         ),
         unsafe_allow_html=True,
     )
@@ -1615,6 +1638,7 @@ def main() -> None:
         st.toast("Refreshing live player data...", icon="🔄")
 
     scorer = _load_scorer()
+    level_calibrator = _load_level_calibrator()
     freshness_label = _load_meta_freshness_label()
     freshness_html = (
         f'<span class="cr-freshness-pill">{html.escape(freshness_label)}</span>'
@@ -2202,10 +2226,11 @@ def main() -> None:
             matchup_cache: dict[tuple[Any, ...], MatchupReport] = st.session_state[
                 "matchup_cache"
             ]
-            for sol in result.solutions:
-                s = sol.set_score
-                matchup_reports: dict[str, MatchupReport] = {}
-                if isinstance(scorer, HybridSynergyScorer):
+            # Precompute matchup reports and softly rerank 2+/4-deck lineups by coverage.
+            all_matchup_reports: dict[int, dict[str, MatchupReport]] = {}
+            if isinstance(scorer, HybridSynergyScorer):
+                for sol in result.solutions:
+                    per_sol: dict[str, MatchupReport] = {}
                     for d_item in sol.decks:
                         m_key = (
                             selected_corpus,
@@ -2220,10 +2245,66 @@ def main() -> None:
                                 m_key,
                                 compute_archetype_matchups(d_item, meta_decks, scorer),
                             )
-                        matchup_reports[d_item.deck_id] = matchup_cache[m_key]
+                        per_sol[d_item.deck_id] = matchup_cache[m_key]
+                    all_matchup_reports[sol.rank] = per_sol
+
+            ordered_solutions = list(result.solutions)
+            coverage_reordered = False
+            if (
+                effective_num_decks >= 2
+                and len(ordered_solutions) >= 2
+                and all_matchup_reports
+            ):
+                orig_top_id = tuple(d.deck_id for d in ordered_solutions[0].decks)
+                reports_by_rank = {
+                    rk: list(rmap.values()) for rk, rmap in all_matchup_reports.items()
+                }
+                reranked = rerank_lineups_by_coverage(ordered_solutions, reports_by_rank)
+                new_matchup_reports: dict[int, dict[str, MatchupReport]] = {}
+                rank_lookup = {
+                    tuple(d.deck_id for d in s_orig.decks): all_matchup_reports.get(
+                        s_orig.rank, {}
+                    )
+                    for s_orig in ordered_solutions
+                }
+                for s_new in reranked:
+                    new_matchup_reports[s_new.rank] = rank_lookup.get(
+                        tuple(d.deck_id for d in s_new.decks), {}
+                    )
+                ordered_solutions = reranked
+                all_matchup_reports = new_matchup_reports
+                coverage_reordered = (
+                    tuple(d.deck_id for d in ordered_solutions[0].decks) != orig_top_id
+                )
+
+            if coverage_reordered:
+                st.caption(
+                    "🛡️ Ordered by meta archetype coverage to avoid shared blind spots "
+                    "across all decks in Lineup #1."
+                )
+
+            target_int = max(11, min(16, round(playstyle.target_level)))
+            for sol in ordered_solutions:
+                s = sol.set_score
+                matchup_reports = all_matchup_reports.get(sol.rank, {})
 
                 if effective_num_decks == 1:
                     deck = sol.decks[0]
+                    est_wr = (
+                        level_calibrator.estimate_win_rate_vs_meta(
+                            deck,
+                            meta_decks,
+                            player_levels,
+                            tower_levels,
+                            target_level=target_int,
+                            min_card_level=effective_min_card_level,
+                        )
+                        if (
+                            level_calibrator is not None
+                            and mode is not ScoringMode.LEVEL_CAPPED
+                        )
+                        else None
+                    )
                     if is_arena2_only:
                         slot_label = f"Arena 2 · Option #{sol.rank}"
                         st.markdown(f"### Arena 2 Option #{sol.rank}")
@@ -2250,6 +2331,7 @@ def main() -> None:
                             matchup_report=matchup_reports.get(deck.deck_id),
                             personalization_strength=personalization_strength,
                             boost_min_level=effective_min_card_level,
+                            est_meta_wr=est_wr,
                         )
                 else:
                     st.markdown(
@@ -2258,8 +2340,15 @@ def main() -> None:
                         f"{sol.unique_card_count} unique cards)*"
                     )
                     if matchup_reports:
-                        for cov_warn in analyze_lineup_coverage(list(matchup_reports.values())):
-                            st.warning(f"Lineup counter alert: {cov_warn}")
+                        cov_warns = analyze_lineup_coverage(list(matchup_reports.values()))
+                        if cov_warns:
+                            for cov_warn in cov_warns:
+                                st.warning(f"Lineup counter alert: {cov_warn}")
+                        else:
+                            st.success(
+                                "✅ Full archetype coverage (at least one deck >= 47% vs every "
+                                "meta archetype)."
+                            )
                     grid_cols = st.columns(2)
                     for idx, deck in enumerate(sol.decks):
                         slot_boost = (
@@ -2267,6 +2356,21 @@ def main() -> None:
                             if slot_min_card_levels is not None
                             and idx < len(slot_min_card_levels)
                             else effective_min_card_level
+                        )
+                        est_wr = (
+                            level_calibrator.estimate_win_rate_vs_meta(
+                                deck,
+                                meta_decks,
+                                player_levels,
+                                tower_levels,
+                                target_level=target_int,
+                                min_card_level=slot_boost,
+                            )
+                            if (
+                                level_calibrator is not None
+                                and mode is not ScoringMode.LEVEL_CAPPED
+                            )
+                            else None
                         )
                         if game_format is GameFormat.SEASONAL_ARENA:
                             boost_tag = (
@@ -2289,6 +2393,7 @@ def main() -> None:
                                 matchup_report=matchup_reports.get(deck.deck_id),
                                 personalization_strength=personalization_strength,
                                 boost_min_level=slot_boost,
+                                est_meta_wr=est_wr,
                             )
 
             # --- 5-Second Feedback Card ---
