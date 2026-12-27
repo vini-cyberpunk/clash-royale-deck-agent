@@ -691,7 +691,8 @@ def test_breakpoint_decay_and_level_capped_exemption() -> None:
     assert b_gen.breakpoint_report.total_penalty == pytest.approx(2.6)
 
     expected_base_l = math.exp(-DEFAULT_LEVEL_DECAY_LAMBDA * b_gen.weighted_deficit)
-    expected_decayed_l = expected_base_l * math.exp(-BREAKPOINT_DECAY_RATE * 2.6)
+    # The Log Lv15 missing Lv16 Princess/Dart Goblin triggers extra exp(-0.16) fatal-miss decay.
+    expected_decayed_l = expected_base_l * math.exp(-BREAKPOINT_DECAY_RATE * 2.6) * math.exp(-0.16)
     assert b_gen.level_score == pytest.approx(expected_decayed_l, abs=1e-9)
     assert b_gen.level_score < expected_base_l
 

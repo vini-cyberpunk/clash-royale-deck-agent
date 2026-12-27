@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -100,6 +100,11 @@ _HEAVY_TANKS: Final[frozenset[int]] = _BEATDOWN_TANKS | frozenset({
 # Cards whose primary defensive role melts heavy tanks even if legacy ML role tags omit _TK.
 _EFFECTIVE_TANK_KILLER_IDS: Final[frozenset[int]] = frozenset({
     26000106,  # Ronin (melee parry tank-killer)
+})
+
+# Pure utility spells that deal zero damage and cannot substitute for a damaging small spell.
+_NON_DAMAGING_UTILITY_SPELLS: Final[frozenset[int]] = frozenset({
+    28000013,  # Clone
 })
 
 # Cheap swarm/bait-defense tools (<= 3 elixir splash units, small spells, or stall buildings).
@@ -222,25 +227,43 @@ def get_locked_card_ids(card_ids: Sequence[int]) -> frozenset[int]:
     return frozenset(locked)
 
 
-def compute_brick_probability(card_ids: Sequence[int]) -> float:
+def compute_brick_probability(
+    card_ids: Sequence[int],
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> float:
     """Return exact fraction of ``C(8, 4) = 70`` starting hands where all 4 cards cost >= 4."""
     if len(card_ids) < 4:
         return 0.0
     hands = list(itertools.combinations(card_ids, 4))
     bricked = 0
     for hand in hands:
-        costs = [get_card_metadata(int(cid)).elixir_cost for cid in hand]
+        costs = [
+            elixir_overrides[int(cid)]
+            if elixir_overrides is not None and int(cid) in elixir_overrides
+            else get_card_metadata(int(cid)).elixir_cost
+            for cid in hand
+        ]
         if all(cost is not None and cost >= 4 for cost in costs):
             bricked += 1
     return bricked / float(len(hands))
 
 
-def four_card_cycle_cost(card_ids: Sequence[int]) -> float:
+def four_card_cycle_cost(
+    card_ids: Sequence[int],
+    elixir_overrides: Mapping[int, int] | None = None,
+) -> float:
     """Return the minimum elixir cost of the cheapest 4 cards in ``card_ids``."""
     costs = sorted(
         float(cost)
         for cid in card_ids
-        if (cost := get_card_metadata(int(cid)).elixir_cost) is not None
+        if (
+            cost := (
+                elixir_overrides[int(cid)]
+                if elixir_overrides is not None and int(cid) in elixir_overrides
+                else get_card_metadata(int(cid)).elixir_cost
+            )
+        )
+        is not None
     )
     if not costs:
         return 14.0
@@ -255,10 +278,13 @@ def compute_tower_troop_synergy(
     tower_troop_id: int,
     card_ids: Sequence[int],
     archetype: DeckArchetype,
+    *,
+    elixir_overrides: Mapping[int, int] | None = None,
 ) -> float:
     """Return a ``[0.70, 1.00]`` fit score between a Tower Troop and a deck."""
-    metas = [get_card_metadata(int(cid)) for cid in card_ids]
-    avg_elixir = deck_average_elixir(card_ids)
+    ids = frozenset(int(cid) for cid in card_ids)
+    metas = [get_card_metadata(cid) for cid in ids]
+    avg_elixir = deck_average_elixir(card_ids, elixir_overrides=elixir_overrides)
 
     if tower_troop_id == _TOWER_PRINCESS_ID:
         if archetype in (
@@ -275,7 +301,8 @@ def compute_tower_troop_synergy(
         swarm_clear_count = sum(
             1
             for m in metas
-            if CardRole.SPLASH in m.roles or CardRole.SMALL_SPELL in m.roles
+            if CardRole.SPLASH in m.roles
+            or (CardRole.SMALL_SPELL in m.roles and m.id not in _NON_DAMAGING_UTILITY_SPELLS)
         )
         return 1.00 if swarm_clear_count >= 2 else 0.75
 
@@ -283,7 +310,7 @@ def compute_tower_troop_synergy(
         has_building_or_tk = any(
             CardRole.BUILDING in m.roles or CardRole.TANK_KILLER in m.roles
             for m in metas
-        )
+        ) or bool(ids & _EFFECTIVE_TANK_KILLER_IDS)
         is_fast_or_pressure = archetype in (
             DeckArchetype.CYCLE,
             DeckArchetype.BAIT,
@@ -312,12 +339,13 @@ def analyze_deck_synergy(
     archetype: DeckArchetype,
     *,
     is_substituted: bool = False,
+    elixir_overrides: Mapping[int, int] | None = None,
 ) -> SynergyReport:
     """Run positive motif detection, anti-synergy checks, and the 7-check audit."""
     ids = frozenset(int(c) for c in card_ids)
     metas = [get_card_metadata(cid) for cid in ids]
-    cycle_cost = round(four_card_cycle_cost(card_ids), 2)
-    brick_prob = compute_brick_probability(card_ids)
+    cycle_cost = round(four_card_cycle_cost(card_ids, elixir_overrides=elixir_overrides), 2)
+    brick_prob = compute_brick_probability(card_ids, elixir_overrides=elixir_overrides)
 
     # --- Positive Synergy Motifs ---
     motifs: list[str] = []
@@ -380,7 +408,10 @@ def analyze_deck_synergy(
         "tank_killer": any(CardRole.TANK_KILLER in m.roles for m in metas)
         or bool(ids & _EFFECTIVE_TANK_KILLER_IDS),
         "splash_clear": any(CardRole.SPLASH in m.roles for m in metas),
-        "small_spell": any(CardRole.SMALL_SPELL in m.roles for m in metas),
+        "small_spell": any(
+            CardRole.SMALL_SPELL in m.roles and m.id not in _NON_DAMAGING_UTILITY_SPELLS
+            for m in metas
+        ),
         "big_spell": any(CardRole.BIG_SPELL in m.roles for m in metas),
         "reset_or_building": bool(ids & _RESET_TOOLS)
         or any(CardRole.BUILDING in m.roles for m in metas),
@@ -394,7 +425,9 @@ def analyze_deck_synergy(
     if not check_results["win_condition"]:
         anti_synergies.append("Deck lacks a win condition")
         structural_penalty += 0.25
-    has_any_spell = any(m.is_spell for m in metas)
+    has_any_spell = any(
+        m.is_spell and m.id not in _NON_DAMAGING_UTILITY_SPELLS for m in metas
+    )
     if not has_any_spell:
         anti_synergies.append("Deck has no spells")
         structural_penalty += 0.25
@@ -408,13 +441,16 @@ def analyze_deck_synergy(
         anti_synergies.append("Deck lacks a tank killer, reset, or defensive building")
         structural_penalty += 0.15
 
-    avg_elixir = deck_average_elixir(card_ids)
+    avg_elixir = deck_average_elixir(card_ids, elixir_overrides=elixir_overrides)
     cheap_bait_answers = len(ids & _CHEAP_BAIT_DEFENSE_IDS)
     if avg_elixir >= 3.85 and (not check_results["small_spell"] or cheap_bait_answers <= 1):
         anti_synergies.append(
             f"Heavy elixir curve ({avg_elixir:.2f}) with weak cheap bait/cycle defense"
         )
         structural_penalty += 0.12
+    if avg_elixir >= 4.00 and not check_results["reset_or_building"]:
+        anti_synergies.append("Heavy deck lacks reset or defensive building")
+        structural_penalty += 0.10
 
     check_ratio = len(checks_passed) / float(len(ESSENTIAL_DECK_CHECKS))
     motif_bonus = min(0.25, 0.10 * len(motifs))

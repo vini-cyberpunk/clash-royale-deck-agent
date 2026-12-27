@@ -237,19 +237,19 @@ def test_model_a_symmetry_persistence_and_evaluator_plugin(tmp_path: Path) -> No
     )
     assert breakdown.synergy_report is not None
     raw_s = scorer.score(common_deck)
-    severe_n = sum(
-        1
-        for msg in breakdown.synergy_report.anti_synergies
-        if msg.startswith(
+    severe_penalty = 0.0
+    for msg in breakdown.synergy_report.anti_synergies:
+        if msg.startswith(("Deck lacks a win condition", "Deck has no spells")):
+            severe_penalty += 0.20
+        elif msg.startswith(
             (
-                "Deck lacks a win condition",
-                "Deck has no spells",
                 "Deck lacks a tank killer, reset, or defensive building",
+                "Heavy deck lacks reset or defensive building",
                 "Heavy elixir curve",
                 "High starting-hand brick risk",
             )
-        )
-    )
+        ):
+            severe_penalty += 0.08
     expected_s = (
         raw_s
         if raw_s < 0.05
@@ -259,7 +259,7 @@ def test_model_a_symmetry_persistence_and_evaluator_plugin(tmp_path: Path) -> No
                 1.0,
                 0.75 * raw_s
                 + 0.25 * breakdown.synergy_report.domain_synergy_score
-                - 0.08 * severe_n,
+                - severe_penalty,
             ),
         )
     )

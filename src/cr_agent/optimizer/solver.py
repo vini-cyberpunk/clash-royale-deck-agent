@@ -165,8 +165,10 @@ class OptimizerConfig(BaseModel):
     mode: ScoringMode | WeightPreset = ScoringMode.BALANCED
     personalization_strength: float = Field(default=0.0, ge=0.0, le=1.0)
     min_card_level: int | None = Field(default=None, ge=1, le=16)
+    min_owned_card_level: int | None = Field(default=None, ge=1, le=16)
     slot_min_card_levels: tuple[int | None, ...] | None = None
     diverse_alternatives: bool = True
+    require_complete_deck: bool = True
     top_k: int = Field(default=1, ge=1)
     max_candidates: int = Field(default=300, ge=1)
     max_time_seconds: float = Field(default=10.0, gt=0.0)
@@ -319,16 +321,40 @@ def load_seed_meta_decks(path: Path | None = None) -> list[MetaDeck]:
     return [MetaDeck.model_validate(item) for item in payload]
 
 
+_INCOMPLETE_DECK_MARKERS: Final[tuple[str, ...]] = (
+    "Deck lacks a win condition",
+    "Deck has no spells",
+)
+
+
+def _is_incomplete_deck(breakdown: DeckScoreBreakdown) -> bool:
+    if breakdown.synergy_report is None:
+        return False
+    return any(
+        msg.startswith(_INCOMPLETE_DECK_MARKERS)
+        for msg in breakdown.synergy_report.anti_synergies
+    )
+
+
 def _filter_candidates(
     breakdowns: Sequence[DeckScoreBreakdown],
     config: OptimizerConfig,
+    *,
+    min_required: int = 1,
 ) -> list[DeckScoreBreakdown]:
-    return [
+    base = [
         b
         for b in breakdowns
         if b.archetype not in config.excluded_archetypes
         and not (set(b.card_ids) & config.excluded_cards)
     ]
+    if not config.require_complete_deck:
+        return base
+    complete = [b for b in base if not _is_incomplete_deck(b)]
+    # Gracefully fall back if a tiny collection or heavy bans cannot meet the format count.
+    if len(complete) >= min_required:
+        return complete
+    return base
 
 
 def _prune_candidates_stratified(
@@ -440,7 +466,7 @@ def solve_from_breakdowns(
     """Solve for Top-K disjoint ``num_decks`` sets directly from pre-scored breakdowns."""
     cfg = config if config is not None else OptimizerConfig()
     n_decks = cfg.effective_num_decks
-    filtered = _filter_candidates(breakdowns, cfg)
+    filtered = _filter_candidates(breakdowns, cfg, min_required=n_decks)
 
     if n_decks == 1:
         single_candidates = [
@@ -550,31 +576,44 @@ def solve_from_breakdowns(
         status = cp_model.INFEASIBLE
         status_name = "INFEASIBLE"
         if cfg.diverse_alternatives and previous_sets:
-            # Try enforcing the strict diversity cut against every prior solution first.
-            trial_lit = model.new_bool_var(f"strict_div_{rank}")
-            last_chosen = previous_sets[-1]
-            model.add(
-                sum(x_vars[idx] for idx in last_chosen) <= strict_overlap
-            ).only_enforce_if(trial_lit)
+            # Try enforcing the strict diversity cut against EVERY prior solution first,
+            # so Rank 3 cannot bounce back to sharing 3+ decks with Rank 1.
+            rank_lits: list[cp_model.IntVar] = []
+            for prev_idx, prev_chosen in enumerate(previous_sets):
+                lit = model.new_bool_var(f"strict_div_{rank}_{prev_idx}")
+                model.add(
+                    sum(x_vars[idx] for idx in prev_chosen) <= strict_overlap
+                ).only_enforce_if(lit)
+                rank_lits.append(lit)
             model.clear_assumptions()
-            for lit in (*active_strict_lits, trial_lit):
+            for lit in (*active_strict_lits, *rank_lits):
                 model.add_assumption(lit)
             status = solver.solve(model)
             status_name = solver.status_name(status)
             if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                active_strict_lits.append(trial_lit)
+                active_strict_lits.extend(rank_lits)
             else:
-                # Relax cleanly to the unconditional exact-set cut (<= n_decks - 1).
+                # Fallback 1: enforce strict diversity against the immediately preceding set only.
+                last_lit = rank_lits[-1]
                 model.clear_assumptions()
-                for lit in active_strict_lits:
+                for lit in (*active_strict_lits, last_lit):
                     model.add_assumption(lit)
                 status = solver.solve(model)
                 status_name = solver.status_name(status)
-                if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and active_strict_lits:
+                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    active_strict_lits.append(last_lit)
+                else:
+                    # Fallback 2: relax cleanly to the unconditional exact-set cut.
                     model.clear_assumptions()
-                    active_strict_lits.clear()
+                    for lit in active_strict_lits:
+                        model.add_assumption(lit)
                     status = solver.solve(model)
                     status_name = solver.status_name(status)
+                    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and active_strict_lits:
+                        model.clear_assumptions()
+                        active_strict_lits.clear()
+                        status = solver.solve(model)
+                        status_name = solver.status_name(status)
         else:
             model.clear_assumptions()
             status = solver.solve(model)
@@ -645,7 +684,7 @@ def solve_slot_assigned_from_breakdowns(
 
     pruned_slots = [
         _prune_candidates_stratified(
-            _filter_candidates(slot_list, cfg),
+            _filter_candidates(slot_list, cfg, min_required=1),
             max(n_slots, cfg.max_candidates),
         )
         for slot_list in slot_breakdowns
@@ -716,30 +755,42 @@ def solve_slot_assigned_from_breakdowns(
         status = cp_model.INFEASIBLE
         status_name = "INFEASIBLE"
         if cfg.diverse_alternatives and seen_any:
-            trial_lit = model.new_bool_var(f"strict_slot_div_{rank}")
-            last_deck_ids = [d.deck_id for d in solutions[-1].decks]
-            overlap_vars = [
-                var for did in last_deck_ids for var in deck_id_to_vars.get(did, ())
-            ]
-            model.add(sum(overlap_vars) <= strict_overlap).only_enforce_if(trial_lit)
+            rank_lits = []
+            for prev_idx, prev_sol in enumerate(solutions):
+                lit = model.new_bool_var(f"strict_slot_div_{rank}_{prev_idx}")
+                prev_deck_ids = [d.deck_id for d in prev_sol.decks]
+                overlap_vars = [
+                    var for did in prev_deck_ids for var in deck_id_to_vars.get(did, ())
+                ]
+                model.add(sum(overlap_vars) <= strict_overlap).only_enforce_if(lit)
+                rank_lits.append(lit)
             model.clear_assumptions()
-            for lit in (*active_strict_lits, trial_lit):
+            for lit in (*active_strict_lits, *rank_lits):
                 model.add_assumption(lit)
             status = solver.solve(model)
             status_name = solver.status_name(status)
             if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                active_strict_lits.append(trial_lit)
+                active_strict_lits.extend(rank_lits)
             else:
+                last_lit = rank_lits[-1]
                 model.clear_assumptions()
-                for lit in active_strict_lits:
+                for lit in (*active_strict_lits, last_lit):
                     model.add_assumption(lit)
                 status = solver.solve(model)
                 status_name = solver.status_name(status)
-                if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and active_strict_lits:
+                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    active_strict_lits.append(last_lit)
+                else:
                     model.clear_assumptions()
-                    active_strict_lits.clear()
+                    for lit in active_strict_lits:
+                        model.add_assumption(lit)
                     status = solver.solve(model)
                     status_name = solver.status_name(status)
+                    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and active_strict_lits:
+                        model.clear_assumptions()
+                        active_strict_lits.clear()
+                        status = solver.solve(model)
+                        status_name = solver.status_name(status)
         else:
             model.clear_assumptions()
             status = solver.solve(model)
@@ -792,6 +843,25 @@ def solve_slot_assigned_from_breakdowns(
     return re_ranked, final_status
 
 
+def _filter_breakdowns_by_min_owned_level(
+    breakdowns: Sequence[DeckScoreBreakdown],
+    profile: PlayerProfile,
+    min_owned_card_level: int | None,
+) -> list[DeckScoreBreakdown]:
+    if min_owned_card_level is None:
+        return list(breakdowns)
+    levels = {
+        card.id: card.normalized_level
+        for card in profile.cards
+        if card.normalized_level is not None
+    }
+    return [
+        deck
+        for deck in breakdowns
+        if all((levels.get(cid) or 0) >= min_owned_card_level for cid in deck.card_ids)
+    ]
+
+
 def optimize_deck_sets(
     decks: Sequence[MetaDeck],
     profile: PlayerProfile,
@@ -821,7 +891,9 @@ def optimize_deck_sets(
                 personalization_strength=cfg.personalization_strength,
                 min_card_level=lvl,
             )
-            scored_by_level[lvl] = sc_lvl
+            scored_by_level[lvl] = _filter_breakdowns_by_min_owned_level(
+                sc_lvl, profile, cfg.min_owned_card_level
+            )
             rejected_union.update(rej_lvl)
         slot_lists = [scored_by_level[lvl] for lvl in cfg.slot_min_card_levels]
         solutions, status = solve_slot_assigned_from_breakdowns(slot_lists, config=cfg)
@@ -844,6 +916,7 @@ def optimize_deck_sets(
         personalization_strength=cfg.personalization_strength,
         min_card_level=cfg.min_card_level,
     )
+    scored = _filter_breakdowns_by_min_owned_level(scored, profile, cfg.min_owned_card_level)
     solutions, status = solve_from_breakdowns(scored, config=cfg)
     return OptimizationResult(
         solutions=tuple(solutions),

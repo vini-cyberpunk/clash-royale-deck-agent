@@ -497,3 +497,92 @@ def test_diverse_single_and_multi_deck_top_k_and_slot_boost() -> None:
         assert sol.unique_card_count == 16
         # Arena 2 slot must have no card deficit larger than 1.0 against target Lv16.
         assert all(v <= 1.0 + 1e-6 for v in sol.decks[1].level_deficits.values())
+
+
+def test_min_owned_card_level_strict_filter() -> None:
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+    seed_decks = load_seed_meta_decks()
+    levels = {c.id: c.normalized_level for c in player.cards if c.normalized_level is not None}
+
+    res = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.LADDER,
+            min_owned_card_level=14,
+            top_k=3,
+        ),
+    )
+    assert res.status == "OPTIMAL"
+    assert res.solutions
+    for sol in res.solutions:
+        assert all((levels.get(cid) or 0) >= 14 for cid in sol.decks[0].card_ids)
+
+    res_impossible = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.CLAN_WAR,
+            min_owned_card_level=16,
+            top_k=1,
+        ),
+    )
+    assert res_impossible.status == "INFEASIBLE"
+    assert res_impossible.solutions == ()
+
+
+def test_require_complete_deck_filters_zero_spell_decks_with_fallback() -> None:
+    from cr_agent.domain.synergy import SynergyReport
+
+    complete = _synthetic_breakdown(
+        "complete",
+        (26000021, 26000014, 26000001, 27000000, 26000030, 26000010, 28000000, 28000011),
+        DeckArchetype.CYCLE,
+        62.0,
+    ).model_copy(
+        update={
+            "synergy_report": SynergyReport(
+                four_card_cycle_cost=7.0,
+                domain_synergy_score=0.7,
+            )
+        }
+    )
+    no_spell = _synthetic_breakdown(
+        "no_spell",
+        (26000000, 26000002, 26000003, 26000004, 26000005, 26000006, 26000007, 26000008),
+        DeckArchetype.BAIT,
+        95.0,
+    ).model_copy(
+        update={
+            "synergy_report": SynergyReport(
+                anti_synergies=("Deck has no spells",),
+                four_card_cycle_cost=12.0,
+                domain_synergy_score=0.2,
+            )
+        }
+    )
+
+    sols_strict, status_strict = solve_from_breakdowns(
+        [no_spell, complete],
+        OptimizerConfig(game_format=GameFormat.LADDER, require_complete_deck=True),
+    )
+    assert status_strict == "OPTIMAL"
+    assert sols_strict[0].decks[0].deck_id == "complete"
+
+    sols_allow, _ = solve_from_breakdowns(
+        [no_spell, complete],
+        OptimizerConfig(game_format=GameFormat.LADDER, require_complete_deck=False),
+    )
+    assert sols_allow[0].decks[0].deck_id == "no_spell"
+
+    sols_fallback, status_fb = solve_from_breakdowns(
+        [no_spell],
+        OptimizerConfig(game_format=GameFormat.LADDER, require_complete_deck=True),
+    )
+    assert status_fb == "OPTIMAL"
+    assert sols_fallback[0].decks[0].deck_id == "no_spell"

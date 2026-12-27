@@ -382,3 +382,46 @@ def test_heavy_weak_bait_defense_and_missing_core_defense_penalties() -> None:
     assert all(
         "tank killer, reset, or defensive building" not in s for s in ronin_rep.anti_synergies
     )
+    assert any(
+        "Heavy deck lacks reset or defensive building" in s for s in ronin_rep.anti_synergies
+    )
+
+
+def test_clone_only_does_not_satisfy_spell_checks_and_ronin_duchess_synergy() -> None:
+    from cr_agent.domain.synergy import compute_tower_troop_synergy
+
+    clone_only = (
+        26000003,  # Giant (5)
+        26000014,  # Musketeer (4)
+        26000015,  # Baby Dragon (4)
+        26000018,  # Mini P.E.K.K.A (4)
+        26000011,  # Valkyrie (4)
+        26000010,  # Skeletons (1)
+        26000001,  # Archers (3)
+        28000013,  # Clone (3) - zero-damage utility spell
+    )
+    rep = analyze_deck_synergy(clone_only, DeckArchetype.BEATDOWN)
+    assert "small_spell" in rep.checks_missing
+    assert "Deck has no spells" in rep.anti_synergies
+
+    # Ronin grants tank-killer synergy for Dagger Duchess on a heavy non-TK deck.
+    ronin_heavy = (
+        26000051,  # Ram Rider (5)
+        26000055,  # Mega Knight (7)
+        26000093,  # Little Prince (3)
+        26000095,  # Goblin Demolisher (4)
+        26000106,  # Ronin (5)
+        28000016,  # Heal Spirit (1)
+        28000017,  # Giant Snowball (2)
+        28000023,  # Void (5)
+    )
+    assert compute_tower_troop_synergy(159000002, ronin_heavy, DeckArchetype.BRIDGE_SPAM) == 0.98
+
+    # Elixir overrides propagate into 4-card cycle cost and brick probability.
+    override_rep = analyze_deck_synergy(
+        ronin_heavy,
+        DeckArchetype.BRIDGE_SPAM,
+        elixir_overrides={28000016: 5, 28000017: 5, 26000093: 5},
+    )
+    assert override_rep.brick_probability == pytest.approx(1.0)
+    assert override_rep.four_card_cycle_cost == pytest.approx(19.0)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Final, Protocol, runtime_checkable
@@ -40,6 +41,10 @@ DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE: Final[float] = 0.50
 DEFAULT_LEVEL_DECAY_LAMBDA: Final[float] = 0.35
 _SWAP_META_SHRINK_FACTOR: Final[float] = 0.80
 _SWAP_SYNERGY_PENALTY: Final[float] = 0.10
+_FATAL_SMALL_SPELL_EXTRA_DECAY: Final[float] = 0.16
+_FATAL_SMALL_SPELL_TARGET_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<!Spear )\b(?:Goblin Barrel|Goblins|Goblin Gang|Princess|Dart Goblin)\b"
+)
 
 _SUB_MIN_ELIXIR: Final[float] = 2.4
 _SUB_MAX_ELIXIR: Final[float] = 4.6
@@ -115,11 +120,11 @@ WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
 
 # Level-safe Clan War / Duel preset so Decks 3 and 4 aren't filled with unplayable Lv12-13 cards.
 WAR_BALANCED_PRESET: Final[WeightPreset] = WeightPreset(
-    meta=0.25,
-    level=0.42,
-    evo_tower=0.15,
+    meta=0.22,
+    level=0.43,
+    evo_tower=0.14,
     affinity=0.00,
-    synergy=0.18,
+    synergy=0.21,
 )
 
 
@@ -239,15 +244,20 @@ def empirical_bayes_win_rate(
     return (wins + prior_matches * prior_winrate) / (matches + prior_matches)
 
 
-def _percentile_ranks(values: Mapping[str, float]) -> dict[str, float]:
-    all_values = list(values.values())
-    denom = float(len(all_values) - 1)
-    percentiles: dict[str, float] = {}
-    for key, value in values.items():
-        below = sum(1 for v in all_values if v < value)
-        equal = sum(1 for v in all_values if math.isclose(v, value, abs_tol=1e-12))
-        percentiles[key] = (below + 0.5 * (equal - 1)) / denom
-    return percentiles
+def _rank_against_reference(
+    value: float,
+    ref_values: Sequence[float],
+    *,
+    is_member: bool,
+) -> float:
+    n_ref = len(ref_values)
+    if n_ref <= 1:
+        return 0.5
+    below = sum(1 for v in ref_values if v < value)
+    equal = sum(1 for v in ref_values if math.isclose(v, value, abs_tol=1e-12))
+    if is_member or equal > 0:
+        return max(0.0, min(1.0, (below + 0.5 * max(0, equal - 1)) / float(n_ref - 1)))
+    return max(0.0, min(1.0, (below + 0.5 * equal) / float(n_ref)))
 
 
 def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
@@ -255,20 +265,32 @@ def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
 
     Blends ``0.65 * pct_rank(eb_win_rate_m150) + 0.35 * pct_rank(log1p(matches))``
     so high-volume proven decks outrank low-sample win-streak noise.
+
+    When synthetic substituted variants are present alongside real meta decks,
+    ranks are anchored strictly to the real unsubstituted corpus so variant
+    expansion never drifts real-deck ``M`` percentiles.
     """
     if not decks:
         return {}
     if len(decks) == 1:
         return {decks[0].deck_id: 0.5}
 
-    rates = {deck.deck_id: empirical_bayes_win_rate(deck.wins, deck.matches) for deck in decks}
-    log_matches = {deck.deck_id: math.log1p(deck.matches) for deck in decks}
-    rate_pcts = _percentile_ranks(rates)
-    pop_pcts = _percentile_ranks(log_matches)
-    return {
-        deck.deck_id: 0.65 * rate_pcts[deck.deck_id] + 0.35 * pop_pcts[deck.deck_id]
-        for deck in decks
-    }
+    base_decks = [d for d in decks if not d.is_substituted and d.substitutions_count == 0]
+    ref_decks = base_decks if len(base_decks) >= 2 else list(decks)
+    ref_ids = {d.deck_id for d in ref_decks}
+
+    ref_rates = [empirical_bayes_win_rate(d.wins, d.matches) for d in ref_decks]
+    ref_log_matches = [math.log1p(d.matches) for d in ref_decks]
+
+    percentiles: dict[str, float] = {}
+    for deck in decks:
+        rate = empirical_bayes_win_rate(deck.wins, deck.matches)
+        log_m = math.log1p(deck.matches)
+        is_member = deck.deck_id in ref_ids
+        rate_pct = _rank_against_reference(rate, ref_rates, is_member=is_member)
+        pop_pct = _rank_against_reference(log_m, ref_log_matches, is_member=is_member)
+        percentiles[deck.deck_id] = 0.65 * rate_pct + 0.35 * pop_pct
+    return percentiles
 
 
 def _card_map(profile: PlayerProfile) -> dict[int, PlayerCard]:
@@ -643,7 +665,12 @@ def evaluate_deck(
         else:
             tt_delta = max(0.0, playstyle.target_level - float(effective_tt))
             tt_readiness = math.exp(-level_decay_lambda * (tt_delta**1.5))
-        tt_synergy = compute_tower_troop_synergy(tt_id, deck.card_ids, archetype)
+        tt_synergy = compute_tower_troop_synergy(
+            tt_id,
+            deck.card_ids,
+            archetype,
+            elixir_overrides=merged_elixir,
+        )
         meta_bonus = 0.02 if tt_id == deck.tower_troop_id else 0.0
         tt_fit = min(1.0, tt_readiness * tt_synergy + meta_bonus)
         candidate_key = (tt_fit, 1 if tt_id == deck.tower_troop_id else 0, effective_tt, -tt_id)
@@ -668,9 +695,19 @@ def evaluate_deck(
         )
         if weights.level > 0.0 and breakpoint_report.total_penalty > 0.0:
             level_score *= math.exp(-BREAKPOINT_DECAY_RATE * breakpoint_report.total_penalty)
+            # Small spells missing key bait/swarm kills (e.g. Barb Barrel Lv15 vs Goblin Barrel
+            # Lv16) lose entire matchups, so apply an extra fatal-spell decay.
+            has_fatal_small_spell_miss = any(
+                alert.severity == "critical"
+                and CardRole.SMALL_SPELL in get_card_metadata(alert.card_id).roles
+                and _FATAL_SMALL_SPELL_TARGET_RE.search(alert.summary) is not None
+                for alert in breakpoint_report.alerts
+            )
+            if has_fatal_small_spell_miss:
+                level_score *= math.exp(-_FATAL_SMALL_SPELL_EXTRA_DECAY)
 
     # Steep win-condition floor penalty so an unplayable -3+ WC isn't masked by maxed support.
-    # Also gently penalize decks carrying 2+ severely under-leveled (-3+) non-WC support cards.
+    # Also penalize even a single severely under-leveled (-3+) non-WC card (e.g. Ghost Lv13).
     if mode is not ScoringMode.LEVEL_CAPPED and weights.level > 0.0:
         worst_wincon_deficit = max(
             (
@@ -684,19 +721,13 @@ def evaluate_deck(
             level_score *= math.exp(-0.28 * ((worst_wincon_deficit - 2.0) ** 1.5))
 
         severe_support_excess = sum(
-            max(0.0, playstyle.target_level - float(player_card_levels[cid]) - 2.0)
+            (max(0.0, playstyle.target_level - float(player_card_levels[cid]) - 2.0)) ** 1.5
             for cid in deck.card_ids
             if CardRole.WIN_CONDITION not in get_card_metadata(cid).roles
             and (playstyle.target_level - float(player_card_levels[cid])) >= 3.0
         )
-        severe_support_count = sum(
-            1
-            for cid in deck.card_ids
-            if CardRole.WIN_CONDITION not in get_card_metadata(cid).roles
-            and (playstyle.target_level - float(player_card_levels[cid])) >= 3.0
-        )
-        if severe_support_count >= 2:
-            level_score *= math.exp(-0.10 * severe_support_excess)
+        if severe_support_excess > 0.0:
+            level_score *= math.exp(-0.18 * severe_support_excess)
 
     # E(d, P): 0.70 * evo/hero match ratio + 0.30 * tower troop level readiness.
     deck_card_set = set(deck.card_ids)
@@ -777,6 +808,7 @@ def evaluate_deck(
         deck.card_ids,
         archetype,
         is_substituted=deck.is_substituted or deck.substitutions_count > 0,
+        elixir_overrides=merged_elixir,
     )
     raw_synergy = max(
         0.0,
@@ -792,21 +824,18 @@ def evaluate_deck(
     else:
         synergy_score = 0.75 * raw_synergy + 0.25 * synergy_report.domain_synergy_score
         # Surface severe structural defects directly so 75% ML cannot mask broken/heavy decks.
-        severe_anti = sum(
-            1
-            for msg in synergy_report.anti_synergies
-            if msg.startswith(
+        for msg in synergy_report.anti_synergies:
+            if msg.startswith(("Deck lacks a win condition", "Deck has no spells")):
+                synergy_score -= 0.20
+            elif msg.startswith(
                 (
-                    "Deck lacks a win condition",
-                    "Deck has no spells",
                     "Deck lacks a tank killer, reset, or defensive building",
+                    "Heavy deck lacks reset or defensive building",
                     "Heavy elixir curve",
                     "High starting-hand brick risk",
                 )
-            )
-        )
-        if severe_anti > 0:
-            synergy_score -= 0.08 * severe_anti
+            ):
+                synergy_score -= 0.08
     if num_swaps > 0:
         synergy_score -= _SWAP_SYNERGY_PENALTY * num_swaps
     synergy_score = max(0.0, min(1.0, synergy_score))

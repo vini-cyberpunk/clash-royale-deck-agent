@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from cr_agent.domain.cards import DeckArchetype, get_card_metadata, get_safe_substitutes
+from cr_agent.domain.interactions import analyze_deck_breakpoints
 from cr_agent.domain.synergy import analyze_deck_synergy, get_locked_card_ids
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.profiler.playstyle import compute_target_level
@@ -109,10 +110,11 @@ def generate_safe_one_card_variants(
             deck.card_ids,
             parent_archetype,
             is_substituted=deck.is_substituted,
+            elixir_overrides=elixir_overrides,
         ).anti_synergies
     )
 
-    candidates: list[tuple[float, int, int, MetaDeck]] = []
+    candidates: list[tuple[float, float, int, int, MetaDeck]] = []
     for slot_idx, old_id in enumerate(deck.card_ids):
         owned_old = owned_by_id.get(old_id)
         old_level = (
@@ -147,12 +149,16 @@ def generate_safe_one_card_variants(
             if old_level is not None and new_level <= old_level:
                 continue
 
-            # Preserve reset/stun sub-role on ranged air defenses.
+            # Preserve reset/stun sub-role on ranged air defenses and sole Zap reset.
             if old_id in _RESET_RANGED_IDS:
                 if new_id in (_NON_RESET_HEAVY_SPLASH_IDS | _FRAGILE_BAIT_RANGED_IDS):
                     continue
                 other_cards = deck_card_set - {old_id}
                 if not (other_cards & _ALL_RESET_IDS) and new_id not in _ALL_RESET_IDS:
+                    continue
+            elif old_id == 28000008 and new_id not in _ALL_RESET_IDS:
+                other_cards = deck_card_set - {old_id}
+                if not (other_cards & _ALL_RESET_IDS):
                     continue
 
             # Preserve bridge-spam dual-lane punish pressure.
@@ -227,19 +233,30 @@ def generate_safe_one_card_variants(
                     variant.card_ids,
                     parent_archetype,
                     is_substituted=True,
+                    elixir_overrides=elixir_overrides,
                 ).anti_synergies
             )
             if variant_anti_synergies - parent_anti_synergies:
                 continue
 
             level_gain = new_level if old_level is None else (new_level - old_level)
-            # Prioritize unowned replacements and largest level gains deterministically.
-            candidates.append((level_gain, 1 if old_level is None else 0, -new_id, variant))
+            new_bp = analyze_deck_breakpoints((new_id,), {new_id: int(new_level)}, target)
+            old_bp_pen = (
+                analyze_deck_breakpoints((old_id,), {old_id: int(old_level)}, target).total_penalty
+                if old_level is not None
+                else 0.0
+            )
+            # Lower breakpoint penalty delta ranks higher (prefer breakpoint-clean substitutes).
+            bp_improvement = round(old_bp_pen - new_bp.total_penalty, 4)
+            # Prioritize unowned replacements, larger level gains, and cleaner breakpoints.
+            candidates.append(
+                (level_gain, bp_improvement, 1 if old_level is None else 0, -new_id, variant)
+            )
 
-    candidates.sort(key=lambda item: (item[1], item[0], item[2]), reverse=True)
+    candidates.sort(key=lambda item: (item[2], item[0], item[1], item[3]), reverse=True)
     seen_card_sets: set[frozenset[int]] = set()
     results: list[MetaDeck] = []
-    for _, _, _, variant in candidates:
+    for _, _, _, _, variant in candidates:
         key = frozenset(variant.card_ids)
         if key in seen_card_sets:
             continue

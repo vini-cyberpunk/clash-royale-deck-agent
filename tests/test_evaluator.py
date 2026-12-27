@@ -939,7 +939,8 @@ def test_min_card_level_seasonal_boost_without_mutating_profile() -> None:
     assert boosted.level_deficits[26000021] == pytest.approx(1.0)
     assert boosted.level_deficits[28000011] == pytest.approx(1.0)
     assert boosted.level_score > unboosted.level_score
-    assert boosted.total_score > unboosted.total_score + 20.0
+    # Boosted Lv15 The Log still triggers the Lv15 vs Lv16 Princess/Dart Goblin fatal miss decay.
+    assert boosted.total_score > unboosted.total_score + 18.0
     # Boosted Lv15 The Log still triggers the Lv15 vs Lv16 Princess/Dart Goblin breakpoint!
     assert boosted.breakpoint_report is not None
     assert any("The Log Lv15" in a.summary for a in boosted.breakpoint_report.alerts)
@@ -959,14 +960,14 @@ def test_severe_support_deficit_penalty_and_war_balanced_preset() -> None:
 
     deck = _base_hog_deck()
     ps = _neutral_playstyle(target_level=16.0)
-    # 1 under-leveled non-WC support card (-3) -> NO extra multi-support penalty.
+    # Even 1 severely under-leveled non-WC support card (-3) triggers the -3+ floor penalty.
     one_low = evaluate_deck(
         deck,
         _make_profile(norm_levels={26000014: 13}),
         ps,
         meta_percentile=0.5,
     )
-    # 2 under-leveled non-WC support cards (-3 each) -> triggers severe support penalty.
+    # 2 under-leveled non-WC support cards (-3 each) stack the penalty cleanly.
     two_low = evaluate_deck(
         deck,
         _make_profile(norm_levels={26000014: 13, 27000000: 13}),
@@ -983,9 +984,28 @@ def test_severe_support_deficit_penalty_and_war_balanced_preset() -> None:
         -BREAKPOINT_DECAY_RATE
         * (two_low.breakpoint_report.total_penalty if two_low.breakpoint_report else 0.0)
     )
-    assert one_low.level_score == pytest.approx(base_one_low, abs=1e-9)
-    assert two_low.level_score < base_two_low
-    assert two_low.level_score == pytest.approx(base_two_low * math.exp(-0.10 * 2.0), abs=1e-9)
+    assert one_low.level_score == pytest.approx(base_one_low * math.exp(-0.18 * 1.0), abs=1e-9)
+    assert two_low.level_score == pytest.approx(base_two_low * math.exp(-0.18 * 2.0), abs=1e-9)
+    assert two_low.level_score < one_low.level_score
+
+
+def test_fatal_small_spell_miss_extra_decay() -> None:
+    from cr_agent.domain.interactions import BREAKPOINT_DECAY_RATE
+
+    deck = _base_hog_deck()
+    ps = _neutral_playstyle(target_level=16.0)
+    # The Log Lv15 fails to kill Lv16 Princess / Dart Goblin -> triggers extra exp(-0.16) decay.
+    log_15 = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={28000011: 15}),
+        ps,
+        meta_percentile=0.5,
+    )
+    assert log_15.breakpoint_report is not None
+    base_log_15 = math.exp(-0.35 * log_15.weighted_deficit) * math.exp(
+        -BREAKPOINT_DECAY_RATE * log_15.breakpoint_report.total_penalty
+    )
+    assert log_15.level_score == pytest.approx(base_log_15 * math.exp(-0.16), abs=1e-9)
 
 
 def test_severe_anti_synergy_penalizes_ml_blended_synergy() -> None:
@@ -1023,3 +1043,58 @@ def test_mirror_uses_high_level_sensitivity() -> None:
     from cr_agent.domain.cards import LEVEL_SENSITIVITY_WIN_CON, get_card_metadata
 
     assert get_card_metadata(28000006).level_sensitivity == pytest.approx(LEVEL_SENSITIVITY_WIN_CON)
+
+
+def test_corpus_percentiles_invariant_under_substituted_variants() -> None:
+    d1 = _base_hog_deck(deck_id="d1", wins=300, matches=500)
+    d2 = _base_hog_deck(deck_id="d2", wins=260, matches=500)
+    d3 = _base_hog_deck(deck_id="d3", wins=220, matches=500)
+    base_pct = compute_corpus_percentiles([d1, d2, d3])
+
+    swaps = [
+        MetaDeck(
+            deck_id=f"d1__swap_{i}",
+            name=f"Swap {i}",
+            card_ids=d1.card_ids,
+            wins=d1.wins,
+            matches=d1.matches,
+            is_substituted=True,
+            substitutions_count=1,
+        )
+        for i in range(6)
+    ]
+    expanded_pct = compute_corpus_percentiles([d1, d2, d3, *swaps])
+    for did in ("d1", "d2", "d3"):
+        assert expanded_pct[did] == pytest.approx(base_pct[did], abs=1e-12)
+    for sw in swaps:
+        assert expanded_pct[sw.deck_id] == pytest.approx(base_pct["d1"], abs=1e-12)
+
+
+def test_fatal_small_spell_miss_ignores_spear_goblins_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cr_agent.scoring.evaluator as evaluator_mod
+    from cr_agent.domain.interactions import BreakpointAlert, BreakpointReport
+
+    deck = _base_hog_deck()
+    profile = _make_profile(norm_levels={28000011: 15})
+    ps = _neutral_playstyle(target_level=16.0)
+
+    def _fake_spear_only(_cards: object, _levels: object, _target: float) -> BreakpointReport:
+        alert = BreakpointAlert(
+            card_id=28000011,
+            card_name="The Log",
+            player_level=15,
+            target_level=16,
+            severity="critical",
+            summary="The Log Lv15 fails to kill Lv16 Spear Goblins (214 HP)",
+            penalty=1.6,
+        )
+        return BreakpointReport(alerts=(alert,), total_penalty=1.6, critical_count=1)
+
+    monkeypatch.setattr(evaluator_mod, "analyze_deck_breakpoints", _fake_spear_only)
+    res = evaluate_deck(deck, profile, ps, meta_percentile=0.5, mode=ScoringMode.GENERAL)
+    expected_no_extra = math.exp(
+        -evaluator_mod.DEFAULT_LEVEL_DECAY_LAMBDA * res.weighted_deficit
+    ) * math.exp(-evaluator_mod.BREAKPOINT_DECAY_RATE * 1.6)
+    assert res.level_score == pytest.approx(expected_no_extra, abs=1e-9)

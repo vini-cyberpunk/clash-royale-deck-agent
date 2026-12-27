@@ -97,6 +97,7 @@ def _make_profile(card_levels: dict[int, int]) -> PlayerProfile:
         TORNADO: ("epic", 11, 5),
         EARTHQUAKE: ("rare", 14, 2),
         BARB_BARREL: ("epic", 11, 5),
+        28000017: ("common", 16, 0),  # Giant Snowball
     }
     cards: list[dict[str, Any]] = []
     for cid, norm_level in card_levels.items():
@@ -705,3 +706,82 @@ def test_min_card_level_prevents_swapping_boosted_card() -> None:
         hog_deck, profile, max_deficit=2.0, target_level=16.0, min_card_level=15
     )
     assert boosted == []
+
+
+def test_sole_zap_reset_protected_and_breakpoint_clean_ranking() -> None:
+    pekka_zap_only = MetaDeck(
+        deck_id="pekka_zap_only",
+        name="PEKKA Zap Only",
+        card_ids=(
+            PEKKA,
+            26000051,  # Ram Rider
+            MUSKETEER,
+            BANDIT,
+            ROYAL_GHOST,
+            MINIONS,
+            ZAP,
+            FIREBALL,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=270,
+        matches=500,
+    )
+    profile = _make_profile(
+        {
+            PEKKA: 16,
+            26000051: 16,
+            MUSKETEER: 16,
+            BANDIT: 16,
+            ROYAL_GHOST: 16,
+            MINIONS: 16,
+            ZAP: 13,  # Sole reset tool
+            THE_LOG: 16,
+            ARROWS: 16,
+            FIREBALL: 16,
+        }
+    )
+    assert (
+        generate_safe_one_card_variants(
+            pekka_zap_only, profile, max_deficit=1.0, target_level=16.0
+        )
+        == []
+    )
+
+    # Same +1 level gain (14 -> 15): Arrows (0 fatal BP) ranks ahead of Barb Barrel Lv15 (fatal BP).
+    hog_snowball = MetaDeck(
+        deck_id="hog_sb",
+        name="Hog Snowball",
+        card_ids=(
+            HOG_RIDER,
+            MUSKETEER,
+            ARCHERS,
+            CANNON,
+            ICE_SPIRIT,
+            SKELETONS,
+            FIREBALL,
+            28000017,  # Giant Snowball
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    bp_rank_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 16,
+            28000017: 14,
+            ARROWS: 15,
+            28000015: 15,  # Barbarian Barrel Lv15 misses Lv16 Goblin Barrel/Goblins/Spirits
+        }
+    )
+    ranked = generate_safe_one_card_variants(
+        hog_snowball, bp_rank_profile, max_deficit=1.0, target_level=16.0
+    )
+    assert len(ranked) == 2
+    assert ARROWS in ranked[0].card_ids
+    assert 28000015 in ranked[1].card_ids
