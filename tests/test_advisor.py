@@ -335,3 +335,67 @@ def test_roadmap_respects_min_card_level_seasonal_boost() -> None:
         min_card_level=15,
     )
     assert rm_boosted.baseline_q_set > rm_real.baseline_q_set
+
+
+def test_roadmap_reports_full_cost_efficiency_and_excludes_swap_inflation() -> None:
+    import pandas as pd
+
+    from cr_agent.scoring import MetaDeck
+
+    parquet_path = Path(__file__).resolve().parents[1] / "artifacts" / "meta_decks.parquet"
+    df = pd.read_parquet(parquet_path)
+    meta_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["archetype"]),
+            card_ids=tuple(int(x) for x in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(x) for x in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(x) for x in row["required_hero_card_ids"]),
+        )
+        for row in df.to_dict(orient="records")
+    ]
+    swaps = [
+        meta_decks[0].model_copy(
+            update={
+                "deck_id": f"{meta_decks[0].deck_id}__swap_{i}",
+                "is_substituted": True,
+                "substitutions_count": 1,
+            }
+        )
+        for i in range(5)
+    ]
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+    rm_base = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.GENERAL,
+        game_format=GameFormat.CLAN_WAR,
+        min_owned_card_level=14,
+    )
+    rm_with_swaps = compute_upgrade_roadmap(
+        [*meta_decks, *swaps],
+        player,
+        playstyle,
+        mode=ScoringMode.GENERAL,
+        game_format=GameFormat.CLAN_WAR,
+        min_owned_card_level=14,
+    )
+    assert rm_base.card_upgrades
+    for u in rm_base.card_upgrades:
+        assert u.gold_target >= u.gold_next
+        if u.delta_q_set > 0.0 and u.gold_target > 0:
+            assert u.delta_q_per_100k_gold > 0.0
+        assert u.next_step_ready == (u.copies_needed_next > 0 and u.copies_short_next == 0)
+
+    # Synthetic substituted variants must not inflate real meta_deck_usage_count.
+    base_usage = {u.card_id: u.meta_deck_usage_count for u in rm_base.card_upgrades}
+    for u in rm_with_swaps.card_upgrades:
+        if u.card_id in base_usage:
+            assert u.meta_deck_usage_count == base_usage[u.card_id]

@@ -1282,6 +1282,27 @@ def _render_roi_card_html(
         )
 
     deck_noun = "deck" if roi.meta_deck_usage_count == 1 else "decks"
+    stat_chips = [
+        f'<span class="cr-roi-chip">📊 Used in {roi.meta_deck_usage_count} meta {deck_noun}</span>',
+        f'<span class="cr-roi-chip">{html.escape(roi.rarity.value.title())}</span>',
+    ]
+    if roi.target_level - roi.current_level >= 2 and roi.gold_target > 0:
+        short_lbl = (
+            "copies ready"
+            if roi.copies_short_target == 0
+            else f"{roi.copies_short_target:,} short"
+        )
+        stat_chips.append(
+            f'<span class="cr-roi-chip">🪙 Full to Lv{roi.target_level}: '
+            f"{roi.gold_target:,} Gold ({html.escape(short_lbl)})</span>"
+        )
+    if roi.delta_q_set > 0.0 and roi.delta_q_per_100k_gold > 0.0:
+        stat_chips.append(
+            f'<span class="cr-roi-chip">⚡ +{roi.delta_q_per_100k_gold:.2f} / 100k Gold</span>'
+        )
+    if roi.next_step_ready:
+        stat_chips.append('<span class="cr-roi-chip">✅ Next step ready</span>')
+
     bp_html = ""
     if roi.breakpoints_rescued:
         bp_text = html.escape(" · ".join(roi.breakpoints_rescued))
@@ -1302,10 +1323,7 @@ def _render_roi_card_html(
         f'<div class="{delta_cls}">{html.escape(delta_label)}</div>'
         "</div>"
         f"{progress_html}"
-        '<div class="cr-roi-stats">'
-        f'<span class="cr-roi-chip">📊 Used in {roi.meta_deck_usage_count} meta {deck_noun}</span>'
-        f'<span class="cr-roi-chip">{html.escape(roi.rarity.value.title())}</span>'
-        "</div>"
+        f'<div class="cr-roi-stats">{"".join(stat_chips)}</div>'
         f"{bp_html}"
         f"{affected_html}"
         "</div></div>"
@@ -2504,6 +2522,7 @@ def main() -> None:
             scoring_mode_key,
             personalization_strength,
             effective_min_card_level,
+            min_owned_card_level,
             expand_variants,
             must_include_ids,
             effective_excluded_ids,
@@ -2535,6 +2554,7 @@ def main() -> None:
                         excluded_archetypes=frozenset(excluded_archs),
                         personalization_strength=personalization_strength,
                         min_card_level=effective_min_card_level,
+                        min_owned_card_level=min_owned_card_level,
                     ),
                 )
 

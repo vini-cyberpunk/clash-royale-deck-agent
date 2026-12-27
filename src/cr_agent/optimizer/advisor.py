@@ -25,6 +25,8 @@ from cr_agent.optimizer.solver import (
     FORMAT_DEFAULT_NUM_DECKS,
     GameFormat,
     OptimizerConfig,
+    _filter_breakdowns_by_min_owned_level,
+    _is_incomplete_deck,
     _prune_candidates_stratified,
     solve_from_breakdowns,
 )
@@ -43,6 +45,7 @@ from cr_agent.scoring.evaluator import (
 FormKind = Literal["evo", "hero"]
 
 _MAX_INJECTED_DECKS_PER_FORM = 4
+_MAX_INJECTED_DECKS_PER_CARD = 2
 
 
 def _empty_by_rarity() -> dict[CardRarity, list[CardUpgradeROI]]:
@@ -113,6 +116,10 @@ class CardUpgradeROI(BaseModel):
     copies_needed_next: int = 0
     copies_short_next: int = 0
     gold_next: int = 0
+    copies_short_target: int = 0
+    gold_target: int = 0
+    next_step_ready: bool = False
+    delta_q_per_100k_gold: float = 0.0
     breakpoints_rescued: list[str] = Field(default_factory=list)
     meta_deck_usage_count: int = 0
     affected_decks: tuple[str, ...] = ()
@@ -317,6 +324,11 @@ def _build_card_roi(
         target_int,
         owned_copies=owned.count or 0,
     )
+    efficiency = (
+        round((delta_q_set / float(cost.gold_target)) * 100_000.0, 2)
+        if delta_q_set > 0.0 and cost.gold_target > 0
+        else 0.0
+    )
     return CardUpgradeROI(
         card_id=owned.id,
         card_name=get_card_metadata(owned.id).name,
@@ -329,6 +341,10 @@ def _build_card_roi(
         copies_needed_next=cost.copies_needed_next,
         copies_short_next=cost.copies_short_next,
         gold_next=cost.gold_next,
+        copies_short_target=cost.copies_short_target,
+        gold_target=cost.gold_target,
+        next_step_ready=(cost.copies_needed_next > 0 and cost.copies_short_next == 0),
+        delta_q_per_100k_gold=efficiency,
         breakpoints_rescued=list(breakpoints_rescued),
         meta_deck_usage_count=meta_deck_usage_count,
         affected_decks=affected_decks,
@@ -422,6 +438,8 @@ def compute_upgrade_roadmap(
     num_decks: int | None = None,
     personalization_strength: float = 0.0,
     min_card_level: int | None = None,
+    min_owned_card_level: int | None = None,
+    require_complete_deck: bool = True,
 ) -> UpgradeRoadmap:
     """Rank overall and per-rarity card upgrades plus separate Evo/Hero unlocks."""
     t0 = time.perf_counter()
@@ -434,10 +452,14 @@ def compute_upgrade_roadmap(
     deck_by_id = {d.deck_id: d for d in decks}
     excluded_arch_set = excluded_archetypes or frozenset()
 
+    # Count meta usage strictly over real unsubstituted decks so 1-card swap variants
+    # never inflate usage frequencies for common substitute cards.
+    real_decks = [d for d in decks if not d.is_substituted and d.substitutions_count == 0]
+    usage_source = real_decks if real_decks else list(decks)
     meta_usage_counts: Counter[int] = Counter()
     evo_usage_counts: Counter[int] = Counter()
     hero_usage_counts: Counter[int] = Counter()
-    for deck in decks:
+    for deck in usage_source:
         for cid in set(deck.card_ids):
             meta_usage_counts[cid] += 1
         for cid in set(deck.required_evo_card_ids):
@@ -455,13 +477,18 @@ def compute_upgrade_roadmap(
         personalization_strength=personalization_strength,
         min_card_level=min_card_level,
     )
-    filtered = [
+    base_filtered = [
         b
         for b in scored
         if b.archetype.value not in excluded_arch_set
         and not (set(b.card_ids) & excluded_cards)
         and (n_decks > 1 or must_include_cards.issubset(b.card_ids))
     ]
+    if require_complete_deck:
+        complete_filtered = [b for b in base_filtered if not _is_incomplete_deck(b)]
+        if len(complete_filtered) >= n_decks:
+            base_filtered = complete_filtered
+    filtered = _filter_breakdowns_by_min_owned_level(base_filtered, profile, min_owned_card_level)
     focus_breakdowns = _prune_candidates_stratified(filtered, max(n_decks, focus_limit))
     if len(focus_breakdowns) < n_decks:
         return UpgradeRoadmap(
@@ -482,6 +509,8 @@ def compute_upgrade_roadmap(
         must_include_cards=must_include_cards,
         excluded_cards=excluded_cards,
         min_card_level=min_card_level,
+        min_owned_card_level=min_owned_card_level,
+        require_complete_deck=require_complete_deck,
         max_candidates=max(n_decks, focus_limit),
         max_time_seconds=0.35,
     )
@@ -556,6 +585,19 @@ def compute_upgrade_roadmap(
     per_rarity_pool: dict[CardRarity, list[CardUpgradeROI]] = _empty_by_rarity()
     evaluated_cids: set[int] = set()
 
+    # Map each card to outside-focus real meta decks so upgrading a buried staple
+    # (e.g. Lv12 Fireball) can inject decks it unlocks during counterfactual solving.
+    focus_deck_ids_set = {b.deck_id for b in focus_breakdowns}
+    card_to_outside_decks: dict[int, list[str]] = {}
+    for b in filtered:
+        if b.deck_id in focus_deck_ids_set:
+            continue
+        m_deck = deck_by_id[b.deck_id]
+        if m_deck.is_substituted or m_deck.substitutions_count > 0:
+            continue
+        for cid in set(b.card_ids):
+            card_to_outside_decks.setdefault(cid, []).append(b.deck_id)
+
     for cid in selected_card_ids:
         owned = cards_by_id[cid]
         cur_lvl = owned.normalized_level
@@ -583,11 +625,41 @@ def compute_upgrade_roadmap(
             if not math.isclose(new_b.total_score, base_b.total_score, abs_tol=1e-9):
                 changed = True
 
+        # Inject up to 2 highest-meta outside-focus real decks using this card.
+        outside_cids = sorted(
+            card_to_outside_decks.get(cid, ()),
+            key=lambda did: (percentiles[did], did),
+            reverse=True,
+        )
+        for did in outside_cids[:_MAX_INJECTED_DECKS_PER_CARD]:
+            injected_b = evaluate_deck(
+                deck_by_id[did],
+                mutated_profile,
+                playstyle,
+                meta_percentile=percentiles[did],
+                mode=mode,
+                synergy_scorer=cached_scorer,
+                elixir_overrides=elixir_overrides,
+                personalization_strength=personalization_strength,
+                min_card_level=min_card_level,
+            )
+            mutated_breakdowns.append(injected_b)
+            changed = True
+
         delta = 0.0
         new_q = baseline_q_set
         affected: tuple[str, ...] = ()
         if changed:
-            sols, _ = solve_from_breakdowns(mutated_breakdowns, solve_cfg)
+            solve_cfg_card = (
+                solve_cfg.model_copy(
+                    update={
+                        "max_candidates": max(solve_cfg.max_candidates, len(mutated_breakdowns))
+                    }
+                )
+                if len(mutated_breakdowns) > solve_cfg.max_candidates
+                else solve_cfg
+            )
+            sols, _ = solve_from_breakdowns(mutated_breakdowns, solve_cfg_card)
             if sols:
                 new_sol = sols[0]
                 new_q = new_sol.set_score.total_score
