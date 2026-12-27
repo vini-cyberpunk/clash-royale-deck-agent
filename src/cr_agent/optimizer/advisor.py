@@ -122,6 +122,9 @@ class CardUpgradeROI(BaseModel):
     delta_q_per_100k_gold: float = 0.0
     breakpoints_rescued: list[str] = Field(default_factory=list)
     meta_deck_usage_count: int = 0
+    archetype_count: int = 0
+    f2p_value_score: float = 0.0
+    f2p_tier_label: str = ""
     affected_decks: tuple[str, ...] = ()
 
 
@@ -149,6 +152,7 @@ class UpgradeRoadmap(BaseModel):
     baseline_q_set: float = Field(ge=0.0, le=100.0)
     target_level: float = Field(ge=1.0, le=16.0)
     card_upgrades: tuple[CardUpgradeROI, ...] = ()
+    f2p_long_term: tuple[CardUpgradeROI, ...] = ()
     by_rarity: dict[CardRarity, list[CardUpgradeROI]] = Field(default_factory=_empty_by_rarity)
     evo_unlocks: list[FormUnlockROI] = Field(default_factory=list)
     hero_unlocks: list[FormUnlockROI] = Field(default_factory=list)
@@ -306,6 +310,73 @@ def _select_balanced_form_candidates(
     return selected
 
 
+def _compute_f2p_value_score(
+    *,
+    usage: int,
+    max_usage: int,
+    archetype_count: int,
+    breakpoint_count: int,
+    owned_copies: int,
+    copies_short_target: int,
+    next_step_ready: bool,
+    gold_target: int,
+) -> tuple[float, str]:
+    """Compute a 0-100 long-term F2P investment score across versatility & readiness.
+
+    Weights:
+      - 40%: log-scaled real meta deck usage (favors evergreen staples over niche tech)
+      - 25%: archetype breadth out of 8 (survives balance patches / meta shifts)
+      - 15%: fatal level breakpoints rescued (direct in-game interaction wins)
+      - 12%: copy readiness (rewards cards upgradable right now / next step ready)
+      -  8%: Gold cost efficiency to reach target level (favors 1-step Lv15->16 finishes)
+    """
+    if usage <= 0 or max_usage <= 0:
+        return 0.0, "Niche / Deck-Specific"
+
+    meta_share_norm = min(1.0, math.log1p(usage) / math.log1p(max_usage))
+    breadth_norm = min(1.0, archetype_count / 8.0)
+    bp_norm = min(1.0, breakpoint_count / 2.0)
+
+    if copies_short_target == 0:
+        readiness_norm = 1.0
+    elif next_step_ready:
+        readiness_norm = 0.75
+    else:
+        total_needed = owned_copies + copies_short_target
+        frac_owned = owned_copies / float(total_needed) if total_needed > 0 else 0.0
+        readiness_norm = 0.40 * min(1.0, max(0.0, frac_owned))
+
+    if gold_target <= 120_000:
+        cost_norm = 1.0
+    elif gold_target <= 210_000:
+        cost_norm = 0.65
+    elif gold_target <= 270_000:
+        cost_norm = 0.35
+    else:
+        cost_norm = 0.15
+
+    score = round(
+        100.0
+        * (
+            0.40 * meta_share_norm
+            + 0.25 * breadth_norm
+            + 0.15 * bp_norm
+            + 0.12 * readiness_norm
+            + 0.08 * cost_norm
+        ),
+        1,
+    )
+    if copies_short_target == 0 and archetype_count >= 5:
+        label = "Evergreen · Ready Now"
+    elif archetype_count >= 7 and score >= 65.0:
+        label = "Evergreen · Top Value"
+    elif archetype_count >= 5 and score >= 50.0:
+        label = "Core Staple"
+    else:
+        label = "Niche / Deck-Specific"
+    return score, label
+
+
 def _build_card_roi(
     owned: PlayerCard,
     target_int: int,
@@ -314,6 +385,8 @@ def _build_card_roi(
     new_q_set: float,
     breakpoints_rescued: list[str],
     meta_deck_usage_count: int,
+    archetype_count: int = 0,
+    max_meta_usage: int = 1,
     affected_decks: tuple[str, ...] = (),
 ) -> CardUpgradeROI:
     assert owned.rarity is not None
@@ -329,6 +402,17 @@ def _build_card_roi(
         if delta_q_set > 0.0 and cost.gold_target > 0
         else 0.0
     )
+    next_ready = cost.copies_needed_next > 0 and cost.copies_short_next == 0
+    f2p_score, f2p_label = _compute_f2p_value_score(
+        usage=meta_deck_usage_count,
+        max_usage=max_meta_usage,
+        archetype_count=archetype_count,
+        breakpoint_count=len(breakpoints_rescued),
+        owned_copies=cost.owned_copies,
+        copies_short_target=cost.copies_short_target,
+        next_step_ready=next_ready,
+        gold_target=cost.gold_target,
+    )
     return CardUpgradeROI(
         card_id=owned.id,
         card_name=get_card_metadata(owned.id).name,
@@ -343,10 +427,13 @@ def _build_card_roi(
         gold_next=cost.gold_next,
         copies_short_target=cost.copies_short_target,
         gold_target=cost.gold_target,
-        next_step_ready=(cost.copies_needed_next > 0 and cost.copies_short_next == 0),
+        next_step_ready=next_ready,
         delta_q_per_100k_gold=efficiency,
         breakpoints_rescued=list(breakpoints_rescued),
         meta_deck_usage_count=meta_deck_usage_count,
+        archetype_count=archetype_count,
+        f2p_value_score=f2p_score,
+        f2p_tier_label=f2p_label,
         affected_decks=affected_decks,
     )
 
@@ -457,15 +544,19 @@ def compute_upgrade_roadmap(
     real_decks = [d for d in decks if not d.is_substituted and d.substitutions_count == 0]
     usage_source = real_decks if real_decks else list(decks)
     meta_usage_counts: Counter[int] = Counter()
+    card_archetypes: dict[int, set[str]] = {}
     evo_usage_counts: Counter[int] = Counter()
     hero_usage_counts: Counter[int] = Counter()
     for deck in usage_source:
+        arch_val = deck.resolved_archetype.value
         for cid in set(deck.card_ids):
             meta_usage_counts[cid] += 1
+            card_archetypes.setdefault(cid, set()).add(arch_val)
         for cid in set(deck.required_evo_card_ids):
             evo_usage_counts[cid] += 1
         for cid in set(deck.required_hero_card_ids):
             hero_usage_counts[cid] += 1
+    max_meta_usage = max(meta_usage_counts.values(), default=1)
 
     scored, _ = evaluate_corpus(
         decks,
@@ -582,6 +673,7 @@ def compute_upgrade_roadmap(
     )
 
     positive_card_rois: list[CardUpgradeROI] = []
+    tested_roi_by_id: dict[int, CardUpgradeROI] = {}
     per_rarity_pool: dict[CardRarity, list[CardUpgradeROI]] = _empty_by_rarity()
     evaluated_cids: set[int] = set()
 
@@ -677,8 +769,11 @@ def compute_upgrade_roadmap(
             new_q_set=new_q,
             breakpoints_rescued=breakpoints_by_card.get(cid, []),
             meta_deck_usage_count=meta_usage_counts.get(cid, 0),
+            archetype_count=len(card_archetypes.get(cid, ())),
+            max_meta_usage=max_meta_usage,
             affected_decks=affected,
         )
+        tested_roi_by_id[cid] = roi
         per_rarity_pool[owned.rarity].append(roi)
         if roi.delta_q_set > 0.0:
             positive_card_rois.append(roi)
@@ -717,9 +812,57 @@ def compute_upgrade_roadmap(
                     new_q_set=baseline_q_set,
                     breakpoints_rescued=breakpoints_by_card.get(cid, []),
                     meta_deck_usage_count=usage,
+                    archetype_count=len(card_archetypes.get(cid, ())),
+                    max_meta_usage=max_meta_usage,
                     affected_decks=(),
                 )
             )
+
+    # Full-corpus F2P Long-Term Investment ranking (0 extra CP-SAT solves).
+    f2p_candidates: list[CardUpgradeROI] = []
+    for cid, usage in meta_usage_counts.items():
+        if cid in excluded_cards or usage <= 0:
+            continue
+        owned = cards_by_id.get(cid)
+        if (
+            owned is None
+            or owned.rarity is None
+            or owned.normalized_level is None
+            or owned.normalized_level >= target_int
+        ):
+            continue
+        existing = tested_roi_by_id.get(cid)
+        if existing is not None:
+            f2p_candidates.append(existing)
+            continue
+        bp = breakpoints_by_card.get(cid)
+        if bp is None:
+            bp = _compute_breakpoints_rescued(cid, owned.normalized_level, target_int)
+            breakpoints_by_card[cid] = bp
+        f2p_candidates.append(
+            _build_card_roi(
+                owned,
+                target_int,
+                delta_q_set=0.0,
+                new_q_set=baseline_q_set,
+                breakpoints_rescued=bp,
+                meta_deck_usage_count=usage,
+                archetype_count=len(card_archetypes.get(cid, ())),
+                max_meta_usage=max_meta_usage,
+                affected_decks=(),
+            )
+        )
+    f2p_candidates.sort(
+        key=lambda r: (
+            r.f2p_value_score,
+            r.meta_deck_usage_count,
+            r.archetype_count,
+            len(r.breakpoints_rescued),
+            -r.card_id,
+        ),
+        reverse=True,
+    )
+    f2p_long_term = tuple(f2p_candidates[: max(top_n, 8)])
 
     positive_card_rois.sort(key=_card_roi_sort_key, reverse=True)
     by_rarity_ranked: dict[CardRarity, list[CardUpgradeROI]] = {
@@ -885,6 +1028,7 @@ def compute_upgrade_roadmap(
         baseline_q_set=round(baseline_q_set, 4),
         target_level=playstyle.target_level,
         card_upgrades=tuple(positive_card_rois[:top_n]),
+        f2p_long_term=f2p_long_term,
         by_rarity=by_rarity_ranked,
         evo_unlocks=evo_unlocks,
         hero_unlocks=hero_unlocks,

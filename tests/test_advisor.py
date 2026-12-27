@@ -399,3 +399,44 @@ def test_roadmap_reports_full_cost_efficiency_and_excludes_swap_inflation() -> N
     for u in rm_with_swaps.card_upgrades:
         if u.card_id in base_usage:
             assert u.meta_deck_usage_count == base_usage[u.card_id]
+
+
+def test_f2p_long_term_ranks_evergreen_staples_above_niche_cards() -> None:
+    import pandas as pd
+
+    from cr_agent.scoring import MetaDeck
+
+    parquet_path = Path(__file__).resolve().parents[1] / "artifacts" / "meta_decks.parquet"
+    df = pd.read_parquet(parquet_path)
+    meta_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["archetype"]),
+            card_ids=tuple(int(x) for x in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(x) for x in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(x) for x in row["required_hero_card_ids"]),
+        )
+        for row in df.to_dict(orient="records")
+    ]
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+    rm = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.GENERAL,
+        game_format=GameFormat.CLAN_WAR,
+    )
+    assert rm.f2p_long_term
+    scores = [u.f2p_value_score for u in rm.f2p_long_term]
+    assert scores == sorted(scores, reverse=True)
+    assert all(0.0 < u.f2p_value_score <= 100.0 for u in rm.f2p_long_term)
+    assert all(1 <= u.archetype_count <= 8 for u in rm.f2p_long_term)
+    assert all(u.f2p_tier_label for u in rm.f2p_long_term)
+    # Top F2P pick must be genuinely versatile across multiple archetypes.
+    assert rm.f2p_long_term[0].archetype_count >= 5

@@ -178,6 +178,7 @@ _REASON_LABELS: dict[str, str] = {
 }
 _ROI_VIEW_OPTIONS: tuple[str, ...] = (
     "🏆 Overall",
+    "🌱 F2P Long-Term",
     "⚪ Common",
     "🟠 Rare",
     "🟣 Epic",
@@ -1231,6 +1232,8 @@ def _render_roi_card_html(
     roi: CardUpgradeROI,
     rank: int,
     icon_map: dict[int, dict[str, str]],
+    *,
+    f2p_mode: bool = False,
 ) -> str:
     safe_name = html.escape(roi.card_name)
     rarity_cls = html.escape(roi.rarity.value)
@@ -1245,12 +1248,16 @@ def _render_roi_card_html(
             f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
         )
 
-    delta_cls = "cr-roi-delta" if roi.delta_q_set > 0.0 else "cr-roi-delta neutral"
-    delta_label = (
-        f"+{roi.delta_q_set:.2f} Score Boost"
-        if roi.delta_q_set > 0.0
-        else "0.00 Score Boost"
-    )
+    if f2p_mode:
+        delta_cls = "cr-roi-delta" if roi.f2p_value_score >= 50.0 else "cr-roi-delta neutral"
+        delta_label = f"F2P {roi.f2p_value_score:.0f}/100"
+    else:
+        delta_cls = "cr-roi-delta" if roi.delta_q_set > 0.0 else "cr-roi-delta neutral"
+        delta_label = (
+            f"+{roi.delta_q_set:.2f} Score Boost"
+            if roi.delta_q_set > 0.0
+            else "0.00 Score Boost"
+        )
 
     progress_html = ""
     if roi.copies_needed_next > 0:
@@ -1286,6 +1293,18 @@ def _render_roi_card_html(
         f'<span class="cr-roi-chip">📊 Used in {roi.meta_deck_usage_count} meta {deck_noun}</span>',
         f'<span class="cr-roi-chip">{html.escape(roi.rarity.value.title())}</span>',
     ]
+    if roi.archetype_count > 0:
+        stat_chips.append(
+            f'<span class="cr-roi-chip">🧭 {roi.archetype_count}/8 archetypes</span>'
+        )
+    if f2p_mode and roi.f2p_tier_label:
+        stat_chips.append(
+            f'<span class="cr-roi-chip">🌱 {html.escape(roi.f2p_tier_label)}</span>'
+        )
+    if f2p_mode and roi.delta_q_set > 0.0:
+        stat_chips.append(
+            f'<span class="cr-roi-chip">📈 +{roi.delta_q_set:.2f} lineup boost</span>'
+        )
     if roi.target_level - roi.current_level >= 2 and roi.gold_target > 0:
         short_lbl = (
             "copies ready"
@@ -1296,7 +1315,7 @@ def _render_roi_card_html(
             f'<span class="cr-roi-chip">🪙 Full to Lv{roi.target_level}: '
             f"{roi.gold_target:,} Gold ({html.escape(short_lbl)})</span>"
         )
-    if roi.delta_q_set > 0.0 and roi.delta_q_per_100k_gold > 0.0:
+    if not f2p_mode and roi.delta_q_set > 0.0 and roi.delta_q_per_100k_gold > 0.0:
         stat_chips.append(
             f'<span class="cr-roi-chip">⚡ +{roi.delta_q_per_100k_gold:.2f} / 100k Gold</span>'
         )
@@ -2591,6 +2610,23 @@ def main() -> None:
                     st.info(
                         "No card upgrade strictly increased your score under "
                         f"the current constraints (or no feasible {format_label} exists)."
+                    )
+            elif selected_roi_view == "🌱 F2P Long-Term":
+                st.caption(
+                    "Best evergreen investments across the entire meta — scored by "
+                    "**40% meta usage · 25% archetype breadth · 15% breakpoints · "
+                    "12% copy readiness · 8% Gold cost**."
+                )
+                if roadmap.f2p_long_term:
+                    for rank, upg in enumerate(roadmap.f2p_long_term, start=1):
+                        st.markdown(
+                            _render_roi_card_html(upg, rank, icon_map, f2p_mode=True),
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.info(
+                        f"All meta-used cards are already at Lv{roadmap.target_level:.0f} "
+                        "(or excluded by current filters)."
                     )
             elif selected_roi_view in rarity_by_view:
                 rarity, rarity_label = rarity_by_view[selected_roi_view]
