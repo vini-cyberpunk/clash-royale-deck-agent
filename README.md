@@ -1,7 +1,7 @@
 # clash-royale-deck-agent
 
 [![Live App](https://img.shields.io/badge/Streamlit-Live%20App-FF4B4B?logo=streamlit&logoColor=white)](https://clash-royale-deck-agent.streamlit.app/)
-[![CI](https://github.com/clash-royale-deck-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/clash-royale-deck-agent/actions)
+[![CI](https://github.com/vini-cyberpunk/clash-royale-deck-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vini-cyberpunk/clash-royale-deck-agent/actions)
 
 AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** deck optimizer combining strict competitive data curation, a data-driven **Level-11 Spell + Tower-Troop Breakpoint Simulator**, hybrid ML deck-synergy/validity scoring, exact OR-Tools CP-SAT optimization, **2026 3-slot Evo/Hero/Wild rules**, counterfactual per-rarity upgrade & Evo/Hero ROI simulation, and a tool-calling AI strategist UI.
 
