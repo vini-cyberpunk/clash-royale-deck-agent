@@ -440,3 +440,79 @@ def test_f2p_long_term_ranks_evergreen_staples_above_niche_cards() -> None:
     assert all(u.f2p_tier_label for u in rm.f2p_long_term)
     # Top F2P pick must be genuinely versatile across multiple archetypes.
     assert rm.f2p_long_term[0].archetype_count >= 5
+
+
+def test_roadmap_baseline_matches_decks_tab_solver() -> None:
+    import pandas as pd
+
+    from cr_agent.optimizer.solver import OptimizerConfig, optimize_deck_sets
+    from cr_agent.scoring import MetaDeck
+
+    parquet_path = Path(__file__).resolve().parents[1] / "artifacts" / "meta_decks.parquet"
+    df = pd.read_parquet(parquet_path)
+    meta_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["archetype"]),
+            card_ids=tuple(int(x) for x in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(x) for x in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(x) for x in row["required_hero_card_ids"]),
+        )
+        for row in df.to_dict(orient="records")
+    ]
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+
+    decks_res = optimize_deck_sets(
+        meta_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.CLAN_WAR,
+            num_decks=4,
+            mode=ScoringMode.BALANCED,
+        ),
+    )
+    rm = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.BALANCED,
+        game_format=GameFormat.CLAN_WAR,
+        num_decks=4,
+    )
+    assert decks_res.solutions
+    assert abs(rm.baseline_q_set - decks_res.solutions[0].set_score.total_score) < 1e-2
+
+
+def test_f2p_value_score_weights_match_volume_and_scales_breakpoints() -> None:
+    from cr_agent.optimizer.advisor import _compute_f2p_value_score
+
+    staple_score, staple_label = _compute_f2p_value_score(
+        usage=5000,
+        max_usage=5000,
+        archetype_count=8,
+        breakpoint_count=0,
+        owned_copies=0,
+        copies_short_target=100,
+        next_step_ready=False,
+        gold_target=210_000,
+    )
+    niche_bp_score, niche_label = _compute_f2p_value_score(
+        usage=250,
+        max_usage=5000,
+        archetype_count=6,
+        breakpoint_count=2,
+        owned_copies=100,
+        copies_short_target=0,
+        next_step_ready=False,
+        gold_target=210_000,
+    )
+    assert staple_score > niche_bp_score
+    assert staple_label == "Evergreen · Top Value"
+    assert niche_label == "Niche / Deck-Specific"

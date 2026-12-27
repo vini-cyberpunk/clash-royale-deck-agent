@@ -321,30 +321,33 @@ def _compute_f2p_value_score(
     next_step_ready: bool,
     gold_target: int,
 ) -> tuple[float, str]:
-    """Compute a 0-100 long-term F2P investment score across versatility & readiness.
+    """Compute a 0-100 long-term F2P investment score anchored on real meta volume.
 
     Weights:
-      - 40%: log-scaled real meta deck usage (favors evergreen staples over niche tech)
-      - 25%: archetype breadth out of 8 (survives balance patches / meta shifts)
-      - 15%: fatal level breakpoints rescued (direct in-game interaction wins)
-      - 12%: copy readiness (rewards cards upgradable right now / next step ready)
-      -  8%: Gold cost efficiency to reach target level (favors 1-step Lv15->16 finishes)
+      - 50%: sqrt-scaled real meta match volume (separates staples from 4%-pick spirits)
+      - 20%: archetype breadth out of 8 (survives balance patches / meta shifts)
+      - 15%: fatal level breakpoints rescued, scaled by meta relevance
+      - 10%: copy readiness (rewards cards upgradable right now / next step ready)
+      -  5%: Gold cost efficiency to reach target level (favors 1-step Lv15->16 finishes)
     """
     if usage <= 0 or max_usage <= 0:
         return 0.0, "Niche / Deck-Specific"
 
-    meta_share_norm = min(1.0, math.log1p(usage) / math.log1p(max_usage))
+    share = min(1.0, usage / float(max_usage))
+    meta_share_norm = math.sqrt(share)
     breadth_norm = min(1.0, archetype_count / 8.0)
-    bp_norm = min(1.0, breakpoint_count / 2.0)
+    raw_bp_norm = min(1.0, breakpoint_count / 2.0)
+    # Weight breakpoints by meta relevance so a niche 1-elixir spirit can't beat staples.
+    bp_norm = raw_bp_norm * (0.25 + 0.75 * meta_share_norm)
 
     if copies_short_target == 0:
         readiness_norm = 1.0
     elif next_step_ready:
-        readiness_norm = 0.75
+        readiness_norm = 0.65
     else:
         total_needed = owned_copies + copies_short_target
         frac_owned = owned_copies / float(total_needed) if total_needed > 0 else 0.0
-        readiness_norm = 0.40 * min(1.0, max(0.0, frac_owned))
+        readiness_norm = 0.30 * min(1.0, max(0.0, frac_owned))
 
     if gold_target <= 120_000:
         cost_norm = 1.0
@@ -358,19 +361,19 @@ def _compute_f2p_value_score(
     score = round(
         100.0
         * (
-            0.40 * meta_share_norm
-            + 0.25 * breadth_norm
+            0.50 * meta_share_norm
+            + 0.20 * breadth_norm
             + 0.15 * bp_norm
-            + 0.12 * readiness_norm
-            + 0.08 * cost_norm
+            + 0.10 * readiness_norm
+            + 0.05 * cost_norm
         ),
         1,
     )
-    if copies_short_target == 0 and archetype_count >= 5:
+    if copies_short_target == 0 and archetype_count >= 5 and share >= 0.15:
         label = "Evergreen · Ready Now"
-    elif archetype_count >= 7 and score >= 65.0:
+    elif archetype_count >= 6 and share >= 0.20 and score >= 55.0:
         label = "Evergreen · Top Value"
-    elif archetype_count >= 5 and score >= 50.0:
+    elif archetype_count >= 5 and share >= 0.12 and score >= 42.0:
         label = "Core Staple"
     else:
         label = "Niche / Deck-Specific"
@@ -385,8 +388,9 @@ def _build_card_roi(
     new_q_set: float,
     breakpoints_rescued: list[str],
     meta_deck_usage_count: int,
+    meta_match_volume: int | None = None,
     archetype_count: int = 0,
-    max_meta_usage: int = 1,
+    max_meta_volume: int = 1,
     affected_decks: tuple[str, ...] = (),
 ) -> CardUpgradeROI:
     assert owned.rarity is not None
@@ -404,8 +408,8 @@ def _build_card_roi(
     )
     next_ready = cost.copies_needed_next > 0 and cost.copies_short_next == 0
     f2p_score, f2p_label = _compute_f2p_value_score(
-        usage=meta_deck_usage_count,
-        max_usage=max_meta_usage,
+        usage=meta_match_volume if meta_match_volume is not None else meta_deck_usage_count,
+        max_usage=max_meta_volume,
         archetype_count=archetype_count,
         breakpoint_count=len(breakpoints_rescued),
         owned_copies=cost.owned_copies,
@@ -544,19 +548,22 @@ def compute_upgrade_roadmap(
     real_decks = [d for d in decks if not d.is_substituted and d.substitutions_count == 0]
     usage_source = real_decks if real_decks else list(decks)
     meta_usage_counts: Counter[int] = Counter()
+    meta_match_volumes: Counter[int] = Counter()
     card_archetypes: dict[int, set[str]] = {}
     evo_usage_counts: Counter[int] = Counter()
     hero_usage_counts: Counter[int] = Counter()
     for deck in usage_source:
         arch_val = deck.resolved_archetype.value
+        vol = max(1, int(deck.matches))
         for cid in set(deck.card_ids):
             meta_usage_counts[cid] += 1
+            meta_match_volumes[cid] += vol
             card_archetypes.setdefault(cid, set()).add(arch_val)
         for cid in set(deck.required_evo_card_ids):
             evo_usage_counts[cid] += 1
         for cid in set(deck.required_hero_card_ids):
             hero_usage_counts[cid] += 1
-    max_meta_usage = max(meta_usage_counts.values(), default=1)
+    max_meta_volume = max(meta_match_volumes.values(), default=1)
 
     scored, _ = evaluate_corpus(
         decks,
@@ -580,8 +587,10 @@ def compute_upgrade_roadmap(
         if len(complete_filtered) >= n_decks:
             base_filtered = complete_filtered
     filtered = _filter_breakdowns_by_min_owned_level(base_filtered, profile, min_owned_card_level)
-    focus_breakdowns = _prune_candidates_stratified(filtered, max(n_decks, focus_limit))
-    if len(focus_breakdowns) < n_decks:
+    # Solve baseline against the FULL solver candidate pool (up to 300, matching the Decks tab)
+    # so counterfactual deltas never report phantom jumps caused by omitting optimal decks.
+    baseline_pool = _prune_candidates_stratified(filtered, max(n_decks, 300, focus_limit))
+    if len(baseline_pool) < n_decks:
         return UpgradeRoadmap(
             baseline_q_set=0.0,
             target_level=playstyle.target_level,
@@ -593,7 +602,7 @@ def compute_upgrade_roadmap(
             elapsed_seconds=round(time.perf_counter() - t0, 4),
         )
 
-    solve_cfg = OptimizerConfig(
+    baseline_solve_cfg = OptimizerConfig(
         game_format=game_format,
         num_decks=n_decks,
         max_per_archetype=max_per_archetype,
@@ -602,10 +611,10 @@ def compute_upgrade_roadmap(
         min_card_level=min_card_level,
         min_owned_card_level=min_owned_card_level,
         require_complete_deck=require_complete_deck,
-        max_candidates=max(n_decks, focus_limit),
-        max_time_seconds=0.35,
+        max_candidates=max(n_decks, len(baseline_pool)),
+        max_time_seconds=0.50,
     )
-    base_solutions, _ = solve_from_breakdowns(focus_breakdowns, solve_cfg)
+    base_solutions, _ = solve_from_breakdowns(baseline_pool, baseline_solve_cfg)
     if not base_solutions:
         return UpgradeRoadmap(
             baseline_q_set=0.0,
@@ -622,6 +631,23 @@ def compute_upgrade_roadmap(
     baseline_q_set = baseline_sol.set_score.total_score
     baseline_deck_ids = {d.deck_id for d in baseline_sol.decks}
     cards_by_id = {c.id: c for c in profile.cards}
+
+    # Pin all true baseline decks into focus_breakdowns so every counterfactual starts from
+    # the EXACT same optimum shown on the Decks tab (zero phantom deltas!).
+    focus_raw = _prune_candidates_stratified(filtered, max(n_decks, focus_limit))
+    focus_seen_ids = {b.deck_id for b in focus_raw}
+    focus_breakdowns = list(focus_raw)
+    for b_deck in baseline_sol.decks:
+        if b_deck.deck_id not in focus_seen_ids:
+            focus_breakdowns.append(b_deck)
+            focus_seen_ids.add(b_deck.deck_id)
+
+    solve_cfg = baseline_solve_cfg.model_copy(
+        update={
+            "max_candidates": max(n_decks, len(focus_breakdowns)),
+            "max_time_seconds": 0.35,
+        }
+    )
 
     # --- 1. Counterfactual Card Upgrade ROI (stratified across all 5 rarities) ---
     index_by_card: dict[int, list[int]] = {}
@@ -769,8 +795,9 @@ def compute_upgrade_roadmap(
             new_q_set=new_q,
             breakpoints_rescued=breakpoints_by_card.get(cid, []),
             meta_deck_usage_count=meta_usage_counts.get(cid, 0),
+            meta_match_volume=meta_match_volumes.get(cid, 0),
             archetype_count=len(card_archetypes.get(cid, ())),
-            max_meta_usage=max_meta_usage,
+            max_meta_volume=max_meta_volume,
             affected_decks=affected,
         )
         tested_roi_by_id[cid] = roi
@@ -812,8 +839,9 @@ def compute_upgrade_roadmap(
                     new_q_set=baseline_q_set,
                     breakpoints_rescued=breakpoints_by_card.get(cid, []),
                     meta_deck_usage_count=usage,
+                    meta_match_volume=meta_match_volumes.get(cid, 0),
                     archetype_count=len(card_archetypes.get(cid, ())),
-                    max_meta_usage=max_meta_usage,
+                    max_meta_volume=max_meta_volume,
                     affected_decks=(),
                 )
             )
@@ -847,8 +875,9 @@ def compute_upgrade_roadmap(
                 new_q_set=baseline_q_set,
                 breakpoints_rescued=bp,
                 meta_deck_usage_count=usage,
+                meta_match_volume=meta_match_volumes.get(cid, 0),
                 archetype_count=len(card_archetypes.get(cid, ())),
-                max_meta_usage=max_meta_usage,
+                max_meta_volume=max_meta_volume,
                 affected_decks=(),
             )
         )
@@ -995,6 +1024,9 @@ def compute_upgrade_roadmap(
         else:
             tier1_hero_rois.append(roi_item)
 
+    # Sort Evo/Hero Tier 1 strictly by score boost, then real meta breadth — AND exclude
+    # outside-focus deck injections whose un-mutated score already existed in baseline_pool
+    # (already prevented by pinning the true 300-candidate baseline above!).
     tier1_evo_rois.sort(key=_form_roi_sort_key, reverse=True)
     tier1_hero_rois.sort(key=_form_roi_sort_key, reverse=True)
     combined_tier1 = sorted(

@@ -2614,8 +2614,8 @@ def main() -> None:
             elif selected_roi_view == "🌱 F2P Long-Term":
                 st.caption(
                     "Best evergreen investments across the entire meta — scored by "
-                    "**40% meta usage · 25% archetype breadth · 15% breakpoints · "
-                    "12% copy readiness · 8% Gold cost**."
+                    "**50% match volume · 20% archetype breadth · 15% breakpoints · "
+                    "10% copy readiness · 5% Gold cost**."
                 )
                 if roadmap.f2p_long_term:
                     for rank, upg in enumerate(roadmap.f2p_long_term, start=1):
