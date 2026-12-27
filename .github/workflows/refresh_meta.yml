@@ -38,20 +38,39 @@ jobs:
         if: steps.check_token.outputs.configured == 'true'
         run: uv pip install -e ".[dev,ml]"
 
-      - name: Restore rolling 14-day match cache
+      - name: Restore rolling 30-day match cache
+        id: restore_matches
         if: steps.check_token.outputs.configured == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: data/raw/matches.parquet
-          key: cr-matches-${{ github.run_id }}
+          path: |
+            data/raw/matches.parquet
+            data/raw/matches.state.json
+          key: cr-matches-v2-${{ github.run_id }}
           restore-keys: |
+            cr-matches-v2-
             cr-matches-
 
-      - name: Run quality-gated rolling 14-day meta & ML refresh
+      - name: Run quality-gated rolling 30-day meta & ML refresh
         if: steps.check_token.outputs.configured == 'true'
         env:
           CR_API_TOKEN: ${{ secrets.CR_API_TOKEN }}
-        run: uv run --no-sync python scripts/refresh_artifacts.py --rolling-days 14
+        run: >
+          uv run --no-sync python scripts/refresh_artifacts.py
+          --seed-limit 500
+          --ladder-seed-limit 200
+          --max-players 4000
+          --rolling-days 30
+          --refresh-ttl-hours 12
+
+      - name: Save rolling 30-day match cache (breaks cold-start gate deadlock)
+        if: always() && steps.check_token.outputs.configured == 'true' && hashFiles('data/raw/matches.parquet') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/raw/matches.parquet
+            data/raw/matches.state.json
+          key: cr-matches-v2-${{ github.run_id }}
 
       - name: Verify ML & optimizer tests
         if: steps.check_token.outputs.configured == 'true'

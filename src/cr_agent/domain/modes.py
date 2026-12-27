@@ -42,6 +42,8 @@ BANNED_MODE_TOKENS: Final[tuple[str, ...]] = (
     "teamvsteam",
     "2v2",
     "boatbattle",
+    "friendly",
+    "showdown",
 )
 
 

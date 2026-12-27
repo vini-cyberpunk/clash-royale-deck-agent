@@ -216,9 +216,11 @@ def merge_rolling_matches(
 def refresh_artifacts(
     *,
     seed_limit: int = 250,
+    ladder_seed_limit: int = 0,
     max_players: int = 2000,
     concurrency: int = 8,
     rolling_days: int = DEFAULT_ROLLING_DAYS,
+    refresh_ttl_hours: float | None = 12.0,
     matches_output: Path = DEFAULT_MATCHES_PATH,
     meta_output: Path = DEFAULT_META_PATH,
     models_dir: Path = DEFAULT_MODELS_DIR,
@@ -233,7 +235,13 @@ def refresh_artifacts(
 ) -> RefreshResult:
     """Run crawl -> rolling merge -> corpus -> train -> gate -> atomic promote."""
     active_crawl = crawl_fn or (
-        lambda **kwargs: asyncio.run(crawl_matches(**kwargs))
+        lambda **kwargs: asyncio.run(
+            crawl_matches(
+                ladder_seed_limit=ladder_seed_limit,
+                refresh_ttl_hours=refresh_ttl_hours,
+                **kwargs,
+            )
+        )
     )
     active_build = build_corpus_fn or build_meta_corpus
     active_train = train_fn or train_and_evaluate
@@ -295,12 +303,20 @@ def refresh_artifacts(
 def main(
     seed_limit: Annotated[
         int,
-        typer.Option("--seed-limit", min=1, help="Leaderboard seed players to crawl."),
-    ] = 250,
+        typer.Option("--seed-limit", min=1, help="PoL leaderboard seed players to crawl."),
+    ] = 500,
+    ladder_seed_limit: Annotated[
+        int,
+        typer.Option(
+            "--ladder-seed-limit",
+            min=0,
+            help="Additional Ladder leaderboard seed players to crawl.",
+        ),
+    ] = 200,
     max_players: Annotated[
         int,
         typer.Option("--max-players", min=1, help="Maximum players to crawl."),
-    ] = 2000,
+    ] = 4000,
     concurrency: Annotated[
         int,
         typer.Option("--concurrency", min=1, help="Concurrent battlelog requests."),
@@ -312,7 +328,15 @@ def main(
             min=1,
             help="Rolling window in days for merging & pruning cached matches.",
         ),
-    ] = DEFAULT_ROLLING_DAYS,
+    ] = 30,
+    refresh_ttl_hours: Annotated[
+        float,
+        typer.Option(
+            "--refresh-ttl-hours",
+            min=0.0,
+            help="Re-fetch previously visited players older than N hours.",
+        ),
+    ] = 12.0,
     matches_output: Annotated[
         Path,
         typer.Option("--matches-output", help="Path for raw matches Parquet."),
@@ -333,9 +357,11 @@ def main(
     """Run quality-gated daily meta & LightGBM artifact refresh."""
     result = refresh_artifacts(
         seed_limit=seed_limit,
+        ladder_seed_limit=ladder_seed_limit,
         max_players=max_players,
         concurrency=concurrency,
         rolling_days=rolling_days,
+        refresh_ttl_hours=refresh_ttl_hours,
         matches_output=matches_output,
         meta_output=meta_output,
         models_dir=models_dir,

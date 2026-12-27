@@ -98,6 +98,10 @@ def _make_entry(
         ({"battle_type": "boatBattle"}, "boatBattle type"),
         ({"battle_type": "friendly"}, "friendly type"),
         ({"battle_type": "trail", "game_mode_name": "ChaosMode_1v1"}, "trail with gimmick mode"),
+        (
+            {"battle_type": "trail", "game_mode_name": "Showdown_Friendly"},
+            "trail Showdown_Friendly",
+        ),
         ({"team_tt_level": None}, "missing tower troop on pathOfLegend"),
         ({"duplicate_card": True}, "duplicate card ID"),
     ],

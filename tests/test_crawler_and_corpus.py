@@ -365,3 +365,51 @@ def test_build_meta_corpus_defragments_8card_core_and_picks_canonical_variant() 
     # _DECK_A[1] (26000014) < _DECK_A[0] (26000021) lexicographically, so [_DECK_A[1]] wins tie!
     assert tie_a["required_evo_card_ids"] == [min(_DECK_A[0], _DECK_A[1])]
     assert tie_a["tower_troop_id"] == 159000001
+
+
+async def test_crawler_ttl_refetches_stale_visited_tags(tmp_path: Path) -> None:
+    collect_mod = _load_script("collect_matches_ttl_mod", "collect_matches.py")
+    output_parquet = tmp_path / "matches.parquet"
+    state_file = tmp_path / "matches.state.json"
+    # Legacy/stale timestamp (24h ago) must be re-fetched when refresh_ttl_hours=12.
+    state_file.write_text('{"#SEED1": 1000}', encoding="utf-8")
+
+    settings = ClashRoyaleSettings(
+        _env_file=None,
+        api_token=SecretStr("synthetic-token"),
+        base_url="https://proxy.royaleapi.dev/v1",
+        max_retries=0,
+    )
+    match_payload = _battle_payload(
+        battle_time="20261227T050000.000Z",
+        tag_team="#SEED1",
+        tag_opp="#P1",
+    )
+    with respx.mock(assert_all_called=True) as mock_router:
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/locations/global/pathoflegend/players",
+            params={"limit": "1"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"items": [{"tag": "#SEED1", "name": "S1", "rank": 1, "eloRating": 3100}]},
+            )
+        )
+        seed_route = mock_router.get(
+            "https://proxy.royaleapi.dev/v1/players/%23SEED1/battlelog"
+        ).mock(return_value=httpx.Response(200, json=[match_payload]))
+        mock_router.get(
+            "https://proxy.royaleapi.dev/v1/players/%23P1/battlelog"
+        ).mock(return_value=httpx.Response(200, json=[]))
+
+        async with ClashRoyaleClient(settings) as client:
+            df = await collect_mod.crawl_matches(
+                output_path=output_parquet,
+                state_path=state_file,
+                seed_limit=1,
+                max_players=5,
+                refresh_ttl_hours=12.0,
+                client=client,
+            )
+    assert seed_route.call_count == 1
+    assert len(df) == 1
