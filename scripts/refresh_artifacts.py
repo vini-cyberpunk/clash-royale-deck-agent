@@ -176,6 +176,14 @@ def _promote_artifacts(
         shutil.copy2(src, tmp)
         tmp.replace(dst)
 
+    # Optionally promote Model B (level calibrator) when trained on unequal-level matches.
+    calibrator_src = models_dir / "level_calibrator.joblib"
+    if calibrator_src.exists():
+        cal_dst = artifacts_dir / "level_calibrator.joblib"
+        cal_tmp = artifacts_dir / ".level_calibrator.joblib.tmp"
+        shutil.copy2(calibrator_src, cal_tmp)
+        cal_tmp.replace(cal_dst)
+
     meta_dst = artifacts_dir / "metadata.json"
     meta_tmp = artifacts_dir / ".metadata.json.tmp"
     meta_tmp.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")

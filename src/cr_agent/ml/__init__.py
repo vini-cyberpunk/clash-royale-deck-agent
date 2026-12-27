@@ -20,6 +20,7 @@ from cr_agent.ml.matchups import (
     MatchupReport,
     analyze_lineup_coverage,
     compute_archetype_matchups,
+    rerank_lineups_by_coverage,
 )
 from cr_agent.ml.synergy_lgbm import LightGBMSynergyScorer, SynergyLightGBMModel
 from cr_agent.ml.validity_gate import (
@@ -54,6 +55,7 @@ __all__ = [
     "compute_classification_metrics",
     "compute_ece",
     "compute_level_diff_features",
+    "rerank_lineups_by_coverage",
     "run_error_analysis",
     "temporal_train_val_split",
 ]

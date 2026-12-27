@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -180,9 +181,40 @@ def analyze_lineup_coverage(
     return warnings
 
 
+def rerank_lineups_by_coverage(
+    solutions: Sequence[Any],
+    matchup_reports_by_rank: dict[int, Sequence[MatchupReport]],
+    *,
+    counter_threshold: float = 0.47,
+    blind_spot_penalty: float = 1.5,
+) -> list[Any]:
+    """Reorder multi-deck solutions to penalize shared meta-archetype blind spots.
+
+    Leaves each solution's underlying ``set_score`` untouched for transparency,
+    re-ranking only the returned display order with ``rank`` updated ``1..K``.
+    """
+    if len(solutions) < 2:
+        return list(solutions)
+
+    scored: list[tuple[float, float, Any]] = []
+    for sol in solutions:
+        reports = matchup_reports_by_rank.get(sol.rank, ())
+        warnings = analyze_lineup_coverage(reports, counter_threshold=counter_threshold)
+        raw_q = float(sol.set_score.total_score)
+        effective_q = raw_q - blind_spot_penalty * len(warnings)
+        scored.append((effective_q, raw_q, sol))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [
+        item[2].model_copy(update={"rank": new_rank})
+        for new_rank, item in enumerate(scored, start=1)
+    ]
+
+
 __all__ = [
     "ArchetypeMatchup",
     "MatchupReport",
     "analyze_lineup_coverage",
     "compute_archetype_matchups",
+    "rerank_lineups_by_coverage",
 ]

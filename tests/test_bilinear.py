@@ -172,3 +172,76 @@ def test_hybrid_scorer_loads_bilinear_and_legacy_lgbm(tmp_path: Path) -> None:
     )
     assert 0.0 <= hs_bi.score(cand) <= 1.0
     assert 0.0 <= hs_lgb.score(cand) <= 1.0
+
+
+def test_level_calibrator_estimate_win_rate_vs_meta_monotonic() -> None:
+    from cr_agent.ml.level_calibrator import LevelCalibratorModel
+
+    eq_df = _rps_df(n_matches=120, seed=3)
+    bi = SkewSymmetricBilinearModel()
+    bi.fit(eq_df, val_fraction=0.2)
+
+    rng = random.Random(7)
+    un_rows: list[dict[str, Any]] = []
+    for i in range(160):
+        lvl_a = rng.choice([12, 13, 14, 15, 16])
+        lvl_b = rng.choice([12, 13, 14, 15, 16])
+        if lvl_a == lvl_b:
+            lvl_a = min(16, lvl_a + 1)
+        prob_a = float(1.0 / (1.0 + np.exp(-0.9 * (lvl_a - lvl_b))))
+        un_rows.append(
+            {
+                "match_id": f"un_{i}",
+                "battle_time_sec": 1_766_100_000 + i * 60,
+                "pool": "unequal_level",
+                "tag_a": "#A",
+                "tag_b": "#B",
+                "deck_a": list(_D0),
+                "deck_b": list(_D1),
+                "evo_a": [_D0[0]],
+                "evo_b": [_D1[0]],
+                "hero_a": [],
+                "hero_b": [],
+                "levels_a": [lvl_a] * 8,
+                "levels_b": [lvl_b] * 8,
+                "tower_a": 159000000,
+                "tower_b": 159000000,
+                "tower_level_a": lvl_a,
+                "tower_level_b": lvl_b,
+                "winner": 1 if rng.random() < prob_a else 0,
+                "archetype_a": "cycle",
+                "archetype_b": "cycle",
+            }
+        )
+    cal = LevelCalibratorModel(bi, backend="logistic")
+    cal.fit(pd.DataFrame(un_rows), val_fraction=0.2)
+
+    cand = MetaDeck(
+        deck_id="d0",
+        name="D0",
+        card_ids=tuple(_D0),
+        tower_troop_id=159000000,
+        wins=10,
+        matches=20,
+    )
+    opp = MetaDeck(
+        deck_id="d1",
+        name="D1",
+        card_ids=tuple(_D1),
+        tower_troop_id=159000000,
+        wins=10,
+        matches=20,
+    )
+    wr_16 = cal.estimate_win_rate_vs_meta(
+        cand, [opp], {c: 16 for c in _D0}, {159000000: 16}, target_level=16
+    )
+    wr_13 = cal.estimate_win_rate_vs_meta(
+        cand, [opp], {c: 13 for c in _D0}, {159000000: 13}, target_level=16
+    )
+    wr_boost = cal.estimate_win_rate_vs_meta(
+        cand, [opp], {c: 13 for c in _D0}, {159000000: 13}, target_level=16, min_card_level=15
+    )
+    assert wr_16 is not None
+    assert wr_13 is not None
+    assert wr_boost is not None
+    assert wr_16 > wr_boost > wr_13

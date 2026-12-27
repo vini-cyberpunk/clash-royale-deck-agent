@@ -150,3 +150,55 @@ def test_compute_archetype_matchups_with_hybrid_scorer_is_fast() -> None:
     assert report.best_matchups[0].win_probability == pytest.approx(
         max(m.win_probability for m in report.archetype_matchups)
     )
+
+
+def test_rerank_lineups_by_coverage_prefers_blind_spot_free_close_lineup() -> None:
+    from types import SimpleNamespace
+    from typing import Any
+
+    from pydantic import BaseModel, ConfigDict
+
+    from cr_agent.ml.matchups import ArchetypeMatchup, rerank_lineups_by_coverage
+
+    class _FakeSol(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        rank: int
+        set_score: Any
+
+    s1 = _FakeSol(rank=1, set_score=SimpleNamespace(total_score=72.27))
+    s2 = _FakeSol(rank=2, set_score=SimpleNamespace(total_score=71.68))
+    s3 = _FakeSol(rank=3, set_score=SimpleNamespace(total_score=69.00))
+
+    weak_cycle = MatchupReport(
+        deck_id="d_weak",
+        archetype_matchups=(
+            ArchetypeMatchup(
+                archetype=DeckArchetype.CYCLE,
+                win_probability=0.44,
+                sample_count=3,
+                representative_deck_name="Hog",
+            ),
+        ),
+    )
+    strong_cycle = MatchupReport(
+        deck_id="d_ok",
+        archetype_matchups=(
+            ArchetypeMatchup(
+                archetype=DeckArchetype.CYCLE,
+                win_probability=0.52,
+                sample_count=3,
+                representative_deck_name="Hog",
+            ),
+        ),
+    )
+
+    reranked = rerank_lineups_by_coverage(
+        [s1, s2, s3],
+        {
+            1: [weak_cycle, weak_cycle],
+            2: [strong_cycle, weak_cycle],
+            3: [strong_cycle, strong_cycle],
+        },
+    )
+    assert [s.set_score.total_score for s in reranked] == [71.68, 72.27, 69.00]
+    assert [s.rank for s in reranked] == [1, 2, 3]

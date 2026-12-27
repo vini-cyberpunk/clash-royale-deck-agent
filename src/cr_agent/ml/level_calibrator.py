@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -178,6 +179,50 @@ class LevelCalibratorModel:
     def predict_proba(self, df: pd.DataFrame) -> Float64Array:
         """Predict win probability ``P(A beats B)`` accounting for level/Evo disparity."""
         return sigmoid(self.predict_logit(df))
+
+    def estimate_win_rate_vs_meta(
+        self,
+        deck: Any,
+        meta_decks: Sequence[Any],
+        player_levels: Mapping[int, int],
+        tower_levels: Mapping[int, int],
+        *,
+        target_level: int = 16,
+        min_card_level: int | None = None,
+        max_opponents: int = 16,
+    ) -> float | None:
+        """Estimate real-level expected win rate vs. top meta decks using Model B."""
+        if not meta_decks:
+            return None
+        opps = list(meta_decks)[: max(1, max_opponents)]
+        lvl_a = [
+            max(player_levels.get(int(cid), 11), min_card_level)
+            if min_card_level is not None
+            else player_levels.get(int(cid), 11)
+            for cid in deck.card_ids
+        ]
+        tt_raw = tower_levels.get(int(deck.tower_troop_id), 11)
+        tt_lvl_a = max(tt_raw, min_card_level) if min_card_level is not None else tt_raw
+        rows: list[dict[str, object]] = []
+        for opp in opps:
+            rows.append(
+                {
+                    "deck_a": sorted(int(c) for c in deck.card_ids),
+                    "deck_b": sorted(int(c) for c in opp.card_ids),
+                    "evo_a": sorted(int(c) for c in getattr(deck, "active_evolutions", ())),
+                    "evo_b": sorted(int(c) for c in getattr(opp, "required_evo_card_ids", ())),
+                    "hero_a": sorted(int(c) for c in getattr(deck, "active_heroes", ())),
+                    "hero_b": sorted(int(c) for c in getattr(opp, "required_hero_card_ids", ())),
+                    "levels_a": lvl_a,
+                    "levels_b": [target_level] * 8,
+                    "tower_a": int(deck.tower_troop_id),
+                    "tower_b": int(opp.tower_troop_id),
+                    "tower_level_a": tt_lvl_a,
+                    "tower_level_b": target_level,
+                }
+            )
+        probs = self.predict_proba(pd.DataFrame(rows))
+        return float(np.clip(probs.mean(), 0.0, 1.0)) if probs.size > 0 else None
 
     def save(self, path: Path) -> None:
         """Persist fitted calibrator artifact with ``joblib``."""
