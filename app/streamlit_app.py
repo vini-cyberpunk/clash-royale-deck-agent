@@ -440,7 +440,35 @@ button[data-testid="stBaseButton-pillsActive"],
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.74rem;
     color: #e2e8f0;
-    margin-bottom: 0.55rem;
+    margin-bottom: 0.45rem;
+}
+.cr-deck-flags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-bottom: 0.5rem;
+}
+.cr-flag-chip {
+    display: inline-block;
+    border-radius: 999px;
+    padding: 0.14rem 0.52rem;
+    font-size: 0.68rem;
+    font-weight: 700;
+}
+.cr-flag-chip.ok {
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.42);
+    color: #a7f3d0;
+}
+.cr-flag-chip.warn {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    color: #fde68a;
+}
+.cr-flag-chip.bad {
+    background: rgba(244, 63, 94, 0.14);
+    border: 1px solid rgba(244, 63, 94, 0.42);
+    color: #fecdd3;
 }
 .cr-card-grid {
     display: grid;
@@ -1018,6 +1046,47 @@ def _render_deck_card_html(
     slot_label_html = (
         f'<div class="cr-slot-label">{html.escape(slot_label)}</div>' if slot_label else ""
     )
+    flag_chips: list[str] = []
+    bp_report = deck.breakpoint_report
+    if bp_report is not None and bp_report.critical_count > 0:
+        bp_cards = list(
+            dict.fromkeys(f"{a.card_name} Lv{a.player_level}" for a in bp_report.alerts)
+        )
+        bp_label = f"⚠️ {bp_report.critical_count} BP: {', '.join(bp_cards[:2])}"
+        if len(bp_cards) > 2:
+            bp_label += f" +{len(bp_cards) - 2}"
+        flag_chips.append(f'<span class="cr-flag-chip bad">{html.escape(bp_label)}</span>')
+    else:
+        flag_chips.append('<span class="cr-flag-chip ok">✅ 0 fatal BPs</span>')
+    syn_report = deck.synergy_report
+    if syn_report is not None and syn_report.anti_synergies:
+        top_anti = syn_report.anti_synergies[0]
+        if "small spell" in top_anti.lower():
+            short_anti = "No small spell"
+        elif "heavy elixir" in top_anti.lower():
+            short_anti = "Heavy / weak bait def"
+        elif "reset or defensive building" in top_anti.lower():
+            short_anti = "No reset / building"
+        elif "tank killer" in top_anti.lower():
+            short_anti = "Weak tank defense"
+        elif "brick risk" in top_anti.lower():
+            short_anti = f"{syn_report.brick_probability * 100:.0f}% brick risk"
+        elif "air defense" in top_anti.lower():
+            short_anti = "Weak air defense"
+        elif "win condition" in top_anti.lower():
+            short_anti = "No win condition"
+        else:
+            short_anti = top_anti[:28]
+        extra = (
+            f" +{len(syn_report.anti_synergies) - 1}"
+            if len(syn_report.anti_synergies) > 1
+            else ""
+        )
+        flag_chips.append(
+            f'<span class="cr-flag-chip warn">⚡ {html.escape(short_anti + extra)}</span>'
+        )
+    flags_html = f'<div class="cr-deck-flags">{"".join(flag_chips)}</div>'
+
     return (
         '<div class="cr-deck-box">'
         f"{slot_label_html}"
@@ -1031,6 +1100,7 @@ def _render_deck_card_html(
         f"<span>{tower_img}{safe_tower}</span>"
         "</div>"
         f'<div class="cr-pillars">{html.escape(pillar_strip)}</div>'
+        f"{flags_html}"
         f'<div class="cr-card-grid">{"".join(tiles_html)}</div>'
         "</div>"
     )
@@ -1784,7 +1854,7 @@ def main() -> None:
 
     default_top_k = 3
     with st.expander("⚙️ Customize / Ban Cards", expanded=False):
-        x1, x2 = st.columns(2, vertical_alignment="bottom")
+        x1, x2, x3 = st.columns([1.2, 1.4, 1.2], vertical_alignment="bottom")
         with x1:
             expand_variants = st.toggle("Allow 1-Card Swaps", key="expand_variants")
         with x2:
@@ -1794,6 +1864,18 @@ def main() -> None:
                 max_value=5,
                 value=default_top_k,
                 key=f"top_k_{game_format.value}_{effective_num_decks}",
+            )
+        with x3:
+            min_owned_card_level = st.selectbox(
+                "Min Card Level",
+                options=[None, 13, 14, 15, 16],
+                index=0,
+                format_func=lambda v: "Any level" if v is None else f"Min Lv {v} (strict)",
+                help=(
+                    "Strictly excludes decks containing any card whose real level "
+                    "is below this threshold."
+                ),
+                key=f"min_owned_lvl_{game_format.value}",
             )
         f1, f2, f3 = st.columns(3)
         with f1:
@@ -1979,6 +2061,7 @@ def main() -> None:
         scoring_mode_key,
         personalization_strength,
         effective_min_card_level,
+        min_owned_card_level,
         slot_min_card_levels,
         expand_variants,
         must_include_ids,
@@ -2012,6 +2095,7 @@ def main() -> None:
                         mode=effective_scoring_mode,
                         personalization_strength=personalization_strength,
                         min_card_level=effective_min_card_level,
+                        min_owned_card_level=min_owned_card_level,
                         slot_min_card_levels=slot_min_card_levels,
                         diverse_alternatives=True,
                         must_include_cards=frozenset(must_include_ids),
@@ -2102,14 +2186,14 @@ def main() -> None:
             if (
                 game_format is GameFormat.CLAN_WAR
                 and not expand_variants
-                and any(d.level_score < 0.30 for d in result.solutions[0].decks)
+                and any(d.level_score < 0.50 for d in result.solutions[0].decks)
             ):
                 sw_l, sw_r = st.columns([3.2, 1.3], vertical_alignment="center")
                 with sw_l:
                     st.info(
-                        "One or more War decks contain severely underleveled cards "
-                        "(L < 0.30). Safe 1-card swaps can replace low-level slots "
-                        "with your maxed cards."
+                        "One or more War decks have underleveled cards or fatal level "
+                        "breakpoints (L < 0.50). Safe 1-card swaps can replace low-level "
+                        "slots with your stronger cards."
                     )
                 with sw_r:
                     if st.button("Enable 1-Card Swaps", key="btn_enable_war_swaps"):
