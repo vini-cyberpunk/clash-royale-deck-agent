@@ -315,7 +315,8 @@ _ALL_CARDS: Final[tuple[CardMetadata, ...]] = (
     _meta(28000003, "Rocket", 6, frozenset({_BS, _SP}), _SP_CRIT),
     _meta(28000004, "Goblin Barrel", 3, frozenset({_WC}), _BP),
     _meta(28000005, "Freeze", 4, frozenset({_BS}), _L),
-    _meta(28000006, "Mirror", None, frozenset({_CY}), _L),
+    # Mirror spawns +1 level copies of any card, so under-leveled Mirror ruins deck breakpoints.
+    _meta(28000006, "Mirror", None, frozenset({_CY}), _WC_S),
     _meta(28000007, "Lightning", 6, frozenset({_BS}), _SP_CRIT),
     _meta(28000008, "Zap", 2, frozenset({_SS, _CY}), _SP_CRIT),
     _meta(28000009, "Poison", 4, frozenset({_BS, _SP}), _SP_CRIT),

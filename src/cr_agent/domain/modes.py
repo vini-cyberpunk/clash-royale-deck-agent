@@ -12,6 +12,7 @@ ALLOWED_COMPETITIVE_TYPES: Final[frozenset[str]] = frozenset(
     {
         "pathOfLegend",
         "PvP",
+        "trail",
         "riverRacePvP",
         "riverRaceDuel",
         "riverRaceDuelColosseum",
@@ -51,11 +52,17 @@ def _has_banned_token(text: str | None) -> bool:
     return any(token in lowered for token in BANNED_MODE_TOKENS)
 
 
-def _is_valid_1v1_participant(participant: BattleParticipant) -> bool:
+def _is_valid_1v1_participant(
+    participant: BattleParticipant,
+    *,
+    allow_missing_tower: bool = False,
+) -> bool:
     if len(participant.cards) != 8:
         return False
     if len({card.id for card in participant.cards}) != 8:
         return False
+    if allow_missing_tower:
+        return len(participant.support_cards) in (0, 1)
     return len(participant.support_cards) == 1
 
 
@@ -92,14 +99,24 @@ def is_standard_competitive_match(entry: BattleLogEntry) -> bool:
     if _has_banned_token(entry.type) or _has_banned_token(game_mode_name):
         return False
 
-    return _is_valid_1v1_participant(entry.team[0]) and _is_valid_1v1_participant(
-        entry.opponent[0]
+    # Supercell omits supportCards in some live Clan War 1v1 (riverRacePvP) battlelog payloads.
+    allow_missing_tower = entry.type.strip().lower() == "riverracepvp"
+    return _is_valid_1v1_participant(
+        entry.team[0], allow_missing_tower=allow_missing_tower
+    ) and _is_valid_1v1_participant(
+        entry.opponent[0], allow_missing_tower=allow_missing_tower
     )
 
 
 def classify_match_pool(entry: BattleLogEntry) -> MatchPool:
     """Classify a battlelog entry into ``equal_level``, ``unequal_level``, or ``excluded``."""
     if not is_standard_competitive_match(entry):
+        return "excluded"
+
+    # ML training pools require explicit tower troop metadata on both sides.
+    if not _is_valid_1v1_participant(entry.team[0]) or not _is_valid_1v1_participant(
+        entry.opponent[0]
+    ):
         return "excluded"
 
     team_levels = _normalized_levels(entry.team[0])

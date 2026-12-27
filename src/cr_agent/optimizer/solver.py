@@ -109,6 +109,23 @@ def humanize_deck_name(
             if len(picked_names) >= 2:
                 break
 
+    # Add a 3rd distinguishing building/signature card when available so similar variants differ.
+    if len(picked_names) == 2:
+        distinguishing = sorted(
+            (
+                m
+                for m in metas
+                if m.name not in picked_names
+                and (
+                    m.id in (27000000, 27000003, 27000004, 27000006, 27000009, 27000010, 27000012)
+                    or m.id in (26000083, 26000061, 26000045, 26000023, 26000062, 26000042)
+                )
+            ),
+            key=lambda m: (-(m.elixir_cost or 0), m.name),
+        )
+        if distinguishing:
+            picked_names.append(distinguishing[0].name)
+
     if not picked_names:
         suffix = f" ({deck_id[-4:]})" if deck_id else ""
         return f"{arch_label}{suffix}"

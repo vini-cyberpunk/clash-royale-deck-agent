@@ -283,3 +283,55 @@ def test_real_maxed_fixture_and_parquet_returns_non_empty_evos_heroes_and_person
         assert item.card_current_level > 0
         assert item.meta_deck_usage_count > 0
     assert rm_meta.baseline_q_set != rm_pers.baseline_q_set
+
+
+def test_form_meta_expansion_label_reflects_readiness() -> None:
+    from cr_agent.optimizer.advisor import _form_meta_expansion_label
+
+    assert "needs upgrades" in _form_meta_expansion_label(10, 12, 16)
+    assert "playable" in _form_meta_expansion_label(10, 15, 16)
+    assert "maxed" in _form_meta_expansion_label(10, 16, 16)
+
+
+def test_roadmap_respects_min_card_level_seasonal_boost() -> None:
+    import pandas as pd
+
+    from cr_agent.scoring import MetaDeck
+
+    parquet_path = Path(__file__).resolve().parents[1] / "artifacts" / "meta_decks.parquet"
+    df = pd.read_parquet(parquet_path)
+    meta_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["archetype"]),
+            card_ids=tuple(int(x) for x in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(x) for x in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(x) for x in row["required_hero_card_ids"]),
+        )
+        for row in df.to_dict(orient="records")
+    ]
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+    rm_real = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.HIGH_LADDER,
+        game_format=GameFormat.SEASONAL_ARENA,
+        num_decks=1,
+    )
+    rm_boosted = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=ScoringMode.HIGH_LADDER,
+        game_format=GameFormat.SEASONAL_ARENA,
+        num_decks=1,
+        min_card_level=15,
+    )
+    assert rm_boosted.baseline_q_set > rm_real.baseline_q_set

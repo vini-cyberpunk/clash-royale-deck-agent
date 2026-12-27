@@ -1017,3 +1017,9 @@ def test_severe_anti_synergy_penalizes_ml_blended_synergy() -> None:
     assert b_bad.synergy_report is not None
     raw_blend = 0.75 * 0.60 + 0.25 * b_bad.synergy_report.domain_synergy_score
     assert b_bad.synergy_score < raw_blend - 0.07
+
+
+def test_mirror_uses_high_level_sensitivity() -> None:
+    from cr_agent.domain.cards import LEVEL_SENSITIVITY_WIN_CON, get_card_metadata
+
+    assert get_card_metadata(28000006).level_sensitivity == pytest.approx(LEVEL_SENSITIVITY_WIN_CON)

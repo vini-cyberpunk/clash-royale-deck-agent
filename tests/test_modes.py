@@ -94,10 +94,11 @@ def _make_entry(
         ({"deck_selection": "eventDeck"}, "eventDeck selection"),
         ({"deck_selection": "draft"}, "draft deck selection"),
         ({"deck_selection": None}, "missing deck selection"),
-        ({"battle_type": "trail"}, "non-allowlisted trail type"),
+        ({"battle_type": "tutorial"}, "non-allowlisted tutorial type"),
         ({"battle_type": "boatBattle"}, "boatBattle type"),
         ({"battle_type": "friendly"}, "friendly type"),
-        ({"team_tt_level": None}, "missing tower troop"),
+        ({"battle_type": "trail", "game_mode_name": "ChaosMode_1v1"}, "trail with gimmick mode"),
+        ({"team_tt_level": None}, "missing tower troop on pathOfLegend"),
         ({"duplicate_card": True}, "duplicate card ID"),
     ],
 )
@@ -116,6 +117,7 @@ def test_non_standard_modes_strictly_excluded(kwargs: dict[str, Any], reason: st
         ("challenge", "GrandChallenge", 11, 10, "equal_level"),
         ("PvP", "Ladder", 16, 16, "equal_level"),
         ("PvP", "Ladder", 15, 13, "unequal_level"),
+        ("trail", "Ladder", 16, 15, "unequal_level"),
         ("riverRacePvP", "CW_Battle_1v1", 16, 14, "unequal_level"),
         ("riverRaceDuel", "CW_Duel_1v1", 15, 16, "unequal_level"),
         ("riverRaceDuelColosseum", "CW_Duel_1v1", 14, 15, "unequal_level"),
@@ -148,3 +150,14 @@ def test_real_battlelog_fixture_event_matches_are_excluded() -> None:
     assert entries
     assert all(not is_standard_competitive_match(entry) for entry in entries)
     assert all(classify_match_pool(entry) == "excluded" for entry in entries)
+
+
+def test_riverracepvp_empty_support_cards_allowed_for_profiling_not_ml() -> None:
+    entry = _make_entry(
+        battle_type="riverRacePvP",
+        game_mode_name="CW_Battle_1v1",
+        team_tt_level=None,
+        opp_tt_level=None,
+    )
+    assert is_standard_competitive_match(entry) is True
+    assert classify_match_pool(entry) == "excluded"

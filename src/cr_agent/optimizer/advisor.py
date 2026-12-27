@@ -82,9 +82,19 @@ def _form_roi_sort_key(roi: FormUnlockROI) -> tuple[float, int, int]:
     )
 
 
-def _form_meta_expansion_label(usage: int, card_level: int) -> str:
+def _form_meta_expansion_label(
+    usage: int,
+    card_level: int,
+    target_int: int = 16,
+) -> str:
     deck_noun = "deck" if usage == 1 else "decks"
-    return f"Unlocks {usage} meta {deck_noun} · Lv{card_level} ready"
+    if card_level >= target_int:
+        readiness = f"Lv{card_level} maxed"
+    elif card_level >= target_int - 1:
+        readiness = f"Lv{card_level} playable"
+    else:
+        readiness = f"Lv{card_level} (needs upgrades)"
+    return f"Unlocks {usage} meta {deck_noun} · {readiness}"
 
 
 class CardUpgradeROI(BaseModel):
@@ -369,7 +379,7 @@ def _backfill_form_unlocks(
                 new_q_set=round(baseline_q_set, 4),
                 meta_deck_usage_count=usage,
                 affected_decks=(),
-                reason_label=_form_meta_expansion_label(usage, cur_lvl),
+                reason_label=_form_meta_expansion_label(usage, cur_lvl, target_int),
                 card_current_level=cur_lvl,
             )
         )
@@ -411,6 +421,7 @@ def compute_upgrade_roadmap(
     game_format: GameFormat = GameFormat.CLAN_WAR,
     num_decks: int | None = None,
     personalization_strength: float = 0.0,
+    min_card_level: int | None = None,
 ) -> UpgradeRoadmap:
     """Rank overall and per-rarity card upgrades plus separate Evo/Hero unlocks."""
     t0 = time.perf_counter()
@@ -442,6 +453,7 @@ def compute_upgrade_roadmap(
         synergy_scorer=cached_scorer,
         elixir_overrides=elixir_overrides,
         personalization_strength=personalization_strength,
+        min_card_level=min_card_level,
     )
     filtered = [
         b
@@ -469,6 +481,7 @@ def compute_upgrade_roadmap(
         max_per_archetype=max_per_archetype,
         must_include_cards=must_include_cards,
         excluded_cards=excluded_cards,
+        min_card_level=min_card_level,
         max_candidates=max(n_decks, focus_limit),
         max_time_seconds=0.35,
     )
@@ -496,29 +509,36 @@ def compute_upgrade_roadmap(
         for cid in set(b.card_ids):
             index_by_card.setdefault(cid, []).append(idx)
 
+    def _effective_lvl(owned: PlayerCard) -> int | None:
+        raw = owned.normalized_level
+        if raw is None:
+            return None
+        return max(raw, min_card_level) if min_card_level is not None else raw
+
     card_priority: Counter[int] = Counter()
     sorted_focus = sorted(focus_breakdowns, key=lambda b: b.total_score, reverse=True)
     for b in sorted_focus[: max(24, len(baseline_sol.decks))]:
         weight = 3 if b.deck_id in baseline_deck_ids else 1
         for cid in b.card_ids:
             owned = cards_by_id.get(cid)
-            if owned is None or owned.normalized_level is None or owned.rarity is None:
+            if owned is None or owned.rarity is None:
                 continue
-            if owned.normalized_level < target_int:
+            eff_lvl = _effective_lvl(owned)
+            if eff_lvl is not None and eff_lvl < target_int:
                 card_priority[cid] += weight
 
     eligible_focus_ids = [
         cid
         for cid in index_by_card
         if (owned := cards_by_id.get(cid)) is not None
-        and owned.normalized_level is not None
         and owned.rarity is not None
-        and owned.normalized_level < target_int
+        and (eff := _effective_lvl(owned)) is not None
+        and eff < target_int
     ]
     breakpoints_by_card: dict[int, list[str]] = {
         cid: _compute_breakpoints_rescued(
             cid,
-            cards_by_id[cid].normalized_level or 1,
+            _effective_lvl(cards_by_id[cid]) or 1,
             target_int,
         )
         for cid in eligible_focus_ids
@@ -557,6 +577,7 @@ def compute_upgrade_roadmap(
                 synergy_scorer=cached_scorer,
                 elixir_overrides=elixir_overrides,
                 personalization_strength=personalization_strength,
+                min_card_level=min_card_level,
             )
             mutated_breakdowns[idx] = new_b
             if not math.isclose(new_b.total_score, base_b.total_score, abs_tol=1e-9):
@@ -693,6 +714,7 @@ def compute_upgrade_roadmap(
                 synergy_scorer=cached_scorer,
                 elixir_overrides=elixir_overrides,
                 personalization_strength=personalization_strength,
+                min_card_level=min_card_level,
             )
             mutated_breakdowns[idx] = new_b
             if not math.isclose(new_b.total_score, base_b.total_score, abs_tol=1e-9):
@@ -710,6 +732,7 @@ def compute_upgrade_roadmap(
                 synergy_scorer=cached_scorer,
                 elixir_overrides=elixir_overrides,
                 personalization_strength=personalization_strength,
+                min_card_level=min_card_level,
             )
             mutated_breakdowns.append(injected_b)
             changed = True

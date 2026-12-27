@@ -242,7 +242,11 @@ def scout_opponent(
     for rank_idx, entry in enumerate(standard_entries):
         opp_side, foe_side = _locate_opponent_side(entry, target_tag)
         card_ids = tuple(sorted(card.id for card in opp_side.cards))
-        tower_id = opp_side.support_cards[0].id
+        tower_id = (
+            opp_side.support_cards[0].id
+            if opp_side.support_cards
+            else _DEFAULT_TOWER_TROOP_ID
+        )
         key = (card_ids, tower_id)
         recency_weight = math.exp(-_RECENCY_DECAY * rank_idx)
         won = 1 if opp_side.crowns > foe_side.crowns else 0

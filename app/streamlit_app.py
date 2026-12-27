@@ -137,9 +137,9 @@ def _cache_set(
     cache[key] = value
 
 _FORMAT_LABELS: dict[str, str] = {
-    GameFormat.LADDER.value: "🏆 Ladder / Ranked (1 Deck)",
-    GameFormat.SEASONAL_ARENA.value: "⚔️ Seasonal Arena (2 Decks)",
-    GameFormat.CLAN_WAR.value: "🛡️ War / Crown Series (4 Decks)",
+    GameFormat.LADDER.value: "🏆 Ladder / Ranked (1)",
+    GameFormat.SEASONAL_ARENA.value: "⚔️ Seasonal Arena (2)",
+    GameFormat.CLAN_WAR.value: "🛡️ War / Crown (4)",
 }
 _SEASONAL_MODES: dict[str, str] = {
     "together": "Build Arena 1 + Arena 2 together (2 unique decks, 16 cards)",
@@ -1518,6 +1518,8 @@ def main() -> None:
     st.session_state.setdefault("expand_variants", False)
     st.session_state.setdefault("seasonal_mode", "together")
     st.session_state.setdefault("war_strategy", "balanced")
+    if st.session_state.pop("_pending_enable_swaps", False):
+        st.session_state["expand_variants"] = True
     if st.session_state.pop("_apply_high_ladder_defaults", False):
         st.session_state["selected_mode"] = ScoringMode.HIGH_LADDER.value
         st.session_state["expand_variants"] = False
@@ -1858,42 +1860,38 @@ def main() -> None:
             name for name in st.session_state["arena1_default_names"] if name in name_to_id
         ]
         with st.container(border=True):
-            a_left, a_right = st.columns([1.4, 2.6])
-            with a_left:
-                if st.button(
-                    "Exclude my current in-game deck",
-                    key="btn_exclude_current_deck",
-                    width="stretch",
-                ):
-                    current_names = sorted(
-                        {
-                            get_card_metadata(card.id).name
-                            for card in player.current_deck
-                            if get_card_metadata(card.id).name in name_to_id
-                        }
-                    )
-                    if not current_names:
-                        st.info("No current in-game deck was returned for this account.")
-                    else:
-                        existing_sel = list(
-                            cast(
-                                list[str],
-                                st.session_state.get(f"arena1_ms_{arena1_nonce}", arena1_default),
-                            )
-                        )
-                        st.session_state["arena1_default_names"] = sorted(
-                            set(existing_sel) | set(current_names)
-                        )
-                        st.session_state["arena1_nonce"] = arena1_nonce + 1
-                        st.rerun()
-            with a_right:
-                arena1_excluded_names = st.multiselect(
-                    "Arena 1 Cards to Exclude",
-                    options=all_card_names,
-                    default=arena1_default,
-                    key=f"arena1_ms_{arena1_nonce}",
-                    placeholder="Pick your Arena 1 deck cards (or tap the button)",
+            if st.button(
+                "Exclude my current in-game deck",
+                key="btn_exclude_current_deck",
+            ):
+                current_names = sorted(
+                    {
+                        get_card_metadata(card.id).name
+                        for card in player.current_deck
+                        if get_card_metadata(card.id).name in name_to_id
+                    }
                 )
+                if not current_names:
+                    st.info("No current in-game deck was returned for this account.")
+                else:
+                    existing_sel = list(
+                        cast(
+                            list[str],
+                            st.session_state.get(f"arena1_ms_{arena1_nonce}", arena1_default),
+                        )
+                    )
+                    st.session_state["arena1_default_names"] = sorted(
+                        set(existing_sel) | set(current_names)
+                    )
+                    st.session_state["arena1_nonce"] = arena1_nonce + 1
+                    st.rerun()
+            arena1_excluded_names = st.multiselect(
+                "Arena 1 Cards to Exclude",
+                options=all_card_names,
+                default=arena1_default,
+                key=f"arena1_ms_{arena1_nonce}",
+                placeholder="Pick your Arena 1 deck cards (or tap the button above)",
+            )
     elif game_format is GameFormat.CLAN_WAR and war_strategy == "fresh":
         current_names = sorted(
             {
@@ -1909,24 +1907,20 @@ def main() -> None:
             if name in name_to_id
         ]
         with st.container(border=True):
-            w_left, w_right = st.columns([1.4, 2.6])
-            with w_left:
-                if st.button(
-                    "Reset to my current in-game deck",
-                    key="btn_war_reset_current_deck",
-                    width="stretch",
-                ):
-                    st.session_state["war_excl_default_names"] = current_names
-                    st.session_state["war_excl_nonce"] = war_excl_nonce + 1
-                    st.rerun()
-            with w_right:
-                war_excluded_names = st.multiselect(
-                    "Ranked / Ladder Deck Cards to Keep Separate",
-                    options=all_card_names,
-                    default=war_excl_default,
-                    key=f"war_excl_ms_{war_excl_nonce}",
-                    placeholder="Pick cards from your Ranked deck to exclude from War",
-                )
+            if st.button(
+                "Reset to my current in-game deck",
+                key="btn_war_reset_current_deck",
+            ):
+                st.session_state["war_excl_default_names"] = current_names
+                st.session_state["war_excl_nonce"] = war_excl_nonce + 1
+                st.rerun()
+            war_excluded_names = st.multiselect(
+                "Ranked / Ladder Deck Cards to Keep Separate",
+                options=all_card_names,
+                default=war_excl_default,
+                key=f"war_excl_ms_{war_excl_nonce}",
+                placeholder="Pick cards from your Ranked deck to exclude from War",
+            )
 
     arena1_excluded_ids = tuple(
         sorted(name_to_id[n] for n in arena1_excluded_names if n in name_to_id)
@@ -2105,6 +2099,22 @@ def main() -> None:
                 format_label=format_label,
             )
         else:
+            if (
+                game_format is GameFormat.CLAN_WAR
+                and not expand_variants
+                and any(d.level_score < 0.30 for d in result.solutions[0].decks)
+            ):
+                sw_l, sw_r = st.columns([3.2, 1.3], vertical_alignment="center")
+                with sw_l:
+                    st.info(
+                        "One or more War decks contain severely underleveled cards "
+                        "(L < 0.30). Safe 1-card swaps can replace low-level slots "
+                        "with your maxed cards."
+                    )
+                with sw_r:
+                    if st.button("Enable 1-Card Swaps", key="btn_enable_war_swaps"):
+                        st.session_state["_pending_enable_swaps"] = True
+                        st.rerun()
             matchup_cache: dict[tuple[Any, ...], MatchupReport] = st.session_state[
                 "matchup_cache"
             ]
@@ -2132,10 +2142,7 @@ def main() -> None:
                     deck = sol.decks[0]
                     if is_arena2_only:
                         slot_label = f"Arena 2 · Option #{sol.rank}"
-                        st.markdown(
-                            f"### Arena 2 Option #{sol.rank} · "
-                            f"Deck Score **{deck.total_score:.0f}/100**"
-                        )
+                        st.markdown(f"### Arena 2 Option #{sol.rank}")
                         if arena1_excluded_names:
                             st.caption(
                                 f"Excluding {len(arena1_excluded_names)} Arena 1 card(s): "
@@ -2145,9 +2152,7 @@ def main() -> None:
                         slot_label = (
                             "#1 Powerhouse" if sol.rank == 1 else f"#{sol.rank} Alternative"
                         )
-                        st.markdown(
-                            f"### {slot_label} · Deck Score **{deck.total_score:.0f}/100**"
-                        )
+                        st.markdown(f"### {slot_label}")
                     _, center_col, _ = st.columns([0.6, 2.8, 0.6])
                     with center_col:
                         _render_single_deck_tile(
@@ -2309,12 +2314,19 @@ def main() -> None:
             effective_num_decks,
             scoring_mode_key,
             personalization_strength,
+            effective_min_card_level,
             expand_variants,
             must_include_ids,
             effective_excluded_ids,
             excluded_archs,
         )
         roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
+        if slot_min_card_levels is not None and slot_min_card_levels[1] is not None:
+            st.caption(
+                "Note: Combined Arena 1 + 2 ROI evaluates upgrades at real card levels. "
+                "Switch to **Build Arena 2 only** to simulate upgrades with the "
+                f"Min Lv {slot_min_card_levels[1]} boost."
+            )
         if st.button("Compute Upgrade Roadmap (Top 5)", key="btn_compute_roadmap"):
             with st.spinner("Running counterfactual upgrade & Evo/Hero simulations..."):
                 _cache_set(
@@ -2333,6 +2345,7 @@ def main() -> None:
                         excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(excluded_archs),
                         personalization_strength=personalization_strength,
+                        min_card_level=effective_min_card_level,
                     ),
                 )
 
