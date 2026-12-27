@@ -237,10 +237,31 @@ def test_model_a_symmetry_persistence_and_evaluator_plugin(tmp_path: Path) -> No
     )
     assert breakdown.synergy_report is not None
     raw_s = scorer.score(common_deck)
+    severe_n = sum(
+        1
+        for msg in breakdown.synergy_report.anti_synergies
+        if msg.startswith(
+            (
+                "Deck lacks a win condition",
+                "Deck has no spells",
+                "Deck lacks a tank killer, reset, or defensive building",
+                "Heavy elixir curve",
+                "High starting-hand brick risk",
+            )
+        )
+    )
     expected_s = (
         raw_s
         if raw_s < 0.05
-        else 0.75 * raw_s + 0.25 * breakdown.synergy_report.domain_synergy_score
+        else max(
+            0.0,
+            min(
+                1.0,
+                0.75 * raw_s
+                + 0.25 * breakdown.synergy_report.domain_synergy_score
+                - 0.08 * severe_n,
+            ),
+        )
     )
     assert breakdown.synergy_score == pytest.approx(expected_s, abs=1e-4)
 

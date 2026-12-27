@@ -113,6 +113,15 @@ WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
     ),
 }
 
+# Level-safe Clan War / Duel preset so Decks 3 and 4 aren't filled with unplayable Lv12-13 cards.
+WAR_BALANCED_PRESET: Final[WeightPreset] = WeightPreset(
+    meta=0.25,
+    level=0.42,
+    evo_tower=0.15,
+    affinity=0.00,
+    synergy=0.18,
+)
+
 
 class MetaDeck(BaseModel):
     """Candidate meta deck (or controlled role-equivalent substitution variant)."""
@@ -661,6 +670,7 @@ def evaluate_deck(
             level_score *= math.exp(-BREAKPOINT_DECAY_RATE * breakpoint_report.total_penalty)
 
     # Steep win-condition floor penalty so an unplayable -3+ WC isn't masked by maxed support.
+    # Also gently penalize decks carrying 2+ severely under-leveled (-3+) non-WC support cards.
     if mode is not ScoringMode.LEVEL_CAPPED and weights.level > 0.0:
         worst_wincon_deficit = max(
             (
@@ -672,6 +682,21 @@ def evaluate_deck(
         )
         if worst_wincon_deficit >= 3.0:
             level_score *= math.exp(-0.28 * ((worst_wincon_deficit - 2.0) ** 1.5))
+
+        severe_support_excess = sum(
+            max(0.0, playstyle.target_level - float(player_card_levels[cid]) - 2.0)
+            for cid in deck.card_ids
+            if CardRole.WIN_CONDITION not in get_card_metadata(cid).roles
+            and (playstyle.target_level - float(player_card_levels[cid])) >= 3.0
+        )
+        severe_support_count = sum(
+            1
+            for cid in deck.card_ids
+            if CardRole.WIN_CONDITION not in get_card_metadata(cid).roles
+            and (playstyle.target_level - float(player_card_levels[cid])) >= 3.0
+        )
+        if severe_support_count >= 2:
+            level_score *= math.exp(-0.10 * severe_support_excess)
 
     # E(d, P): 0.70 * evo/hero match ratio + 0.30 * tower troop level readiness.
     deck_card_set = set(deck.card_ids)
@@ -766,6 +791,22 @@ def evaluate_deck(
         synergy_score = raw_synergy
     else:
         synergy_score = 0.75 * raw_synergy + 0.25 * synergy_report.domain_synergy_score
+        # Surface severe structural defects directly so 75% ML cannot mask broken/heavy decks.
+        severe_anti = sum(
+            1
+            for msg in synergy_report.anti_synergies
+            if msg.startswith(
+                (
+                    "Deck lacks a win condition",
+                    "Deck has no spells",
+                    "Deck lacks a tank killer, reset, or defensive building",
+                    "Heavy elixir curve",
+                    "High starting-hand brick risk",
+                )
+            )
+        )
+        if severe_anti > 0:
+            synergy_score -= 0.08 * severe_anti
     if num_swaps > 0:
         synergy_score -= _SWAP_SYNERGY_PENALTY * num_swaps
     synergy_score = max(0.0, min(1.0, synergy_score))
@@ -877,6 +918,7 @@ __all__ = [
     "DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE",
     "DEFAULT_LEVEL_DECAY_LAMBDA",
     "DEFAULT_TOWER_TROOP_ID",
+    "WAR_BALANCED_PRESET",
     "WEIGHT_PRESETS",
     "DeckScoreBreakdown",
     "DeckSetScore",

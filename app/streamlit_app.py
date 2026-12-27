@@ -63,6 +63,7 @@ from cr_agent.optimizer.solver import (
     GameFormat,
     OptimizationResult,
     OptimizerConfig,
+    humanize_deck_name,
     load_seed_meta_decks,
     optimize_deck_sets,
     order_deck_slots,
@@ -70,10 +71,12 @@ from cr_agent.optimizer.solver import (
 from cr_agent.profiler.loss_diagnosis import diagnose_recent_losses
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle, top_skill_labels
 from cr_agent.scoring.evaluator import (
+    WAR_BALANCED_PRESET,
     DeckScoreBreakdown,
     MetaDeck,
     ScoringMode,
     SynergyScorer,
+    WeightPreset,
 )
 
 _FIXTURE_PLAYER = Path("tests/fixtures/player.json")
@@ -134,13 +137,18 @@ def _cache_set(
     cache[key] = value
 
 _FORMAT_LABELS: dict[str, str] = {
-    GameFormat.LADDER.value: "🏆 Ladder (1 Deck)",
+    GameFormat.LADDER.value: "🏆 Ladder / Ranked (1 Deck)",
     GameFormat.SEASONAL_ARENA.value: "⚔️ Seasonal Arena (2 Decks)",
     GameFormat.CLAN_WAR.value: "🛡️ War / Crown Series (4 Decks)",
 }
 _SEASONAL_MODES: dict[str, str] = {
     "together": "Build Arena 1 + Arena 2 together (2 unique decks, 16 cards)",
     "arena2_only": "Build Arena 2 only (exclude Arena 1 cards)",
+}
+_WAR_STRATEGIES: dict[str, str] = {
+    "balanced": "Level-Safe 4-Deck Roster (recommended — avoids weak Deck 3 & 4)",
+    "fresh": "Fresh War Set (exclude my current / Ranked deck)",
+    "use_mode": "Use Mode preset weights directly",
 }
 _MODE_LABELS: dict[str, str] = {
     ScoringMode.HIGH_LADDER.value: "High Ladder (Pure Meta)",
@@ -751,14 +759,18 @@ def _load_meta_corpus(path: Path) -> list[MetaDeck]:
     for row in df.to_dict(orient="records"):
         deck_id = str(row["deck_id"])
         archetype = str(row.get("archetype") or "hybrid")
-        name = str(
-            row.get("name") or f"{archetype.replace('_', ' ').title()} ({deck_id[-6:]})"
+        card_ids = tuple(int(c) for c in row["card_ids"])
+        raw_name = row.get("name")
+        name = (
+            str(raw_name)
+            if raw_name
+            else humanize_deck_name(card_ids, archetype, deck_id)
         )
         decks.append(
             MetaDeck(
                 deck_id=deck_id,
                 name=name,
-                card_ids=tuple(int(c) for c in row["card_ids"]),
+                card_ids=card_ids,
                 tower_troop_id=int(row["tower_troop_id"]),
                 wins=int(row["wins"]),
                 matches=int(row["matches"]),
@@ -915,6 +927,7 @@ def _render_deck_card_html(
     mode: ScoringMode,
     slot_label: str | None = None,
     personalization_strength: float = 0.0,
+    boost_min_level: int | None = None,
 ) -> str:
     safe_name = html.escape(deck.name)
     safe_arch = html.escape(deck.archetype.value)
@@ -985,7 +998,14 @@ def _render_deck_card_html(
             initials = html.escape(meta.name[:2].upper())
             media_html = f'<div class="cr-card-fallback">{initials}</div>'
 
-        lv_text = f"Lv {player_levels[cid]}" if cid in player_levels else "Lv ?"
+        if cid in player_levels:
+            real_lv = player_levels[cid]
+            if boost_min_level is not None and real_lv < boost_min_level:
+                lv_text = f"Lv {boost_min_level}↑"
+            else:
+                lv_text = f"Lv {real_lv}"
+        else:
+            lv_text = "Lv ?"
         tiles_html.append(
             f'<div class="{tile_cls}">'
             f"{pill_html}"
@@ -1450,6 +1470,7 @@ def _render_single_deck_tile(
     slot_label: str | None = None,
     matchup_report: MatchupReport | None = None,
     personalization_strength: float = 0.0,
+    boost_min_level: int | None = None,
 ) -> None:
     ordered_ids = order_deck_slots(
         deck.card_ids,
@@ -1467,6 +1488,7 @@ def _render_single_deck_tile(
             mode,
             slot_label=slot_label,
             personalization_strength=personalization_strength,
+            boost_min_level=boost_min_level,
         ),
         unsafe_allow_html=True,
     )
@@ -1495,11 +1517,14 @@ def main() -> None:
     st.session_state.setdefault("personalization_strength", 0.0)
     st.session_state.setdefault("expand_variants", False)
     st.session_state.setdefault("seasonal_mode", "together")
+    st.session_state.setdefault("war_strategy", "balanced")
     if st.session_state.pop("_apply_high_ladder_defaults", False):
         st.session_state["selected_mode"] = ScoringMode.HIGH_LADDER.value
         st.session_state["expand_variants"] = False
     st.session_state.setdefault("arena1_default_names", [])
     st.session_state.setdefault("arena1_nonce", 0)
+    st.session_state.setdefault("war_excl_default_names", [])
+    st.session_state.setdefault("war_excl_nonce", 0)
     st.session_state.setdefault("fb_nonce", 0)
     st.session_state.setdefault("refresh_nonce", 0)
     st.session_state.setdefault("opt_cache", {})
@@ -1649,7 +1674,9 @@ def main() -> None:
     personalization_strength = float(st.session_state["personalization_strength"])
 
     seasonal_mode = "together"
+    war_strategy = "balanced"
     effective_min_card_level: int | None = None
+    slot_min_card_levels: tuple[int | None, ...] | None = None
     if game_format is GameFormat.SEASONAL_ARENA:
         sc1, sc2 = st.columns([2, 1], vertical_alignment="bottom")
         with sc1:
@@ -1666,23 +1693,79 @@ def main() -> None:
         with sc2:
             boost_options: list[int | None] = [None, 14, 15, 16]
             selected_boost = st.selectbox(
-                "Arena Level Boost",
+                "Arena 2 Level Boost",
                 options=boost_options,
-                index=2 if is_arena2_only else 0,
+                index=2,
                 format_func=lambda v: "No boost" if v is None else f"Min Lv {v}",
-                help="Models Seasonal Arena card-level floor without altering your real levels.",
+                help=(
+                    "Models Clash Royale's Seasonal Arena 2 card-level floor "
+                    "without altering Arena 1 or your real levels."
+                ),
                 key=f"seasonal_level_boost_{seasonal_mode}",
             )
-            effective_min_card_level = int(selected_boost) if selected_boost is not None else None
+            boost_val = int(selected_boost) if selected_boost is not None else None
+            if is_arena2_only:
+                effective_min_card_level = boost_val
+            else:
+                slot_min_card_levels = (None, boost_val)
+    elif game_format is GameFormat.CLAN_WAR:
+        is_arena2_only = False
+        war_strategy = str(
+            st.radio(
+                "Clan War Strategy",
+                options=list(_WAR_STRATEGIES.keys()),
+                format_func=lambda k: _WAR_STRATEGIES[k],
+                horizontal=True,
+                key="war_strategy",
+            )
+        )
     else:
         is_arena2_only = False
+
     effective_num_decks = (
         1
         if (game_format is GameFormat.LADDER or is_arena2_only)
         else FORMAT_DEFAULT_NUM_DECKS[game_format]
     )
+    effective_scoring_mode: ScoringMode | WeightPreset = (
+        WAR_BALANCED_PRESET
+        if (
+            game_format is GameFormat.CLAN_WAR
+            and war_strategy in ("balanced", "fresh")
+            and mode is not ScoringMode.LEVEL_CAPPED
+        )
+        else mode
+    )
 
-    if mode is ScoringMode.HIGH_LADDER:
+    if game_format is GameFormat.LADDER:
+        st.caption(
+            "🏆 Ladder / Ranked rules: 1 deck · no card bans · showing diverse archetypes "
+            "so you can pick what fits you best."
+        )
+    elif is_arena2_only:
+        boost_note = (
+            f"Min Lv {effective_min_card_level} boost"
+            if effective_min_card_level is not None
+            else "real levels"
+        )
+        st.caption(
+            f"⚔️ Seasonal Arena 2 rules: excludes your 8 Arena 1 cards · {boost_note} · "
+            "showing diverse archetype options."
+        )
+    elif game_format is GameFormat.SEASONAL_ARENA:
+        a2_boost = slot_min_card_levels[1] if slot_min_card_levels else None
+        a2_note = f"Min Lv {a2_boost} boost" if a2_boost is not None else "real levels"
+        st.caption(
+            f"⚔️ Seasonal Arena 1 + 2 rules: Arena 1 (real levels) → Arena 2 "
+            f"(16 unique cards, {a2_note}) · showing distinct 2-deck pairs."
+        )
+    elif war_strategy in ("balanced", "fresh") and mode is not ScoringMode.LEVEL_CAPPED:
+        st.caption(
+            "🛡️ Clan War rules: 4 unique decks (32 cards) · real uncapped levels · "
+            "level-safe weighting (L=42%) so Decks 3 & 4 stay playable · "
+            "diverse 4-deck sets (≥2 decks differ per lineup)."
+        )
+    elif mode is ScoringMode.HIGH_LADDER:
         st.caption(
             "High-ladder mode: pure standard meta decks, protecting maxed spells & "
             "Fireball-check troops"
@@ -1697,7 +1780,7 @@ def main() -> None:
     name_to_id = {meta.name: meta.id for meta in CARD_REGISTRY.values()}
     all_card_names = sorted(name_to_id.keys())
 
-    default_top_k = 3 if game_format is GameFormat.LADDER else 1
+    default_top_k = 3
     with st.expander("⚙️ Customize / Ban Cards", expanded=False):
         x1, x2 = st.columns(2, vertical_alignment="bottom")
         with x1:
@@ -1768,6 +1851,7 @@ def main() -> None:
             st.rerun()
 
     arena1_excluded_names: list[str] = []
+    war_excluded_names: list[str] = []
     if is_arena2_only:
         arena1_nonce = int(st.session_state["arena1_nonce"])
         arena1_default = [
@@ -1810,11 +1894,49 @@ def main() -> None:
                     key=f"arena1_ms_{arena1_nonce}",
                     placeholder="Pick your Arena 1 deck cards (or tap the button)",
                 )
+    elif game_format is GameFormat.CLAN_WAR and war_strategy == "fresh":
+        current_names = sorted(
+            {
+                get_card_metadata(card.id).name
+                for card in player.current_deck
+                if get_card_metadata(card.id).name in name_to_id
+            }
+        )
+        war_excl_nonce = int(st.session_state["war_excl_nonce"])
+        war_excl_default = [
+            name
+            for name in (st.session_state["war_excl_default_names"] or current_names)
+            if name in name_to_id
+        ]
+        with st.container(border=True):
+            w_left, w_right = st.columns([1.4, 2.6])
+            with w_left:
+                if st.button(
+                    "Reset to my current in-game deck",
+                    key="btn_war_reset_current_deck",
+                    width="stretch",
+                ):
+                    st.session_state["war_excl_default_names"] = current_names
+                    st.session_state["war_excl_nonce"] = war_excl_nonce + 1
+                    st.rerun()
+            with w_right:
+                war_excluded_names = st.multiselect(
+                    "Ranked / Ladder Deck Cards to Keep Separate",
+                    options=all_card_names,
+                    default=war_excl_default,
+                    key=f"war_excl_ms_{war_excl_nonce}",
+                    placeholder="Pick cards from your Ranked deck to exclude from War",
+                )
 
     arena1_excluded_ids = tuple(
         sorted(name_to_id[n] for n in arena1_excluded_names if n in name_to_id)
     )
-    effective_excluded_ids = tuple(sorted(set(excluded_ids) | set(arena1_excluded_ids)))
+    war_excluded_ids = tuple(
+        sorted(name_to_id[n] for n in war_excluded_names if n in name_to_id)
+    )
+    effective_excluded_ids = tuple(
+        sorted(set(excluded_ids) | set(arena1_excluded_ids) | set(war_excluded_ids))
+    )
 
     player_levels = {
         card.id: card.normalized_level
@@ -1839,21 +1961,31 @@ def main() -> None:
         else meta_decks
     )
     candidates_for_chat = (
-        [d for d in candidates if not (set(d.card_ids) & set(arena1_excluded_ids))]
-        if arena1_excluded_ids
+        [
+            d
+            for d in candidates
+            if not (set(d.card_ids) & (set(arena1_excluded_ids) | set(war_excluded_ids)))
+        ]
+        if (arena1_excluded_ids or war_excluded_ids)
         else candidates
     )
 
     player_fingerprint = _compute_player_fingerprint(player)
+    scoring_mode_key = (
+        f"war_balanced_{mode.value}"
+        if isinstance(effective_scoring_mode, WeightPreset)
+        else mode.value
+    )
     opt_key = (
         active_tag,
         player_fingerprint,
         selected_corpus,
         game_format.value,
         effective_num_decks,
-        mode.value,
+        scoring_mode_key,
         personalization_strength,
         effective_min_card_level,
+        slot_min_card_levels,
         expand_variants,
         must_include_ids,
         effective_excluded_ids,
@@ -1863,13 +1995,13 @@ def main() -> None:
     opt_cache: dict[tuple[Any, ...], OptimizationResult] = st.session_state["opt_cache"]
     if opt_key not in opt_cache:
         spinner_msg = (
-            "Finding top Ladder decks..."
+            "Finding diverse Ladder / Ranked decks..."
             if game_format is GameFormat.LADDER
             else (
-                "Solving optimal Arena 2 deck..."
+                "Solving diverse Arena 2 options..."
                 if is_arena2_only
-                else f"Solving optimal {8 * effective_num_decks}-card-disjoint "
-                f"{effective_num_decks}-deck lineup..."
+                else f"Solving diverse {8 * effective_num_decks}-card-disjoint "
+                f"{effective_num_decks}-deck lineups..."
             )
         )
         with st.spinner(spinner_msg):
@@ -1883,9 +2015,11 @@ def main() -> None:
                     config=OptimizerConfig(
                         game_format=game_format,
                         num_decks=effective_num_decks,
-                        mode=mode,
+                        mode=effective_scoring_mode,
                         personalization_strength=personalization_strength,
                         min_card_level=effective_min_card_level,
+                        slot_min_card_levels=slot_min_card_levels,
+                        diverse_alternatives=True,
                         must_include_cards=frozenset(must_include_ids),
                         excluded_cards=frozenset(effective_excluded_ids),
                         excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
@@ -1910,11 +2044,21 @@ def main() -> None:
             f'<span class="cr-kpi-chip">🧠 Top Skill Profile '
             f"<strong>{skill_str}</strong></span>"
         )
+    a2_slot_boost = (
+        slot_min_card_levels[1]
+        if slot_min_card_levels is not None and len(slot_min_card_levels) > 1
+        else None
+    )
     boost_chip_html = (
         f'<span class="cr-kpi-chip">⚡ Boost <strong>Min Lv '
         f"{effective_min_card_level}</strong></span>"
         if effective_min_card_level is not None
-        else ""
+        else (
+            f'<span class="cr-kpi-chip">⚡ Arena 2 Boost <strong>Min Lv '
+            f"{a2_slot_boost}</strong></span>"
+            if a2_slot_boost is not None
+            else ""
+        )
     )
     st.markdown(
         '<div class="cr-kpi-strip">'
@@ -1948,6 +2092,11 @@ def main() -> None:
     )
 
     with tab_decks:
+        if war_excluded_names:
+            st.caption(
+                f"Keeping separate from {len(war_excluded_names)} Ranked/current card(s): "
+                f"{', '.join(war_excluded_names)}"
+            )
         if not result.solutions:
             _render_recovery_hint(
                 len(player_levels),
@@ -2011,6 +2160,7 @@ def main() -> None:
                             slot_label=slot_label,
                             matchup_report=matchup_reports.get(deck.deck_id),
                             personalization_strength=personalization_strength,
+                            boost_min_level=effective_min_card_level,
                         )
                 else:
                     st.markdown(
@@ -2023,11 +2173,21 @@ def main() -> None:
                             st.warning(f"Lineup counter alert: {cov_warn}")
                     grid_cols = st.columns(2)
                     for idx, deck in enumerate(sol.decks):
-                        label = (
-                            f"Arena {idx + 1}"
-                            if game_format is GameFormat.SEASONAL_ARENA
-                            else f"War Deck {idx + 1}"
+                        slot_boost = (
+                            slot_min_card_levels[idx]
+                            if slot_min_card_levels is not None
+                            and idx < len(slot_min_card_levels)
+                            else effective_min_card_level
                         )
+                        if game_format is GameFormat.SEASONAL_ARENA:
+                            boost_tag = (
+                                f" (Min Lv {slot_boost} Boost)"
+                                if slot_boost is not None
+                                else " (Real Levels)"
+                            )
+                            label = f"Arena {idx + 1}{boost_tag}"
+                        else:
+                            label = f"War Deck {idx + 1}"
                         with grid_cols[idx % 2]:
                             _render_single_deck_tile(
                                 deck,
@@ -2039,6 +2199,7 @@ def main() -> None:
                                 slot_label=label,
                                 matchup_report=matchup_reports.get(deck.deck_id),
                                 personalization_strength=personalization_strength,
+                                boost_min_level=slot_boost,
                             )
 
             # --- 5-Second Feedback Card ---
@@ -2146,7 +2307,7 @@ def main() -> None:
             selected_corpus,
             game_format.value,
             effective_num_decks,
-            mode.value,
+            scoring_mode_key,
             personalization_strength,
             expand_variants,
             must_include_ids,
@@ -2163,7 +2324,7 @@ def main() -> None:
                         candidates,
                         player,
                         playstyle,
-                        mode=mode,
+                        mode=effective_scoring_mode,
                         game_format=game_format,
                         num_decks=effective_num_decks,
                         synergy_scorer=scorer,

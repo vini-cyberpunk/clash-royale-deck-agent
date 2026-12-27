@@ -94,6 +94,44 @@ _HEAVY_TANKS: Final[frozenset[int]] = _BEATDOWN_TANKS | frozenset({
     26000004,  # P.E.K.K.A
     26000024,  # Royal Giant
     26000055,  # Mega Knight
+    26000108,  # Barbarian King
+})
+
+# Cards whose primary defensive role melts heavy tanks even if legacy ML role tags omit _TK.
+_EFFECTIVE_TANK_KILLER_IDS: Final[frozenset[int]] = frozenset({
+    26000106,  # Ronin (melee parry tank-killer)
+})
+
+# Cheap swarm/bait-defense tools (<= 3 elixir splash units, small spells, or stall buildings).
+_CHEAP_BAIT_DEFENSE_IDS: Final[frozenset[int]] = frozenset({
+    26000002,  # Goblins
+    26000010,  # Skeletons
+    26000012,  # Skeleton Army
+    26000013,  # Bomber
+    26000019,  # Spear Goblins
+    26000023,  # Ice Wizard
+    26000025,  # Guards
+    26000026,  # Princess
+    26000030,  # Ice Spirit
+    26000031,  # Fire Spirit
+    26000040,  # Dart Goblin
+    26000041,  # Goblin Gang
+    26000049,  # Bats
+    26000050,  # Royal Ghost
+    26000064,  # Firecracker
+    26000084,  # Electro Spirit
+    26000102,  # Berserker
+    27000000,  # Cannon
+    27000001,  # Goblin Hut
+    27000009,  # Tombstone
+    28000001,  # Arrows
+    28000002,  # Rage
+    28000008,  # Zap
+    28000011,  # The Log
+    28000012,  # Tornado
+    28000015,  # Barbarian Barrel
+    28000017,  # Giant Snowball
+    28000018,  # Royal Delivery
 })
 
 _GRAVEYARD_TANKS: Final[frozenset[int]] = frozenset({
@@ -339,7 +377,8 @@ def analyze_deck_synergy(
     check_results: dict[str, bool] = {
         "win_condition": any(m.is_win_condition for m in metas),
         "air_defense": sum(1 for m in metas if m.is_air_defense) >= 2,
-        "tank_killer": any(CardRole.TANK_KILLER in m.roles for m in metas),
+        "tank_killer": any(CardRole.TANK_KILLER in m.roles for m in metas)
+        or bool(ids & _EFFECTIVE_TANK_KILLER_IDS),
         "splash_clear": any(CardRole.SPLASH in m.roles for m in metas),
         "small_spell": any(CardRole.SMALL_SPELL in m.roles for m in metas),
         "big_spell": any(CardRole.BIG_SPELL in m.roles for m in metas),
@@ -365,6 +404,17 @@ def analyze_deck_synergy(
     if not check_results["air_defense"]:
         anti_synergies.append("Deck has weak air defense (<= 1 air-targeting card)")
         structural_penalty += 0.15
+    if not check_results["tank_killer"] and not check_results["reset_or_building"]:
+        anti_synergies.append("Deck lacks a tank killer, reset, or defensive building")
+        structural_penalty += 0.15
+
+    avg_elixir = deck_average_elixir(card_ids)
+    cheap_bait_answers = len(ids & _CHEAP_BAIT_DEFENSE_IDS)
+    if avg_elixir >= 3.85 and (not check_results["small_spell"] or cheap_bait_answers <= 1):
+        anti_synergies.append(
+            f"Heavy elixir curve ({avg_elixir:.2f}) with weak cheap bait/cycle defense"
+        )
+        structural_penalty += 0.12
 
     check_ratio = len(checks_passed) / float(len(ESSENTIAL_DECK_CHECKS))
     motif_bonus = min(0.25, 0.10 * len(motifs))

@@ -950,3 +950,70 @@ def test_min_card_level_seasonal_boost_without_mutating_profile() -> None:
 
     with pytest.raises(ValueError, match="min_card_level"):
         evaluate_deck(deck, profile, ps, meta_percentile=0.5, min_card_level=0)
+
+
+def test_severe_support_deficit_penalty_and_war_balanced_preset() -> None:
+    from cr_agent.scoring import WAR_BALANCED_PRESET, WEIGHT_PRESETS
+
+    assert WAR_BALANCED_PRESET.level > WEIGHT_PRESETS[ScoringMode.HIGH_LADDER].level
+
+    deck = _base_hog_deck()
+    ps = _neutral_playstyle(target_level=16.0)
+    # 1 under-leveled non-WC support card (-3) -> NO extra multi-support penalty.
+    one_low = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={26000014: 13}),
+        ps,
+        meta_percentile=0.5,
+    )
+    # 2 under-leveled non-WC support cards (-3 each) -> triggers severe support penalty.
+    two_low = evaluate_deck(
+        deck,
+        _make_profile(norm_levels={26000014: 13, 27000000: 13}),
+        ps,
+        meta_percentile=0.5,
+    )
+    from cr_agent.domain.interactions import BREAKPOINT_DECAY_RATE
+
+    base_one_low = math.exp(-0.35 * one_low.weighted_deficit) * math.exp(
+        -BREAKPOINT_DECAY_RATE
+        * (one_low.breakpoint_report.total_penalty if one_low.breakpoint_report else 0.0)
+    )
+    base_two_low = math.exp(-0.35 * two_low.weighted_deficit) * math.exp(
+        -BREAKPOINT_DECAY_RATE
+        * (two_low.breakpoint_report.total_penalty if two_low.breakpoint_report else 0.0)
+    )
+    assert one_low.level_score == pytest.approx(base_one_low, abs=1e-9)
+    assert two_low.level_score < base_two_low
+    assert two_low.level_score == pytest.approx(base_two_low * math.exp(-0.10 * 2.0), abs=1e-9)
+
+
+def test_severe_anti_synergy_penalizes_ml_blended_synergy() -> None:
+    bad_no_spell = (
+        26000000,
+        26000001,
+        26000002,
+        26000003,
+        26000004,
+        26000005,
+        26000006,
+        26000007,
+    )
+    bad_deck = _base_hog_deck(deck_id="bad_no_spell", card_ids=bad_no_spell)
+    profile = _make_profile(card_ids=bad_no_spell)
+    ps = _neutral_playstyle(target_level=16.0)
+
+    class _ConstantMlScorer:
+        def score(self, _deck: MetaDeck) -> float:
+            return 0.60
+
+    b_bad = evaluate_deck(
+        bad_deck,
+        profile,
+        ps,
+        meta_percentile=0.5,
+        synergy_scorer=_ConstantMlScorer(),
+    )
+    assert b_bad.synergy_report is not None
+    raw_blend = 0.75 * 0.60 + 0.25 * b_bad.synergy_report.domain_synergy_score
+    assert b_bad.synergy_score < raw_blend - 0.07

@@ -28,10 +28,12 @@ from cr_agent.optimizer.solver import (
     OptimizedDeckSet,
     OptimizerConfig,
     build_deck_copy_url,
+    humanize_deck_name,
     load_seed_meta_decks,
     optimize_deck_sets,
     order_deck_slots,
     solve_from_breakdowns,
+    solve_slot_assigned_from_breakdowns,
 )
 
 __all__ = [
@@ -54,10 +56,12 @@ __all__ = [
     "expand_corpus_with_safe_variants",
     "format_scouted_deck_label",
     "generate_safe_one_card_variants",
+    "humanize_deck_name",
     "load_seed_meta_decks",
     "optimize_deck_sets",
     "order_deck_slots",
     "scout_opponent",
     "solve_counter_lineup",
     "solve_from_breakdowns",
+    "solve_slot_assigned_from_breakdowns",
 ]

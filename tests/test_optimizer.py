@@ -398,3 +398,102 @@ def test_multi_format_ladder_seasonal_arena2_and_war() -> None:
         assert len(sol.decks) == 1
         assert sol.unique_card_count == 8
         assert not (set(sol.decks[0].card_ids) & arena1_cards)
+
+
+def test_humanize_deck_name_readable() -> None:
+    from cr_agent.optimizer import humanize_deck_name
+
+    pekka_bs = (
+        26000004,  # P.E.K.K.A
+        26000051,  # Ram Rider
+        26000046,  # Bandit
+        26000050,  # Royal Ghost
+        26000042,  # Electro Wizard
+        28000008,  # Zap
+        28000009,  # Poison
+        26000062,  # Magic Archer
+    )
+    name_bs = humanize_deck_name(pekka_bs, DeckArchetype.BRIDGE_SPAM, "deck_abc123")
+    assert "P.E.K.K.A" in name_bs
+    assert "Ram Rider" in name_bs
+    assert "Bridge Spam" in name_bs
+    assert "abc123" not in name_bs
+
+    giant_gy = (
+        26000003,  # Giant
+        28000010,  # Graveyard
+        26000007,  # Witch
+        26000034,  # Bowler
+        26000025,  # Guards
+        26000052,  # Zappies
+        28000001,  # Arrows
+        28000017,  # Snowball
+    )
+    name_gy = humanize_deck_name(giant_gy, "graveyard", "deck_d10c3d")
+    assert "Giant" in name_gy
+    assert "Graveyard" in name_gy
+    assert "d10c3d" not in name_gy
+
+
+def test_diverse_single_and_multi_deck_top_k_and_slot_boost() -> None:
+    # Single-deck Top-3 must pick distinct archetypes rather than 3 Bait clones.
+    singles = [
+        _synthetic_breakdown("bait_1", tuple(range(1, 9)), DeckArchetype.BAIT, 90.0),
+        _synthetic_breakdown("bait_2", tuple(range(2, 10)), DeckArchetype.BAIT, 89.0),
+        _synthetic_breakdown("bait_3", tuple(range(3, 11)), DeckArchetype.BAIT, 88.0),
+        _synthetic_breakdown("cycle_1", tuple(range(21, 29)), DeckArchetype.CYCLE, 85.0),
+        _synthetic_breakdown("bs_1", tuple(range(41, 49)), DeckArchetype.BRIDGE_SPAM, 82.0),
+    ]
+    sols_1, status_1 = solve_from_breakdowns(
+        singles,
+        OptimizerConfig(game_format=GameFormat.LADDER, top_k=3),
+    )
+    assert status_1 == "OPTIMAL"
+    assert [s.decks[0].deck_id for s in sols_1] == ["bait_1", "cycle_1", "bs_1"]
+
+    # War Top-2 with abundant disjoint pools must change >= 2 decks (at most 2 shared).
+    archs = list(DeckArchetype)
+    war_pool = [
+        _synthetic_breakdown(
+            f"d_{i}",
+            tuple(range(i * 10, i * 10 + 8)),
+            archs[i % len(archs)],
+            90.0 - i,
+        )
+        for i in range(10)
+    ]
+    sols_w, status_w = solve_from_breakdowns(
+        war_pool,
+        OptimizerConfig(game_format=GameFormat.CLAN_WAR, top_k=2, diverse_alternatives=True),
+    )
+    assert status_w == "OPTIMAL"
+    assert len(sols_w) == 2
+    shared = {d.deck_id for d in sols_w[0].decks} & {d.deck_id for d in sols_w[1].decks}
+    assert len(shared) <= 2
+
+    # Seasonal Arena slot_min_card_levels=(None, 15): Arena 1 uses real levels,
+    # Arena 2 gets boosted to Min Lv 15, and the two decks remain 16-card disjoint.
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+    seed_decks = load_seed_meta_decks()
+    seasonal_split = optimize_deck_sets(
+        seed_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.SEASONAL_ARENA,
+            num_decks=2,
+            slot_min_card_levels=(None, 15),
+            top_k=2,
+            mode=ScoringMode.HIGH_LADDER,
+        ),
+    )
+    assert seasonal_split.status == "OPTIMAL"
+    assert len(seasonal_split.solutions) == 2
+    for sol in seasonal_split.solutions:
+        assert len(sol.decks) == 2
+        assert sol.unique_card_count == 16
+        # Arena 2 slot must have no card deficit larger than 1.0 against target Lv16.
+        assert all(v <= 1.0 + 1e-6 for v in sol.decks[1].level_deficits.values())

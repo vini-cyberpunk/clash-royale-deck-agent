@@ -282,7 +282,7 @@ def parse_constraints_from_message(
         )
     )
 
-    top_k = 3 if game_format is GameFormat.LADDER else 1
+    top_k = 3
     top_match = re.search(r"\btop\s+(\d+)\b", lowered)
     if top_match:
         top_k = max(1, min(5, int(top_match.group(1))))

@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from ortools.sat.python import cp_model
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,9 +32,91 @@ _SCORE_SCALE: Final[int] = 1000
 _BIG_M: Final[int] = 100 * _SCORE_SCALE
 _MAX_DECKS: Final[int] = 4
 _DEFAULT_COPY_URL_BASE: Final[str] = "https://link.clashroyale.com/en?clashroyale://copyDeck"
+_SIGNATURE_ANCHOR_IDS: Final[frozenset[int]] = frozenset(
+    {
+        26000004,  # P.E.K.K.A
+        26000055,  # Mega Knight
+        26000108,  # Barbarian King
+        26000033,  # Sparky
+        26000061,  # Fisherman
+        26000048,  # Night Witch
+        26000026,  # Princess
+        26000040,  # Dart Goblin
+        26000064,  # Firecracker
+        26000045,  # Executioner
+        26000062,  # Magic Archer
+        26000065,  # Mighty Miner
+        26000072,  # Archer Queen
+        28000003,  # Rocket
+        28000005,  # Freeze
+        28000007,  # Lightning
+        28000009,  # Poison
+        28000014,  # Earthquake
+        28000012,  # Tornado
+        28000013,  # Clone
+        27000007,  # Elixir Collector
+        27000006,  # Tesla
+        27000003,  # Inferno Tower
+    }
+)
+_ARCHETYPE_SHORT_LABELS: Final[dict[DeckArchetype, str]] = {
+    DeckArchetype.CYCLE: "Cycle",
+    DeckArchetype.BEATDOWN: "Beatdown",
+    DeckArchetype.BAIT: "Bait",
+    DeckArchetype.BRIDGE_SPAM: "Bridge Spam",
+    DeckArchetype.SIEGE: "Siege",
+    DeckArchetype.CONTROL: "Control",
+    DeckArchetype.GRAVEYARD: "Graveyard",
+    DeckArchetype.HYBRID: "Hybrid",
+}
 DEFAULT_SEED_CORPUS_PATH: Final[Path] = (
     Path(__file__).resolve().parents[3] / "data" / "seed_meta_decks.json"
 )
+
+
+def humanize_deck_name(
+    card_ids: Sequence[int],
+    archetype: DeckArchetype | str,
+    deck_id: str | None = None,
+) -> str:
+    """Build a readable signature-card deck name (e.g. ``P.E.K.K.A · Ram Rider Bridge Spam``)."""
+    resolved_arch = (
+        archetype
+        if isinstance(archetype, DeckArchetype)
+        else DeckArchetype(str(archetype).strip().lower())
+    )
+    arch_label = _ARCHETYPE_SHORT_LABELS[resolved_arch]
+
+    metas = [get_card_metadata(int(cid)) for cid in dict.fromkeys(card_ids)]
+    win_cons = sorted(
+        (m for m in metas if m.is_win_condition),
+        key=lambda m: (-(m.elixir_cost or 0), m.name),
+    )
+    anchors = sorted(
+        (m for m in metas if not m.is_win_condition and m.id in _SIGNATURE_ANCHOR_IDS),
+        key=lambda m: (-(m.elixir_cost or 0), m.name),
+    )
+
+    picked_names: list[str] = []
+    # Prefer a flagship heavy tank (PEKKA / MK / Barbarian King) first for BS/Beatdown readability.
+    heavy_leads = [m for m in anchors if m.id in (26000004, 26000055, 26000108)]
+    if heavy_leads and win_cons:
+        picked_names.extend([heavy_leads[0].name, win_cons[0].name])
+    else:
+        for meta in (*win_cons, *anchors):
+            if meta.name not in picked_names:
+                picked_names.append(meta.name)
+            if len(picked_names) >= 2:
+                break
+
+    if not picked_names:
+        suffix = f" ({deck_id[-4:]})" if deck_id else ""
+        return f"{arch_label}{suffix}"
+
+    title = " · ".join(picked_names)
+    if arch_label.lower() in title.lower():
+        return title
+    return f"{title} {arch_label}"
 
 
 class GameFormat(StrEnum):
@@ -66,6 +148,8 @@ class OptimizerConfig(BaseModel):
     mode: ScoringMode | WeightPreset = ScoringMode.BALANCED
     personalization_strength: float = Field(default=0.0, ge=0.0, le=1.0)
     min_card_level: int | None = Field(default=None, ge=1, le=16)
+    slot_min_card_levels: tuple[int | None, ...] | None = None
+    diverse_alternatives: bool = True
     top_k: int = Field(default=1, ge=1)
     max_candidates: int = Field(default=300, ge=1)
     max_time_seconds: float = Field(default=10.0, gt=0.0)
@@ -74,6 +158,18 @@ class OptimizerConfig(BaseModel):
     def _resolve_num_decks(self) -> OptimizerConfig:
         if self.num_decks is None:
             object.__setattr__(self, "num_decks", FORMAT_DEFAULT_NUM_DECKS[self.game_format])
+        if self.slot_min_card_levels is not None:
+            resolved_n = self.num_decks or FORMAT_DEFAULT_NUM_DECKS[self.game_format]
+            if len(self.slot_min_card_levels) != resolved_n:
+                raise ValueError(
+                    f"slot_min_card_levels length {len(self.slot_min_card_levels)} "
+                    f"must match num_decks {resolved_n}"
+                )
+            for lvl in self.slot_min_card_levels:
+                if lvl is not None and not (1 <= lvl <= 16):
+                    raise ValueError(
+                        f"slot_min_card_levels entries must be in [1, 16] or None, got {lvl}"
+                    )
         return self
 
     @property
@@ -256,6 +352,70 @@ def _prune_candidates_stratified(
     return selected
 
 
+def _select_diverse_single_decks(
+    candidates: Sequence[DeckScoreBreakdown],
+    top_k: int,
+    *,
+    max_card_overlap: int = 5,
+) -> list[DeckScoreBreakdown]:
+    """Select up to ``top_k`` distinct single-deck options favoring archetype diversity.
+
+    Pass 1 picks the top deck from each distinct archetype (so the global #1 deck is
+    always included). Pass 2 fills remaining slots with low-overlap decks
+    (``<= max_card_overlap`` shared cards). Pass 3 backfills strictly by score.
+    The returned list is sorted descending by ``total_score``.
+    """
+    ordered = sorted(candidates, key=lambda b: (b.total_score, b.deck_id), reverse=True)
+    if top_k <= 1 or len(ordered) <= 1:
+        return ordered[:top_k]
+
+    chosen: list[DeckScoreBreakdown] = []
+    chosen_ids: set[str] = set()
+    chosen_archs: set[DeckArchetype] = set()
+    chosen_sets: list[frozenset[int]] = []
+
+    for deck in ordered:
+        if len(chosen) >= top_k:
+            break
+        if deck.archetype in chosen_archs:
+            continue
+        chosen.append(deck)
+        chosen_ids.add(deck.deck_id)
+        chosen_archs.add(deck.archetype)
+        chosen_sets.append(frozenset(deck.card_ids))
+
+    if len(chosen) < top_k:
+        for deck in ordered:
+            if len(chosen) >= top_k:
+                break
+            if deck.deck_id in chosen_ids:
+                continue
+            dset = frozenset(deck.card_ids)
+            if all(len(dset & prev) <= max_card_overlap for prev in chosen_sets):
+                chosen.append(deck)
+                chosen_ids.add(deck.deck_id)
+                chosen_sets.append(dset)
+
+    if len(chosen) < top_k:
+        for deck in ordered:
+            if len(chosen) >= top_k:
+                break
+            if deck.deck_id in chosen_ids:
+                continue
+            chosen.append(deck)
+            chosen_ids.add(deck.deck_id)
+
+    chosen.sort(key=lambda b: (b.total_score, b.deck_id), reverse=True)
+    return chosen
+
+
+def _strict_max_shared_decks(n_decks: int) -> int:
+    """Return target maximum shared decks allowed between alternative multi-deck sets."""
+    if n_decks <= 2:
+        return 0
+    return max(0, n_decks - 2)
+
+
 def solve_from_breakdowns(
     breakdowns: Sequence[DeckScoreBreakdown],
     config: OptimizerConfig | None = None,
@@ -273,9 +433,15 @@ def solve_from_breakdowns(
         ]
         if not single_candidates:
             return [], "INFEASIBLE"
-        single_candidates.sort(key=lambda b: (b.total_score, b.deck_id), reverse=True)
+        selected_singles = (
+            _select_diverse_single_decks(single_candidates, cfg.top_k)
+            if cfg.diverse_alternatives
+            else sorted(
+                single_candidates, key=lambda b: (b.total_score, b.deck_id), reverse=True
+            )[: cfg.top_k]
+        )
         solutions: list[OptimizedDeckSet] = []
-        for rank, deck in enumerate(single_candidates[: cfg.top_k], start=1):
+        for rank, deck in enumerate(selected_singles, start=1):
             copy_url = build_deck_copy_url(
                 deck.card_ids,
                 deck.tower_troop_id,
@@ -359,10 +525,44 @@ def solve_from_breakdowns(
 
     solutions = []
     final_status = "UNKNOWN"
+    strict_overlap = _strict_max_shared_decks(n_decks)
+    active_strict_lits: list[cp_model.IntVar] = []
+    previous_sets: list[list[int]] = []
 
     for rank in range(1, cfg.top_k + 1):
-        status = solver.solve(model)
-        status_name = solver.status_name(status)
+        status = cp_model.INFEASIBLE
+        status_name = "INFEASIBLE"
+        if cfg.diverse_alternatives and previous_sets:
+            # Try enforcing the strict diversity cut against every prior solution first.
+            trial_lit = model.new_bool_var(f"strict_div_{rank}")
+            last_chosen = previous_sets[-1]
+            model.add(
+                sum(x_vars[idx] for idx in last_chosen) <= strict_overlap
+            ).only_enforce_if(trial_lit)
+            model.clear_assumptions()
+            for lit in (*active_strict_lits, trial_lit):
+                model.add_assumption(lit)
+            status = solver.solve(model)
+            status_name = solver.status_name(status)
+            if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                active_strict_lits.append(trial_lit)
+            else:
+                # Relax cleanly to the unconditional exact-set cut (<= n_decks - 1).
+                model.clear_assumptions()
+                for lit in active_strict_lits:
+                    model.add_assumption(lit)
+                status = solver.solve(model)
+                status_name = solver.status_name(status)
+                if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and active_strict_lits:
+                    model.clear_assumptions()
+                    active_strict_lits.clear()
+                    status = solver.solve(model)
+                    status_name = solver.status_name(status)
+        else:
+            model.clear_assumptions()
+            status = solver.solve(model)
+            status_name = solver.status_name(status)
+
         if rank == 1:
             final_status = status_name
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -395,12 +595,184 @@ def solve_from_breakdowns(
                 unique_card_count=len(unique_cards),
             )
         )
+        previous_sets.append(chosen_indices)
 
-        # No-good cut: forbid selecting the exact same deck set again.
+        # Unconditional no-good cut: never repeat the exact same deck set.
         if rank < cfg.top_k:
             model.add(sum(x_vars[idx] for idx in chosen_indices) <= n_decks - 1)
 
-    return solutions, final_status
+    solutions.sort(key=lambda s: s.set_score.total_score, reverse=True)
+    re_ranked = [
+        sol.model_copy(update={"rank": rank})
+        for rank, sol in enumerate(solutions, start=1)
+    ]
+    return re_ranked, final_status
+
+
+def solve_slot_assigned_from_breakdowns(
+    slot_breakdowns: Sequence[Sequence[DeckScoreBreakdown]],
+    config: OptimizerConfig | None = None,
+) -> tuple[list[OptimizedDeckSet], str]:
+    """Solve Top-K disjoint sets when each slot uses its own scoring/boost pool.
+
+    For example, Seasonal Arena (``Arena 1 + Arena 2``) passes real-level scores
+    in slot 0 and ``min_card_level=15`` boosted scores in slot 1. Chosen decks
+    are returned in exact slot order.
+    """
+    cfg = config if config is not None else OptimizerConfig()
+    n_slots = len(slot_breakdowns)
+    if n_slots == 0:
+        return [], "INFEASIBLE"
+    if n_slots == 1:
+        return solve_from_breakdowns(slot_breakdowns[0], config=cfg)
+
+    pruned_slots = [
+        _prune_candidates_stratified(
+            _filter_candidates(slot_list, cfg),
+            max(n_slots, cfg.max_candidates),
+        )
+        for slot_list in slot_breakdowns
+    ]
+    if any(not pool for pool in pruned_slots):
+        return [], "INFEASIBLE"
+
+    model = cp_model.CpModel()
+    x_vars: list[list[cp_model.IntVar]] = []
+    card_to_vars: dict[int, list[cp_model.IntVar]] = defaultdict(list)
+    deck_id_to_vars: dict[str, list[cp_model.IntVar]] = defaultdict(list)
+    arch_to_vars: dict[DeckArchetype, list[cp_model.IntVar]] = defaultdict(list)
+    all_q_terms: list[Any] = []
+    z_var = model.new_int_var(0, _BIG_M, "min_deck_score")
+
+    for s_idx, pool in enumerate(pruned_slots):
+        slot_vars: list[cp_model.IntVar] = []
+        for d_idx, deck in enumerate(pool):
+            var = model.new_bool_var(f"s{s_idx}_d{d_idx}")
+            slot_vars.append(var)
+            for cid in deck.card_ids:
+                card_to_vars[cid].append(var)
+            deck_id_to_vars[deck.deck_id].append(var)
+            arch_to_vars[deck.archetype].append(var)
+            q_int = round(deck.total_score * _SCORE_SCALE)
+            all_q_terms.append(q_int * var)
+            model.add(z_var <= q_int + _BIG_M * (1 - var))
+        model.add(sum(slot_vars) == 1)
+        x_vars.append(slot_vars)
+
+    for var_list in card_to_vars.values():
+        if len(var_list) > 1:
+            model.add(sum(var_list) <= 1)
+
+    for required_card in sorted(cfg.must_include_cards):
+        var_list = card_to_vars.get(required_card, [])
+        if not var_list:
+            return [], "INFEASIBLE"
+        model.add(sum(var_list) == 1)
+
+    effective_max_per_arch = min(cfg.max_per_archetype, n_slots)
+    y_vars: list[cp_model.IntVar] = []
+    for archetype, var_list in arch_to_vars.items():
+        model.add(sum(var_list) <= effective_max_per_arch)
+        y_var = model.new_bool_var(f"arch_{archetype.value}")
+        model.add(y_var <= sum(var_list))
+        model.add(sum(var_list) <= effective_max_per_arch * y_var)
+        y_vars.append(y_var)
+
+    objective_terms = (
+        7 * cp_model.LinearExpr.sum(all_q_terms)
+        + (2 * n_slots) * z_var
+        + (100 * _SCORE_SCALE) * sum(y_vars)
+    )
+    model.maximize(objective_terms)
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = cfg.max_time_seconds
+    solver.parameters.num_search_workers = min(4, os.cpu_count() or 2)
+
+    solutions: list[OptimizedDeckSet] = []
+    final_status = "UNKNOWN"
+    strict_overlap = _strict_max_shared_decks(n_slots)
+    active_strict_lits: list[cp_model.IntVar] = []
+    seen_any = False
+
+    for rank in range(1, cfg.top_k + 1):
+        status = cp_model.INFEASIBLE
+        status_name = "INFEASIBLE"
+        if cfg.diverse_alternatives and seen_any:
+            trial_lit = model.new_bool_var(f"strict_slot_div_{rank}")
+            last_deck_ids = [d.deck_id for d in solutions[-1].decks]
+            overlap_vars = [
+                var for did in last_deck_ids for var in deck_id_to_vars.get(did, ())
+            ]
+            model.add(sum(overlap_vars) <= strict_overlap).only_enforce_if(trial_lit)
+            model.clear_assumptions()
+            for lit in (*active_strict_lits, trial_lit):
+                model.add_assumption(lit)
+            status = solver.solve(model)
+            status_name = solver.status_name(status)
+            if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                active_strict_lits.append(trial_lit)
+            else:
+                model.clear_assumptions()
+                for lit in active_strict_lits:
+                    model.add_assumption(lit)
+                status = solver.solve(model)
+                status_name = solver.status_name(status)
+                if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and active_strict_lits:
+                    model.clear_assumptions()
+                    active_strict_lits.clear()
+                    status = solver.solve(model)
+                    status_name = solver.status_name(status)
+        else:
+            model.clear_assumptions()
+            status = solver.solve(model)
+            status_name = solver.status_name(status)
+
+        if rank == 1:
+            final_status = status_name
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            break
+
+        seen_any = True
+        chosen_slot_pairs: list[tuple[int, DeckScoreBreakdown]] = []
+        chosen_vars: list[cp_model.IntVar] = []
+        for s_idx, slot_vars in enumerate(x_vars):
+            for d_idx, var in enumerate(slot_vars):
+                if solver.boolean_value(var):
+                    chosen_slot_pairs.append((d_idx, pruned_slots[s_idx][d_idx]))
+                    chosen_vars.append(var)
+                    break
+
+        chosen_decks = tuple(deck for _, deck in chosen_slot_pairs)
+        unique_cards = {cid for deck in chosen_decks for cid in deck.card_ids}
+        copy_urls = {
+            deck.deck_id: build_deck_copy_url(
+                deck.card_ids,
+                deck.tower_troop_id,
+                active_evolutions=deck.active_evolutions,
+                active_heroes=deck.active_heroes,
+            )
+            for deck in chosen_decks
+        }
+        solutions.append(
+            OptimizedDeckSet(
+                rank=rank,
+                decks=chosen_decks,
+                set_score=score_deck_set(chosen_decks),
+                copy_urls=copy_urls,
+                unique_card_count=len(unique_cards),
+            )
+        )
+
+        if rank < cfg.top_k:
+            model.add(sum(chosen_vars) <= n_slots - 1)
+
+    solutions.sort(key=lambda s: s.set_score.total_score, reverse=True)
+    re_ranked = [
+        sol.model_copy(update={"rank": rank})
+        for rank, sol in enumerate(solutions, start=1)
+    ]
+    return re_ranked, final_status
 
 
 def optimize_deck_sets(
@@ -417,6 +789,34 @@ def optimize_deck_sets(
     resolved_playstyle = (
         playstyle if playstyle is not None else profile_playstyle(profile, [])
     )
+    if cfg.slot_min_card_levels is not None:
+        unique_levels = list(dict.fromkeys(cfg.slot_min_card_levels))
+        scored_by_level: dict[int | None, list[DeckScoreBreakdown]] = {}
+        rejected_union: dict[str, FeasibilityResult] = {}
+        for lvl in unique_levels:
+            sc_lvl, rej_lvl = evaluate_corpus(
+                decks,
+                profile,
+                resolved_playstyle,
+                mode=cfg.mode,
+                synergy_scorer=synergy_scorer,
+                elixir_overrides=elixir_overrides,
+                personalization_strength=cfg.personalization_strength,
+                min_card_level=lvl,
+            )
+            scored_by_level[lvl] = sc_lvl
+            rejected_union.update(rej_lvl)
+        slot_lists = [scored_by_level[lvl] for lvl in cfg.slot_min_card_levels]
+        solutions, status = solve_slot_assigned_from_breakdowns(slot_lists, config=cfg)
+        feasible_count = min((len(s) for s in slot_lists), default=0)
+        return OptimizationResult(
+            solutions=tuple(solutions),
+            status=status,
+            candidate_count=len(decks),
+            feasible_count=feasible_count,
+            rejected_decks=rejected_union,
+        )
+
     scored, rejected = evaluate_corpus(
         decks,
         profile,
@@ -445,8 +845,10 @@ __all__ = [
     "OptimizedDeckSet",
     "OptimizerConfig",
     "build_deck_copy_url",
+    "humanize_deck_name",
     "load_seed_meta_decks",
     "optimize_deck_sets",
     "order_deck_slots",
     "solve_from_breakdowns",
+    "solve_slot_assigned_from_breakdowns",
 ]

@@ -18,6 +18,7 @@ from cr_agent.optimizer.solver import (
     GameFormat,
     OptimizationResult,
     OptimizerConfig,
+    humanize_deck_name,
     load_seed_meta_decks,
     optimize_deck_sets,
     order_deck_slots,
@@ -53,16 +54,17 @@ def load_meta_decks(path: Path) -> list[MetaDeck]:
         deck_id = str(row["deck_id"])
         archetype = str(row.get("archetype") or "hybrid")
         raw_name = row.get("name")
+        card_ids = tuple(int(c) for c in row["card_ids"])
         name = (
             str(raw_name)
             if raw_name
-            else f"{archetype.replace('_', ' ').title()} ({deck_id[-6:]})"
+            else humanize_deck_name(card_ids, archetype, deck_id)
         )
         decks.append(
             MetaDeck(
                 deck_id=deck_id,
                 name=name,
-                card_ids=tuple(int(c) for c in row["card_ids"]),
+                card_ids=card_ids,
                 tower_troop_id=int(row["tower_troop_id"]),
                 wins=int(row["wins"]),
                 matches=int(row["matches"]),
@@ -131,11 +133,7 @@ def recommend_for_player(
         all_excluded.update(current_ids)
         typer.echo(f"Excluding {len(current_ids)} current-deck card(s).")
 
-    effective_top_k = (
-        top_k
-        if top_k is not None
-        else (3 if game_format is GameFormat.LADDER else 1)
-    )
+    effective_top_k = top_k if top_k is not None else 3
     synergy_scorer, scorer_note = _resolve_synergy_scorer(
         synergy_model_path,
         validity_gate_path,
@@ -293,7 +291,7 @@ def main(
         typer.Option(
             "--top-k",
             min=1,
-            help="Distinct deck sets to return (default: 3 for ladder, 1 otherwise).",
+            help="Distinct diverse deck sets to return (default: 3).",
         ),
     ] = None,
     synergy_model: Annotated[

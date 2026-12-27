@@ -65,7 +65,7 @@ def test_parse_constraints_longest_card_match_and_intents() -> None:
 
     seasonal = parse_constraints_from_message("build my seasonal arena 2 lineup")
     assert seasonal.game_format is GameFormat.SEASONAL_ARENA
-    assert seasonal.top_k == 1
+    assert seasonal.top_k == 3
 
     two_decks = parse_constraints_from_message("give me 2 decks", default_format=GameFormat.LADDER)
     assert two_decks.game_format is GameFormat.SEASONAL_ARENA

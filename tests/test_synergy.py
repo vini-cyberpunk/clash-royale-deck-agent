@@ -347,3 +347,38 @@ def test_structural_sanity_penalties_apply_to_unsubstituted_decks() -> None:
     # 6/7 checks passed, 1 motif (+0.10), -0.08 missing small spell.
     expected = 0.75 * (6.0 / 7.0) + 0.10 - 0.08
     assert bait_rep.domain_synergy_score == pytest.approx(expected, abs=1e-4)
+
+
+def test_heavy_weak_bait_defense_and_missing_core_defense_penalties() -> None:
+    # Heavy 4.00 elixir deck with NO tank killer, NO reset/building, and only 1 cheap bait answer.
+    fragile_heavy_bs = (
+        26000051,  # Ram Rider (5)
+        26000055,  # Mega Knight (7)
+        26000093,  # Little Prince (3, AD)
+        26000095,  # Goblin Demolisher (4, Splash)
+        26000017,  # Wizard (5, AD, Splash)
+        28000016,  # Heal Spirit (1)
+        28000017,  # Giant Snowball (2, Small Spell - only cheap bait answer)
+        28000023,  # Void (5, Big Spell)
+    )
+    rep = analyze_deck_synergy(fragile_heavy_bs, DeckArchetype.BRIDGE_SPAM)
+    assert any("tank killer, reset, or defensive building" in s for s in rep.anti_synergies)
+    assert any("Heavy elixir curve" in s for s in rep.anti_synergies)
+    assert rep.domain_synergy_score < 0.40
+
+    # Ronin counts as an effective tank killer in the synergy audit (not falsely flagged).
+    ronin_deck = (
+        26000051,  # Ram Rider (5)
+        26000055,  # Mega Knight (7)
+        26000093,  # Little Prince (3, AD)
+        26000095,  # Goblin Demolisher (4, Splash)
+        26000106,  # Ronin (5, parry tank-killer)
+        28000016,  # Heal Spirit (1)
+        28000017,  # Giant Snowball (2)
+        28000023,  # Void (5)
+    )
+    ronin_rep = analyze_deck_synergy(ronin_deck, DeckArchetype.BRIDGE_SPAM)
+    assert "tank_killer" in ronin_rep.checks_passed
+    assert all(
+        "tank killer, reset, or defensive building" not in s for s in ronin_rep.anti_synergies
+    )

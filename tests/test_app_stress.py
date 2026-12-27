@@ -93,12 +93,27 @@ def test_cold_boot_no_token_and_try_demo(monkeypatch: pytest.MonkeyPatch) -> Non
     assert not any("Scorer:" in cap for cap in joined_captions)
     assert "tap your profile name" in joined_captions
     assert "Your player tag is kept anonymous." in joined_captions
-    # Demo player has trophies=14000 / kingTowerLevel=16 -> auto-defaults to high_ladder.
+    # Demo player has trophies=14000 / kingTowerLevel=16 -> auto-defaults to high_ladder,
+    # while Clan War applies level-safe weighting and shows 3 diverse 4-deck lineups by default.
     assert at.session_state["selected_mode"] == "high_ladder"
     assert at.session_state["expand_variants"] is False
-    assert "High-ladder mode: pure standard meta decks" in joined_captions
+    assert "level-safe weighting" in joined_captions
+    assert "Lineup #1" in joined_md
+    assert "Lineup #2" in joined_md
+    assert "Lineup #3" in joined_md
     assert "Top Skill Profile" in joined_md
     assert any("Interactions, Synergies & Matchups" in ex.label for ex in at.expander)
+
+    # Switching Clan War strategy to "use_mode" honors High Ladder directly.
+    war_radio = next(r for r in at.radio if r.label == "Clan War Strategy")
+    war_radio.set_value("use_mode").run()
+    assert not at.exception
+    assert any(
+        "High-ladder mode: pure standard meta decks" in cap.value for cap in at.caption
+    )
+    war_radio = next(r for r in at.radio if r.label == "Clan War Strategy")
+    war_radio.set_value("balanced").run()
+    assert not at.exception
 
     # Switch personalization across 0% / 50% / 100% with zero exceptions.
     pers_sel = next(s for s in at.selectbox if s.label == "Personalization")
@@ -128,17 +143,18 @@ def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyP
     assert "Deck Score" in ladder_md
     assert any("Interactions, Synergies & Matchups" in ex.label for ex in at.expander)
 
-    # Switch to Seasonal Arena (2 decks together, 16 unique cards).
+    # Switch to Seasonal Arena (2 decks together, Arena 1 real + Arena 2 Lv15 boost).
     fmt_sel = next(s for s in at.selectbox if s.label == "Format")
     fmt_sel.set_value("seasonal_arena").run()
     assert not at.exception
     seasonal_md = "\n".join(el.value for el in at.markdown)
-    assert "Arena 1" in seasonal_md
-    assert "Arena 2" in seasonal_md
+    assert "Arena 1 (Real Levels)" in seasonal_md
+    assert "Arena 2 (Min Lv 15 Boost)" in seasonal_md
     assert "16 unique cards" in seasonal_md
+    assert "Lineup #2" in seasonal_md
     assert sum(1 for ex in at.expander if "Interactions, Synergies & Matchups" in ex.label) >= 2
 
-    # Switch to Arena 2 only + click "Exclude my current in-game deck".
+    # Switch to Arena 2 only + click "Exclude my current in-game deck" -> 3 diverse options.
     seasonal_radio = next(r for r in at.radio if r.label == "Seasonal Arena Setup")
     seasonal_radio.set_value("arena2_only").run()
     assert not at.exception
@@ -146,6 +162,8 @@ def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyP
     assert not at.exception
     arena2_md = "\n".join(el.value for el in at.markdown)
     assert "Arena 2 Option #1" in arena2_md
+    assert "Arena 2 Option #2" in arena2_md
+    assert "Arena 2 Option #3" in arena2_md
 
     # Switch back to War / Crown Series (4 decks, 32 unique cards).
     fmt_sel = next(s for s in at.selectbox if s.label == "Format")
