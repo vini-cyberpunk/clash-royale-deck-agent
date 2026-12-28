@@ -173,21 +173,46 @@ def test_infeasible_constraints_and_auto_upgrades(monkeypatch: pytest.MonkeyPatc
     at.run()
     assert not at.exception
 
-    # Open Upgrades view -> auto-computes without clicking a button.
+    # Open Upgrades view -> auto-computes overall guide without format selector.
     at.session_state["active_view"] = "Upgrades"
     at.run()
     assert not at.exception
     assert len(at.number_input) == 0
     upg_md = "\n".join(el.value for el in at.markdown)
-    assert "Upgrade First for Your Active Lineup" in upg_md
-    assert "Best Long-Term Investments" in upg_md
+    assert "Best Overall Upgrades" in upg_md
     assert "Next Evolution & Hero to Unlock" in upg_md
+    assert "Active Lineup" not in upg_md
     assert "cr-roi-card" in upg_md
     assert "onerror=" not in upg_md.lower()
+    # Format bar and Filters drawer stay hidden on Upgrades.
+    assert not any("Filters & Options" in ex.label for ex in at.expander)
+    assert not any(sc.label == "Format" for sc in at.get("segmented_control"))
 
-    # Ban all archetypes -> clean warning in Decks & Upgrades.
+    # Focus pills switch smoothly between All, Ready Now, and Unlock Decks.
+    focus_pill = next(p for p in at.get("pills") if p.label == "Upgrade focus")
+    focus_pill.set_value("Unlock Decks").run()
+    assert not at.exception
+    assert "cr-roi-card" in "\n".join(el.value for el in at.markdown)
+    focus_pill = next(p for p in at.get("pills") if p.label == "Upgrade focus")
+    focus_pill.set_value("Ready Now").run()
+    assert not at.exception
+
+    # Switching Decks (Clan War) -> Upgrades -> Decks preserves selected_format.
     at.session_state["active_view"] = "Decks"
     at.run()
+    assert not at.exception
+    at.session_state["selected_format"] = "clan_war"
+    at.run()
+    assert not at.exception
+    at.session_state["active_view"] = "Upgrades"
+    at.run()
+    assert not at.exception
+    at.session_state["active_view"] = "Decks"
+    at.run()
+    assert not at.exception
+    assert at.session_state["selected_format"] == "clan_war"
+
+    # Ban all archetypes -> clean warning in Decks & Upgrades unaffected.
     arch_ms = next(m for m in at.multiselect if m.label == "Ban Archetypes")
     arch_ms.set_value([a.value for a in DeckArchetype]).run()
     assert not at.exception
@@ -196,6 +221,7 @@ def test_infeasible_constraints_and_auto_upgrades(monkeypatch: pytest.MonkeyPatc
     at.session_state["active_view"] = "Upgrades"
     at.run()
     assert not at.exception
+    assert "Best Overall Upgrades" in "\n".join(el.value for el in at.markdown)
 
 
 def test_compact_feedback_and_webhook_failure(

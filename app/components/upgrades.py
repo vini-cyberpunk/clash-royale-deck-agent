@@ -1,4 +1,4 @@
-"""Clean, scannable Upgrade, F2P Staple, and Evo/Hero Unlock renderers."""
+"""Clean, mode-independent overall Upgrade and Evo/Hero Unlock renderers."""
 
 from __future__ import annotations
 
@@ -17,6 +17,24 @@ _RARITY_LABELS: dict[str, CardRarity] = {
     "Legendary": CardRarity.LEGENDARY,
     "Champion": CardRarity.CHAMPION,
 }
+_UPGRADE_FILTER_OPTIONS: tuple[str, ...] = ("All", "Ready Now", "Unlock Decks")
+
+
+def _format_unlock_summary(roi: CardUpgradeROI, playable_floor: int) -> str | None:
+    parts: list[str] = []
+    if roi.newly_playable_decks > 0:
+        noun = "deck" if roi.newly_playable_decks == 1 else "decks"
+        at_text = (
+            f"Lv{playable_floor}"
+            if roi.newly_playable_next_step > 0
+            else f"at Lv{playable_floor}"
+        )
+        parts.append(f"Unlocks {roi.newly_playable_decks} playable {noun} ({at_text})")
+    if roi.newly_maxed_decks > 0:
+        noun = "deck" if roi.newly_maxed_decks == 1 else "decks"
+        prefix = "+" if parts else "Unlocks "
+        parts.append(f"{prefix}{roi.newly_maxed_decks} maxed {noun} (Lv{roi.target_level})")
+    return " · ".join(parts) if parts else None
 
 
 def render_roi_card_html(
@@ -24,7 +42,7 @@ def render_roi_card_html(
     rank: int,
     icon_map: dict[int, dict[str, str]],
     *,
-    f2p_mode: bool = False,
+    playable_floor: int | None = None,
 ) -> str:
     safe_name = html.escape(roi.card_name)
     rarity_cls = html.escape(roi.rarity.value)
@@ -34,15 +52,8 @@ def render_roi_card_html(
     else:
         art_html = f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
 
-    if f2p_mode:
-        delta_cls = "cr-roi-delta" if roi.f2p_value_score >= 55.0 else "cr-roi-delta neutral"
-        delta_label = f"{roi.f2p_value_score:.0f}/100 Value"
-    elif roi.delta_q_set > 0.0:
-        delta_cls = "cr-roi-delta"
-        delta_label = f"+{roi.delta_q_set:.2f} pts"
-    else:
-        delta_cls = "cr-roi-delta neutral"
-        delta_label = "Meta staple"
+    delta_cls = "cr-roi-delta" if roi.overall_score >= 60.0 else "cr-roi-delta neutral"
+    delta_label = f"{roi.overall_score:.0f}/100"
 
     progress_html = ""
     if roi.copies_needed_next > 0:
@@ -70,22 +81,14 @@ def render_roi_card_html(
             "</div>"
         )
 
+    resolved_floor = playable_floor if playable_floor is not None else max(1, roi.target_level - 1)
     sub_parts: list[str] = []
-    if f2p_mode:
-        if roi.f2p_tier_label:
-            sub_parts.append(roi.f2p_tier_label)
-        sub_parts.append(f"{roi.archetype_count}/8 archetypes")
-        sub_parts.append(f"{roi.meta_deck_usage_count} meta decks")
-        if roi.delta_q_set > 0.0:
-            sub_parts.append(f"also +{roi.delta_q_set:.2f} pts for active lineup")
-    else:
-        if roi.affected_decks:
-            sub_parts.append("Boosts: " + ", ".join(roi.affected_decks))
-        else:
-            sub_parts.append(
-                f"Used in {roi.meta_deck_usage_count} meta decks "
-                f"({roi.archetype_count}/8 archetypes)"
-            )
+    if roi.tier_label:
+        sub_parts.append(roi.tier_label)
+    sub_parts.append(f"{roi.meta_deck_usage_count} meta decks ({roi.archetype_count}/8 archetypes)")
+    unlock_summary = _format_unlock_summary(roi, resolved_floor)
+    if unlock_summary:
+        sub_parts.append(unlock_summary)
     sub_html = f'<div class="cr-roi-sub">{html.escape(" · ".join(sub_parts))}</div>'
 
     bp_html = ""
@@ -134,19 +137,11 @@ def render_form_roi_card_html(
             f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
         )
 
-    if roi.delta_q_set > 0.0:
-        badge_cls = "cr-roi-delta"
-        badge_text = f"+{roi.delta_q_set:.2f} pts"
-        sub_text = (
-            "Boosts: " + ", ".join(roi.affected_decks)
-            if roi.affected_decks
-            else f"{roi.meta_deck_usage_count} meta decks"
-        )
-    else:
-        badge_cls = "cr-roi-delta expand"
-        badge_text = f"{roi.meta_deck_usage_count} decks"
-        lv_part = f"Lv{roi.card_current_level}" if roi.card_current_level > 0 else "locked"
-        sub_text = f"Unlocks popular meta decks ({lv_part})"
+    badge_cls = "cr-roi-delta" if roi.overall_score >= 60.0 else "cr-roi-delta expand"
+    badge_text = f"{roi.overall_score:.0f}/100"
+    sub_text = roi.reason_label or (
+        f"{roi.meta_deck_usage_count} meta decks ({roi.archetype_count}/8 archetypes)"
+    )
 
     return (
         f'<div class="cr-roi-card {form_cls}">'
@@ -164,38 +159,62 @@ def render_form_roi_card_html(
 def render_upgrades_view(
     roadmap: UpgradeRoadmap,
     icon_map: dict[int, dict[str, str]],
-    *,
-    is_single_deck: bool,
 ) -> None:
-    baseline_label = "Active Deck Score" if is_single_deck else "Active Lineup Score"
     st.caption(
-        f"{baseline_label}: **{roadmap.baseline_q_set:.0f}/100** · "
+        f"Playable meta decks: **{roadmap.playable_deck_count}/{roadmap.total_meta_decks}** "
+        f"(all cards Lv{roadmap.playable_floor}+) · "
+        f"**{roadmap.maxed_deck_count}** maxed · "
         f"Target **Lv {roadmap.target_level:.0f}** · "
-        f"Simulated in **{roadmap.elapsed_seconds:.1f}s**"
+        f"Computed in **{roadmap.elapsed_seconds:.2f}s**"
     )
 
-    st.markdown("#### 1. Upgrade First for Your Active Lineup")
-    if roadmap.card_upgrades:
-        for rank, upg in enumerate(roadmap.card_upgrades, start=1):
-            st.markdown(render_roi_card_html(upg, rank, icon_map), unsafe_allow_html=True)
-    else:
-        st.success(
-            "Your active lineup is already at top level for this format — "
-            "invest in long-term staples below."
-        )
+    st.markdown("#### 1. Best Overall Upgrades")
+    st.caption(
+        "Ranked across all meta decks for versatility, archetype breadth, "
+        "near-ready deck unlocks, and key interactions — independent of Ladder, Seasonal, or War."
+    )
+    selected_filter = st.pills(
+        "Upgrade focus",
+        options=list(_UPGRADE_FILTER_OPTIONS),
+        default="All",
+        selection_mode="single",
+        label_visibility="collapsed",
+        key="upgrade_focus_filter",
+    )
+    active_filter = str(selected_filter) if selected_filter in _UPGRADE_FILTER_OPTIONS else "All"
 
-    st.markdown("#### 2. Best Long-Term Investments (F2P Staples)")
-    st.caption("Ranked by real meta match volume, archetype breadth, key interactions, and copies.")
-    if roadmap.f2p_long_term:
-        for rank, upg in enumerate(roadmap.f2p_long_term[:5], start=1):
+    if active_filter == "Ready Now":
+        displayed = roadmap.ready_now_upgrades
+        empty_msg = (
+            "No tracked meta card has enough copies for its next level yet. "
+            "Switch to **All** to plan which cards to request or focus."
+        )
+    elif active_filter == "Unlock Decks":
+        displayed = roadmap.deck_unlock_upgrades
+        empty_msg = (
+            f"No single card is blocking a Lv{roadmap.playable_floor}+ or "
+            f"Lv{roadmap.target_level:.0f} deck yet — invest in **All** top staples first."
+        )
+    else:
+        displayed = roadmap.card_upgrades
+        empty_msg = f"All tracked meta cards are already at Lv{roadmap.target_level:.0f}."
+
+    if displayed:
+        for rank, upg in enumerate(displayed, start=1):
             st.markdown(
-                render_roi_card_html(upg, rank, icon_map, f2p_mode=True),
+                render_roi_card_html(
+                    upg,
+                    rank,
+                    icon_map,
+                    playable_floor=roadmap.playable_floor,
+                ),
                 unsafe_allow_html=True,
             )
     else:
-        st.info(f"All tracked meta cards are already at Lv{roadmap.target_level:.0f}.")
+        st.info(empty_msg)
 
-    st.markdown("#### 3. Next Evolution & Hero to Unlock")
+    st.markdown("#### 2. Next Evolution & Hero to Unlock")
+    st.caption("Prioritizes versatile meta forms used in decks closest to your current levels.")
     c_evo, c_hero = st.columns(2)
     with c_evo:
         st.caption("**Evolution Shards**")
@@ -226,16 +245,14 @@ def render_upgrades_view(
         )
         picks = roadmap.by_rarity.get(_RARITY_LABELS[str(rarity_label)], [])
         if picks:
-            positive_picks = [p for p in picks if p.delta_q_set > 0.0]
-            display_picks = positive_picks if positive_picks else picks[:3]
-            if not positive_picks:
-                st.caption(
-                    f"No {rarity_label} upgrade immediately boosts your active lineup — "
-                    "showing top meta staples instead."
-                )
-            for rank, upg in enumerate(display_picks, start=1):
+            for rank, upg in enumerate(picks, start=1):
                 st.markdown(
-                    render_roi_card_html(upg, rank, icon_map),
+                    render_roi_card_html(
+                        upg,
+                        rank,
+                        icon_map,
+                        playable_floor=roadmap.playable_floor,
+                    ),
                     unsafe_allow_html=True,
                 )
         else:

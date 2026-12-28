@@ -126,15 +126,14 @@ _TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
     },
     {
         "name": "compute_upgrade_roadmap",
-        "description": "Compute counterfactual Top-N card upgrade and Evo/Hero unlock ROI.",
+        "description": (
+            "Compute overall mode-independent card upgrade and Evo/Hero unlock recommendations "
+            "to improve deck versatility and unlock stronger meta decks."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "top_n": {"type": "integer"},
-                "game_format": {
-                    "type": "string",
-                    "enum": ["ladder", "seasonal_arena", "clan_war"],
-                },
             },
         },
     },
@@ -433,35 +432,13 @@ class CoachTools:
         self,
         *,
         top_n: int = 5,
-        mode: ScoringMode = ScoringMode.GENERAL,
-        game_format: GameFormat = GameFormat.CLAN_WAR,
-        num_decks: int | None = None,
     ) -> UpgradeRoadmap:
-        """Compute Top-N counterfactual card upgrade and Evo/Hero unlock ROI."""
-        effective_mode: ScoringMode | WeightPreset = (
-            self.scoring_mode_override
-            if (
-                self.scoring_mode_override is not None
-                and game_format is GameFormat.CLAN_WAR
-                and mode is not ScoringMode.LEVEL_CAPPED
-            )
-            else mode
-        )
+        """Compute overall mode-independent card upgrade and Evo/Hero unlock guidance."""
         return compute_upgrade_roadmap(
             self.meta_decks,
             self.profile,
             self.playstyle,
-            mode=effective_mode,
-            game_format=game_format,
-            num_decks=num_decks,
-            synergy_scorer=self.synergy_scorer,
             top_n=top_n,
-            must_include_cards=self.base_must_include_cards,
-            excluded_cards=self.base_excluded_cards,
-            excluded_archetypes=frozenset(a.value for a in self.base_excluded_archetypes),
-            personalization_strength=self.personalization_strength,
-            min_card_level=self.min_card_level,
-            min_owned_card_level=self.min_owned_card_level,
         )
 
 
@@ -530,17 +507,28 @@ def _format_offline_reply(
 
     if roadmap is not None:
         if roadmap.card_upgrades:
-            parts.append("\nTop Card Upgrade ROI:")
+            parts.append(
+                f"\nOverall Upgrade Priorities (playable meta decks: "
+                f"{roadmap.playable_deck_count}/{roadmap.total_meta_decks}):"
+            )
             for upg in roadmap.card_upgrades:
+                unlock_note = (
+                    f", unlocks {upg.newly_playable_decks} playable"
+                    if upg.newly_playable_decks > 0
+                    else ""
+                )
                 parts.append(
                     f"- **{upg.card_name}** Lv{upg.current_level}→Lv{upg.target_level}: "
-                    f"+{upg.delta_q_set:.2f} Q_set"
+                    f"{upg.overall_score:.0f}/100 ({upg.meta_deck_usage_count} decks, "
+                    f"{upg.archetype_count}/8 archs{unlock_note})"
                 )
         if roadmap.form_unlocks:
-            parts.append("\nTop Evolution/Hero Unlock ROI:")
+            parts.append("\nTop Evolution/Hero Unlocks:")
             for form in roadmap.form_unlocks:
                 parts.append(
-                    f"- **{form.card_name}** ({form.form.upper()}): +{form.delta_q_set:.2f} Q_set"
+                    f"- **{form.card_name}** ({form.form.upper()}): "
+                    f"{form.overall_score:.0f}/100 ({form.meta_deck_usage_count} decks, "
+                    f"{form.archetype_count}/8 archs)"
                 )
     return "\n".join(parts)
 
@@ -642,20 +630,28 @@ class DeckCoachAgent:
             return res, None, summary
         if name == "compute_upgrade_roadmap":
             top_n = int(args.get("top_n", 5))
-            raw_fmt = args.get("game_format", fallback_format.value)
-            game_fmt = GameFormat(str(raw_fmt))
-            roadmap = self.tools.compute_upgrade_roadmap(
-                top_n=top_n,
-                mode=fallback_mode,
-                game_format=game_fmt,
-            )
+            roadmap = self.tools.compute_upgrade_roadmap(top_n=top_n)
             roadmap_summary: dict[str, Any] = {
-                "baseline_q_set": roadmap.baseline_q_set,
+                "playable_deck_count": roadmap.playable_deck_count,
+                "total_meta_decks": roadmap.total_meta_decks,
                 "top_upgrades": [
-                    {"card": u.card_name, "delta": u.delta_q_set} for u in roadmap.card_upgrades
+                    {
+                        "card": u.card_name,
+                        "score": u.overall_score,
+                        "meta_decks": u.meta_deck_usage_count,
+                        "archetypes": u.archetype_count,
+                        "newly_playable_decks": u.newly_playable_decks,
+                    }
+                    for u in roadmap.card_upgrades
                 ],
                 "top_unlocks": [
-                    {"card": f.card_name, "form": f.form, "delta": f.delta_q_set}
+                    {
+                        "card": f.card_name,
+                        "form": f.form,
+                        "score": f.overall_score,
+                        "meta_decks": f.meta_deck_usage_count,
+                        "archetypes": f.archetype_count,
+                    }
                     for f in roadmap.form_unlocks
                 ],
             }
@@ -894,11 +890,7 @@ class DeckCoachAgent:
         roadmap: UpgradeRoadmap | None = None
         if intent.wants_roadmap:
             called.append("compute_upgrade_roadmap")
-            roadmap = self.tools.compute_upgrade_roadmap(
-                top_n=5,
-                mode=intent.mode,
-                game_format=intent.game_format,
-            )
+            roadmap = self.tools.compute_upgrade_roadmap(top_n=5)
         loss_diagnosis: LossDiagnosisReport | None = None
         if intent.wants_loss_diagnosis:
             called.append("diagnose_losses")

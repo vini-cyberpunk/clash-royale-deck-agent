@@ -3,7 +3,7 @@
 [![Live App](https://img.shields.io/badge/Streamlit-Live%20App-FF4B4B?logo=streamlit&logoColor=white)](https://clash-royale-deck-agent.streamlit.app/)
 [![CI](https://github.com/vini-cyberpunk/clash-royale-deck-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vini-cyberpunk/clash-royale-deck-agent/actions)
 
-AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** deck optimizer combining strict competitive data curation, a data-driven **Level-11 Spell + Tower-Troop Breakpoint Simulator**, hybrid ML deck-synergy/validity scoring, exact OR-Tools CP-SAT optimization, **2026 3-slot Evo/Hero/Wild rules**, counterfactual per-rarity upgrade & Evo/Hero ROI simulation, and a tool-calling AI strategist UI.
+AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** deck optimizer combining strict competitive data curation, a data-driven **Level-11 Spell + Tower-Troop Breakpoint Simulator**, hybrid ML deck-synergy/validity scoring, exact OR-Tools CP-SAT optimization, **2026 3-slot Evo/Hero/Wild rules**, a mode-independent overall **Versatility & Deck-Unlock Upgrade Advisor**, and a tool-calling AI strategist UI.
 
 **Live app:** https://clash-royale-deck-agent.streamlit.app/
 
@@ -18,7 +18,7 @@ AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** d
   - **Daily MediaWiki Auto-Sync**: `.github/workflows/sync_stats.yml` runs daily (`cron: "0 5 * * *"`), parses Fandom's rendered HTML `unit-statistics-table` for exact `Lv11–16` values (`scripts/sync_card_stats.py`), enforces `value > 0`, `±40%` anti-vandalism guardrails, and monotonicity / `±3%` drift verification (`--verify-only`), runs `pytest tests/test_interactions.py`, and opens a review PR scoped strictly to `data/card_stats_lv11.json` against `main`.
 - **Batched ML Synergy & Validity Scoring**: Vectorized `score_batch()` across `SynergyLightGBMModel`, `DeckValidityGate`, and `HybridSynergyScorer` for fast corpus evaluation.
 - **Zero-Propensity Mastery + 6D Skill-Transfer Personalization**: Profiles player mastery and playstyle without propensity bias and transfers learned skill across 6D deck features.
-- **Per-Rarity Upgrade & Evo/Hero ROI Guide**: Counterfactual `ΔQ` simulator ranking the highest-impact upgrades and Evo/Hero unlocks per rarity, including exact fatal breakpoints rescued.
+- **Overall Versatility & Deck-Unlock Upgrade Advisor**: Mode-independent upgrade and Evo/Hero recommendations scored across the entire real meta corpus (`All`, `Ready Now`, `Unlock Decks`, and per-rarity views) to maximize archetype breadth and unlock stronger playable decks rather than tunnel-visioning on one active lineup.
 - **5-Second Google Sheet Feedback Loop**: Lightweight in-app feedback capture feeding directly into a Google Sheet for continuous evaluation and tuning.
 - **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**302 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
 

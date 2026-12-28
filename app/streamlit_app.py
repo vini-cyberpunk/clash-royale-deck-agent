@@ -245,17 +245,28 @@ def main() -> None:
 
     st.session_state.setdefault("use_demo", not bool(get_secret_or_env("CR_API_TOKEN")))
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
-    st.session_state.setdefault("selected_format", GameFormat.LADDER.value)
-    st.session_state.setdefault("selected_goal", "best_overall")
-    st.session_state.setdefault("personalization_strength", 0.0)
-    st.session_state.setdefault("expand_variants", False)
-    st.session_state.setdefault("seasonal_mode", "together")
-    st.session_state.setdefault("seasonal_level_boost", 15)
-    st.session_state.setdefault("war_keep_current_separate", False)
+    st.session_state.setdefault("_saved_format", GameFormat.LADDER.value)
+    st.session_state.setdefault("_saved_goal", "best_overall")
+    st.session_state.setdefault("_saved_pers", 0.0)
+    st.session_state.setdefault("_saved_expand", False)
+    st.session_state.setdefault("_saved_seasonal_mode", "together")
+    st.session_state.setdefault("_saved_seasonal_boost", 15)
+    st.session_state.setdefault("_saved_war_separate", False)
+    st.session_state.setdefault("selected_format", st.session_state["_saved_format"])
+    st.session_state.setdefault("selected_goal", st.session_state["_saved_goal"])
+    st.session_state.setdefault("personalization_strength", st.session_state["_saved_pers"])
+    st.session_state.setdefault("expand_variants", st.session_state["_saved_expand"])
+    st.session_state.setdefault("seasonal_mode", st.session_state["_saved_seasonal_mode"])
+    st.session_state.setdefault("seasonal_level_boost", st.session_state["_saved_seasonal_boost"])
+    st.session_state.setdefault(
+        "war_keep_current_separate",
+        st.session_state["_saved_war_separate"],
+    )
     st.session_state.setdefault("active_view", "Decks")
     st.session_state.setdefault("coach_subview", "Ask Coach")
     if st.session_state.pop("_pending_enable_swaps", False):
         st.session_state["expand_variants"] = True
+        st.session_state["_saved_expand"] = True
     st.session_state.setdefault("arena1_default_names", [])
     st.session_state.setdefault("arena1_nonce", 0)
     st.session_state.setdefault("war_excl_default_names", [])
@@ -357,23 +368,20 @@ def main() -> None:
             st.session_state["refresh_toast"] = True
             st.rerun()
 
-    # --- Single Clean Format Bar ---
-    format_options = list(_FORMAT_LABELS.keys())
-    if str(st.session_state["selected_format"]) not in format_options:
-        st.session_state["selected_format"] = GameFormat.LADDER.value
-    c_fmt, c_flt_hint = st.columns([2.8, 2.0], vertical_alignment="center")
-    with c_fmt:
-        st.segmented_control(
-            "Format",
-            options=format_options,
-            format_func=lambda f: _FORMAT_LABELS[f],
-            selection_mode="single",
-            label_visibility="collapsed",
-            key="selected_format",
-        )
-    if st.session_state["selected_format"] is None:
-        st.session_state["selected_format"] = GameFormat.LADDER.value
-    game_format = GameFormat(str(st.session_state["selected_format"]))
+    # --- Top-Level View Switcher (keeps Upgrades cleanly decoupled from game modes) ---
+    if str(st.session_state["active_view"]) not in _VIEW_OPTIONS:
+        st.session_state["active_view"] = "Decks"
+    st.segmented_control(
+        "Section",
+        options=list(_VIEW_OPTIONS),
+        selection_mode="single",
+        label_visibility="collapsed",
+        key="active_view",
+    )
+    if st.session_state["active_view"] is None:
+        st.session_state["active_view"] = "Decks"
+    active_view = str(st.session_state["active_view"])
+    is_upgrades_view = active_view == "Upgrades"
 
     corpus_options = [str(p) for p in discover_meta_corpus_options()]
     if not corpus_options:
@@ -384,101 +392,154 @@ def main() -> None:
     name_to_id = {meta.name: meta.id for meta in CARD_REGISTRY.values()}
     all_card_names = sorted(name_to_id.keys())
 
-    # --- Everything advanced lives in ONE collapsed Filters & Options drawer ---
-    with st.expander("⚙️ Filters & Options", expanded=False):
-        g1, g2, g3 = st.columns([1.6, 1.3, 1.1])
-        with g1:
-            goal_key = str(
-                st.selectbox(
-                    "Goal",
-                    options=list(_GOAL_LABELS.keys()),
-                    format_func=lambda k: _GOAL_LABELS[k],
-                    key="selected_goal",
-                )
-            )
-        with g2:
-            pers_options = list(_PERSONALIZATION_LABELS.keys())
-            if float(st.session_state["personalization_strength"]) not in pers_options:
-                st.session_state["personalization_strength"] = 0.0
-            personalization_strength = float(
-                st.selectbox(
-                    "Playstyle Fit",
-                    options=pers_options,
-                    format_func=lambda v: _PERSONALIZATION_LABELS[v],
-                    key="personalization_strength",
-                )
-            )
-        with g3:
-            top_k = st.slider(
-                "Alternatives",
-                min_value=1,
-                max_value=5,
-                value=3,
-                key=f"top_k_{game_format.value}",
-            )
+    # --- Format Bar & Filters (shown for Decks / Coach & Scout, hidden for overall Upgrades) ---
+    c_flt_hint: Any = None
+    must_include_names: list[str] = []
+    excluded_names: list[str] = []
+    excluded_arch_names: list[str] = []
+    top_k = 3
+    min_owned_card_level: int | None = None
+    seasonal_mode = str(
+        st.session_state.get("seasonal_mode", st.session_state["_saved_seasonal_mode"])
+    )
+    raw_saved_boost = st.session_state.get(
+        "seasonal_level_boost",
+        st.session_state["_saved_seasonal_boost"],
+    )
+    seasonal_boost: int | None = int(raw_saved_boost) if raw_saved_boost is not None else None
+    war_keep_separate = bool(
+        st.session_state.get("war_keep_current_separate", st.session_state["_saved_war_separate"])
+    )
 
-        t1, t2 = st.columns(2, vertical_alignment="bottom")
-        with t1:
-            expand_variants = st.toggle(
-                "Allow 1-Card Swaps (fills underleveled slots)",
-                key="expand_variants",
+    if is_upgrades_view:
+        # Persist mode/filter selections across unmounted rerun on Upgrades.
+        st.session_state["_saved_format"] = str(st.session_state["selected_format"])
+        st.session_state["_saved_goal"] = str(st.session_state["selected_goal"])
+        st.session_state["_saved_pers"] = float(st.session_state["personalization_strength"])
+        st.session_state["_saved_expand"] = bool(st.session_state["expand_variants"])
+        st.session_state["_saved_seasonal_mode"] = seasonal_mode
+        st.session_state["_saved_seasonal_boost"] = raw_saved_boost
+        st.session_state["_saved_war_separate"] = war_keep_separate
+        game_format = GameFormat(str(st.session_state["_saved_format"]))
+        goal_key = str(st.session_state["_saved_goal"])
+        personalization_strength = float(st.session_state["_saved_pers"])
+        expand_variants = bool(st.session_state["_saved_expand"])
+    else:
+        format_options = list(_FORMAT_LABELS.keys())
+        if str(st.session_state["selected_format"]) not in format_options:
+            st.session_state["selected_format"] = GameFormat.LADDER.value
+        c_fmt, c_flt_hint = st.columns([2.8, 2.0], vertical_alignment="center")
+        with c_fmt:
+            st.segmented_control(
+                "Format",
+                options=format_options,
+                format_func=lambda f: _FORMAT_LABELS[f],
+                selection_mode="single",
+                label_visibility="collapsed",
+                key="selected_format",
             )
-        with t2:
-            min_owned_card_level = st.selectbox(
-                "Minimum Card Level (strict)",
-                options=[None, 13, 14, 15, 16],
-                index=0,
-                format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
-                key=f"min_owned_lvl_{game_format.value}",
-            )
+        if st.session_state["selected_format"] is None:
+            st.session_state["selected_format"] = GameFormat.LADDER.value
+        game_format = GameFormat(str(st.session_state["selected_format"]))
+        st.session_state["_saved_format"] = game_format.value
 
-        seasonal_mode = "together"
-        seasonal_boost: int | None = None
-        war_keep_separate = False
-        if game_format is GameFormat.SEASONAL_ARENA:
-            sc1, sc2 = st.columns([2, 1])
-            with sc1:
-                seasonal_mode = str(
-                    st.radio(
-                        "Seasonal Arena Setup",
-                        options=["together", "arena2_only"],
-                        format_func=lambda k: (
-                            "Arena 1 + Arena 2 together (16 unique cards)"
-                            if k == "together"
-                            else "Arena 2 only (exclude Arena 1 deck)"
-                        ),
-                        horizontal=True,
-                        key="seasonal_mode",
+        with st.expander("⚙️ Filters & Options", expanded=False):
+            g1, g2, g3 = st.columns([1.6, 1.3, 1.1])
+            with g1:
+                goal_key = str(
+                    st.selectbox(
+                        "Goal",
+                        options=list(_GOAL_LABELS.keys()),
+                        format_func=lambda k: _GOAL_LABELS[k],
+                        key="selected_goal",
                     )
                 )
-            with sc2:
-                raw_boost = st.selectbox(
-                    "Arena 2 Level Floor",
-                    options=[None, 14, 15, 16],
-                    format_func=lambda v: "No boost" if v is None else f"Min Lv {v}",
-                    key="seasonal_level_boost",
+            with g2:
+                pers_options = list(_PERSONALIZATION_LABELS.keys())
+                if float(st.session_state["personalization_strength"]) not in pers_options:
+                    st.session_state["personalization_strength"] = 0.0
+                personalization_strength = float(
+                    st.selectbox(
+                        "Playstyle Fit",
+                        options=pers_options,
+                        format_func=lambda v: _PERSONALIZATION_LABELS[v],
+                        key="personalization_strength",
+                    )
                 )
-                seasonal_boost = int(raw_boost) if raw_boost is not None else None
-        elif game_format is GameFormat.CLAN_WAR:
-            war_keep_separate = st.toggle(
-                "Keep my current in-game deck separate from War",
-                key="war_keep_current_separate",
-            )
+            with g3:
+                top_k = st.slider(
+                    "Alternatives",
+                    min_value=1,
+                    max_value=5,
+                    value=3,
+                    key=f"top_k_{game_format.value}",
+                )
 
-        f1, f2, f3 = st.columns(3)
-        with f1:
-            must_include_names = st.multiselect("Must-Include Cards", options=all_card_names)
-        with f2:
-            excluded_names = st.multiselect("Ban Cards", options=all_card_names)
-        with f3:
-            excluded_arch_names = st.multiselect(
-                "Ban Archetypes",
-                options=[arch.value for arch in DeckArchetype],
-            )
+            t1, t2 = st.columns(2, vertical_alignment="bottom")
+            with t1:
+                expand_variants = st.toggle(
+                    "Allow 1-Card Swaps (fills underleveled slots)",
+                    key="expand_variants",
+                )
+            with t2:
+                min_owned_card_level = st.selectbox(
+                    "Minimum Card Level (strict)",
+                    options=[None, 13, 14, 15, 16],
+                    index=0,
+                    format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
+                    key=f"min_owned_lvl_{game_format.value}",
+                )
 
-    goal_key = str(st.session_state["selected_goal"])
-    personalization_strength = float(st.session_state["personalization_strength"])
-    expand_variants = bool(st.session_state["expand_variants"])
+            if game_format is GameFormat.SEASONAL_ARENA:
+                sc1, sc2 = st.columns([2, 1])
+                with sc1:
+                    seasonal_mode = str(
+                        st.radio(
+                            "Seasonal Arena Setup",
+                            options=["together", "arena2_only"],
+                            format_func=lambda k: (
+                                "Arena 1 + Arena 2 together (16 unique cards)"
+                                if k == "together"
+                                else "Arena 2 only (exclude Arena 1 deck)"
+                            ),
+                            horizontal=True,
+                            key="seasonal_mode",
+                        )
+                    )
+                with sc2:
+                    raw_boost = st.selectbox(
+                        "Arena 2 Level Floor",
+                        options=[None, 14, 15, 16],
+                        format_func=lambda v: "No boost" if v is None else f"Min Lv {v}",
+                        key="seasonal_level_boost",
+                    )
+                    seasonal_boost = int(raw_boost) if raw_boost is not None else None
+                st.session_state["_saved_seasonal_mode"] = seasonal_mode
+                st.session_state["_saved_seasonal_boost"] = raw_boost
+            elif game_format is GameFormat.CLAN_WAR:
+                war_keep_separate = st.toggle(
+                    "Keep my current in-game deck separate from War",
+                    key="war_keep_current_separate",
+                )
+                st.session_state["_saved_war_separate"] = war_keep_separate
+
+            f1, f2, f3 = st.columns(3)
+            with f1:
+                must_include_names = st.multiselect("Must-Include Cards", options=all_card_names)
+            with f2:
+                excluded_names = st.multiselect("Ban Cards", options=all_card_names)
+            with f3:
+                excluded_arch_names = st.multiselect(
+                    "Ban Archetypes",
+                    options=[arch.value for arch in DeckArchetype],
+                )
+
+        goal_key = str(st.session_state["selected_goal"])
+        personalization_strength = float(st.session_state["personalization_strength"])
+        expand_variants = bool(st.session_state["expand_variants"])
+        st.session_state["_saved_goal"] = goal_key
+        st.session_state["_saved_pers"] = personalization_strength
+        st.session_state["_saved_expand"] = expand_variants
     is_arena2_only = game_format is GameFormat.SEASONAL_ARENA and seasonal_mode == "arena2_only"
     effective_min_card_level = seasonal_boost if is_arena2_only else None
     slot_min_card_levels = (
@@ -532,7 +593,7 @@ def main() -> None:
             if get_card_metadata(card.id).name in name_to_id
         }
     )
-    if is_arena2_only:
+    if not is_upgrades_view and is_arena2_only:
         arena1_nonce = int(st.session_state["arena1_nonce"])
         arena1_default = [
             name for name in st.session_state["arena1_default_names"] if name in name_to_id
@@ -556,7 +617,7 @@ def main() -> None:
                 default=arena1_default,
                 key=f"arena1_ms_{arena1_nonce}",
             )
-    elif game_format is GameFormat.CLAN_WAR and war_keep_separate:
+    elif not is_upgrades_view and game_format is GameFormat.CLAN_WAR and war_keep_separate:
         war_excl_nonce = int(st.session_state["war_excl_nonce"])
         war_excl_default = [
             name
@@ -595,6 +656,38 @@ def main() -> None:
     maxed_count = sum(1 for lv in player_levels.values() if lv >= target_int)
     icon_map = build_player_icon_map(player)
 
+    player_fingerprint = compute_player_fingerprint(player)
+    safe_player = html.escape(f"{player.name} ({player.tag})")
+
+    if is_upgrades_view:
+        roadmap_key = (active_tag, player_fingerprint, selected_corpus)
+        roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
+        if roadmap_key not in roadmap_cache:
+            with st.spinner("Analyzing all meta decks for your best upgrades..."):
+                cache_set(
+                    roadmap_cache,
+                    roadmap_key,
+                    compute_upgrade_roadmap(
+                        meta_decks,
+                        player,
+                        playstyle,
+                        top_n=6,
+                    ),
+                )
+        roadmap = roadmap_cache[roadmap_key]
+        st.markdown(
+            '<div class="cr-kpi-strip">'
+            f'<span class="cr-kpi-chip">👤 <strong>{safe_player}</strong></span>'
+            f'<span class="cr-kpi-chip">🏆 <strong>{player.trophies:,}</strong></span>'
+            f'<span class="cr-kpi-chip">Lv{target_int}: <strong>{maxed_count}</strong> maxed</span>'
+            f'<span class="cr-kpi-chip">Playable Decks: '
+            f'<strong>{roadmap.playable_deck_count}/{roadmap.total_meta_decks}</strong></span>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        render_upgrades_view(roadmap, icon_map)
+        return
+
     candidates = (
         expand_corpus_with_safe_variants(
             meta_decks,
@@ -606,8 +699,7 @@ def main() -> None:
         else meta_decks
     )
 
-    # --- Solve & Coverage-Rerank Once (shared across KPI, Decks, Upgrades, Feedback, Coach!) ---
-    player_fingerprint = compute_player_fingerprint(player)
+    # --- Solve & Coverage-Rerank Once (shared across KPI, Decks, Feedback, Coach) ---
     scoring_mode_key = (
         f"war_balanced_{base_mode.value}"
         if isinstance(effective_scoring_mode, WeightPreset)
@@ -699,15 +791,15 @@ def main() -> None:
 
     top_sol = ordered_solutions[0] if ordered_solutions else None
     best_score_label = f"{top_sol.set_score.total_score:.0f}/100" if top_sol else "No match"
-    with c_flt_hint:
-        active_filters_note = _GOAL_LABELS[goal_key]
-        if expand_variants:
-            active_filters_note += " · Swaps On"
-        if effective_excluded_ids or must_include_ids or excluded_archs:
-            active_filters_note += " · Custom Bans"
-        st.caption(active_filters_note)
+    if c_flt_hint is not None:
+        with c_flt_hint:
+            active_filters_note = _GOAL_LABELS[goal_key]
+            if expand_variants:
+                active_filters_note += " · Swaps On"
+            if effective_excluded_ids or must_include_ids or excluded_archs:
+                active_filters_note += " · Custom Bans"
+            st.caption(active_filters_note)
 
-    safe_player = html.escape(f"{player.name} ({player.tag})")
     score_lbl = "Deck Score" if effective_num_decks == 1 else "Lineup Score"
     st.markdown(
         '<div class="cr-kpi-strip">'
@@ -718,20 +810,6 @@ def main() -> None:
         "</div>",
         unsafe_allow_html=True,
     )
-
-    # --- 3 Crisp Top-Level Views (segmented control executes ONLY the active view!) ---
-    if str(st.session_state["active_view"]) not in _VIEW_OPTIONS:
-        st.session_state["active_view"] = "Decks"
-    st.segmented_control(
-        "Section",
-        options=list(_VIEW_OPTIONS),
-        selection_mode="single",
-        label_visibility="collapsed",
-        key="active_view",
-    )
-    if st.session_state["active_view"] is None:
-        st.session_state["active_view"] = "Decks"
-    active_view = str(st.session_state["active_view"])
 
     format_label = (
         "Ladder deck"
@@ -897,66 +975,6 @@ def main() -> None:
                     game_format,
                     personalization_strength,
                 )
-
-    elif active_view == "Upgrades":
-        st.caption(
-            "Automatically ranked from your live card copies, levels, Evolutions, Heroes, "
-            "and your active lineup."
-        )
-        if slot_min_card_levels is not None and slot_min_card_levels[1] is not None:
-            st.caption(
-                "Note: Combined Arena 1 + 2 evaluates upgrades at real card levels. "
-                "Switch to **Arena 2 only** in Filters to simulate the level floor boost."
-            )
-        can_pin_baseline = top_sol is not None and slot_min_card_levels is None
-        pinned_id = (
-            tuple(d.deck_id for d in top_sol.decks) if (can_pin_baseline and top_sol) else None
-        )
-        roadmap_key = (
-            active_tag,
-            player_fingerprint,
-            selected_corpus,
-            game_format.value,
-            effective_num_decks,
-            scoring_mode_key,
-            personalization_strength,
-            effective_min_card_level,
-            min_owned_card_level,
-            expand_variants,
-            must_include_ids,
-            effective_excluded_ids,
-            excluded_archs,
-            pinned_id,
-        )
-        roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
-        if roadmap_key not in roadmap_cache:
-            with st.spinner("Simulating your best upgrades & Evo/Hero unlocks..."):
-                cache_set(
-                    roadmap_cache,
-                    roadmap_key,
-                    compute_upgrade_roadmap(
-                        candidates,
-                        player,
-                        playstyle,
-                        mode=effective_scoring_mode,
-                        game_format=game_format,
-                        num_decks=effective_num_decks,
-                        synergy_scorer=scorer,
-                        top_n=5,
-                        must_include_cards=frozenset(must_include_ids),
-                        excluded_cards=frozenset(effective_excluded_ids),
-                        excluded_archetypes=frozenset(excluded_archs),
-                        personalization_strength=personalization_strength,
-                        min_card_level=effective_min_card_level,
-                        min_owned_card_level=min_owned_card_level,
-                        baseline_solution=top_sol if can_pin_baseline else None,
-                    ),
-                )
-        render_upgrades_view(
-            roadmap_cache[roadmap_key],
-            icon_map,
-            is_single_deck=(effective_num_decks == 1),
-        )
 
     else:
         # --- Coach & Scout combined view ---

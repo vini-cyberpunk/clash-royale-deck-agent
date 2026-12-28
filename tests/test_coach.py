@@ -111,6 +111,8 @@ def test_coach_agent_offline_deterministic_mode() -> None:
     assert DeckArchetype.SIEGE not in {d.archetype for d in chosen}
     assert resp.roadmap is not None
     assert "Q_set" in resp.reply
+    assert "Overall Upgrade Priorities" in resp.reply
+    assert "archs" in resp.reply
 
 
 def test_coach_agent_mocked_gemini_and_openai_tool_calls(
