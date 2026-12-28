@@ -402,9 +402,34 @@ def analyze_deck_synergy(
         )
 
     # --- 7 Essential Deck Checks ---
+    air_unit_count = sum(1 for m in metas if m.is_air_defense)
+    has_air_spell_support = any(
+        m.id
+        in (
+            28000001,  # Arrows
+            28000007,  # Lightning
+            28000009,  # Poison
+            28000012,  # Tornado
+            28000017,  # Giant Snowball
+            28000018,  # Royal Delivery
+            28000023,  # Void
+            28000026,  # Vines
+        )
+        for m in metas
+    )
+    has_exe_nado = 26000045 in ids and _TORNADO_ID in ids
+    has_aq_air_shell = 26000072 in ids and (
+        any(CardRole.BUILDING in m.roles for m in metas) or has_air_spell_support
+    )
+    # 2+ air-targeting units, or elite single-anchor combos (Exe+Nado / AQ+air spell or building).
+    has_solid_air_defense = (
+        air_unit_count >= 2
+        or has_exe_nado
+        or (air_unit_count >= 1 and has_aq_air_shell)
+    )
     check_results: dict[str, bool] = {
         "win_condition": any(m.is_win_condition for m in metas),
-        "air_defense": sum(1 for m in metas if m.is_air_defense) >= 2,
+        "air_defense": has_solid_air_defense,
         "tank_killer": any(CardRole.TANK_KILLER in m.roles for m in metas)
         or bool(ids & _EFFECTIVE_TANK_KILLER_IDS),
         "splash_clear": any(CardRole.SPLASH in m.roles for m in metas),

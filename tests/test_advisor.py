@@ -516,3 +516,61 @@ def test_f2p_value_score_weights_match_volume_and_scales_breakpoints() -> None:
     assert staple_score > niche_bp_score
     assert staple_label == "Evergreen · Top Value"
     assert niche_label == "Niche / Deck-Specific"
+
+
+def test_roadmap_never_credits_phantom_boost_without_affected_decks() -> None:
+    import pandas as pd
+    import pytest
+
+    from cr_agent.optimizer.solver import OptimizerConfig, optimize_deck_sets
+    from cr_agent.scoring import MetaDeck
+    from cr_agent.scoring.evaluator import WAR_BALANCED_PRESET
+
+    parquet_path = Path(__file__).resolve().parents[1] / "artifacts" / "meta_decks.parquet"
+    df = pd.read_parquet(parquet_path)
+    meta_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["archetype"]),
+            card_ids=tuple(int(x) for x in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(x) for x in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(x) for x in row["required_hero_card_ids"]),
+        )
+        for row in df.to_dict(orient="records")
+    ]
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    playstyle = profile_playstyle(player, [])
+    decks_res = optimize_deck_sets(
+        meta_decks,
+        player,
+        playstyle,
+        config=OptimizerConfig(
+            game_format=GameFormat.CLAN_WAR,
+            num_decks=4,
+            mode=WAR_BALANCED_PRESET,
+        ),
+    )
+    pinned = decks_res.solutions[0]
+    rm = compute_upgrade_roadmap(
+        meta_decks,
+        player,
+        playstyle,
+        mode=WAR_BALANCED_PRESET,
+        game_format=GameFormat.CLAN_WAR,
+        num_decks=4,
+        baseline_solution=pinned,
+    )
+    assert rm.baseline_q_set == pytest.approx(pinned.set_score.total_score, abs=1e-3)
+    for item in (
+        *rm.card_upgrades,
+        *(x for xs in rm.by_rarity.values() for x in xs),
+        *rm.evo_unlocks,
+        *rm.hero_unlocks,
+    ):
+        if item.delta_q_set > 0.0:
+            assert item.affected_decks, f"Phantom positive delta for {item.card_name}"

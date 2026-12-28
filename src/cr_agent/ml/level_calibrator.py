@@ -191,23 +191,38 @@ class LevelCalibratorModel:
         min_card_level: int | None = None,
         max_opponents: int = 16,
     ) -> float | None:
-        """Estimate real-level expected win rate vs. top meta decks using Model B."""
+        """Estimate real-level expected win rate vs. top meta decks by match volume."""
         if not meta_decks:
             return None
-        opps = list(meta_decks)[: max(1, max_opponents)]
+        real_opps = [
+            opp for opp in meta_decks if not getattr(opp, "is_substituted", False)
+        ]
+        pool = real_opps if real_opps else list(meta_decks)
+        # Sample highest-volume real meta decks (not tiny-sample win-rate outliers).
+        opps = sorted(
+            pool,
+            key=lambda d: (
+                int(getattr(d, "matches", 0)),
+                int(getattr(d, "wins", 0)),
+                str(getattr(d, "deck_id", "")),
+            ),
+            reverse=True,
+        )[: max(1, max_opponents)]
+        # Keep card IDs and levels aligned by sorting pairs together on card_id.
+        sorted_pairs = sorted((int(cid), player_levels.get(int(cid), 11)) for cid in deck.card_ids)
+        deck_a_sorted = [cid for cid, _ in sorted_pairs]
         lvl_a = [
-            max(player_levels.get(int(cid), 11), min_card_level)
-            if min_card_level is not None
-            else player_levels.get(int(cid), 11)
-            for cid in deck.card_ids
+            max(raw_lvl, min_card_level) if min_card_level is not None else raw_lvl
+            for _, raw_lvl in sorted_pairs
         ]
         tt_raw = tower_levels.get(int(deck.tower_troop_id), 11)
         tt_lvl_a = max(tt_raw, min_card_level) if min_card_level is not None else tt_raw
         rows: list[dict[str, object]] = []
+        weights: list[float] = []
         for opp in opps:
             rows.append(
                 {
-                    "deck_a": sorted(int(c) for c in deck.card_ids),
+                    "deck_a": deck_a_sorted,
                     "deck_b": sorted(int(c) for c in opp.card_ids),
                     "evo_a": sorted(int(c) for c in getattr(deck, "active_evolutions", ())),
                     "evo_b": sorted(int(c) for c in getattr(opp, "required_evo_card_ids", ())),
@@ -221,8 +236,12 @@ class LevelCalibratorModel:
                     "tower_level_b": target_level,
                 }
             )
+            weights.append(float(max(1, int(getattr(opp, "matches", 1)))))
         probs = self.predict_proba(pd.DataFrame(rows))
-        return float(np.clip(probs.mean(), 0.0, 1.0)) if probs.size > 0 else None
+        if probs.size == 0:
+            return None
+        w_arr = np.asarray(weights, dtype=np.float64)
+        return float(np.clip(np.average(probs, weights=w_arr), 0.0, 1.0))
 
     def save(self, path: Path) -> None:
         """Persist fitted calibrator artifact with ``joblib``."""

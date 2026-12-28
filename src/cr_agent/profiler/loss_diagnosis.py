@@ -180,16 +180,27 @@ def diagnose_recent_losses(
     bullets: list[str] = []
     if nemesis_list:
         top = nemesis_list[0]
-        if avg_leaked_losses is not None and avg_leaked_wins is not None:
+        leak_note = ""
+        if (
+            avg_leaked_losses is not None
+            and avg_leaked_wins is not None
+            and avg_leaked_losses > avg_leaked_wins
+        ):
+            leak_note = (
+                f" (avg {avg_leaked_losses:.1f} elixir leaked in losses vs. "
+                f"{avg_leaked_wins:.1f} in wins)"
+            )
+        if top.win_rate < 0.50:
             bullets.append(
-                f"You lost {top.losses}/{top.games} games vs. {_fmt_arch(top.archetype)} "
-                f"(avg {avg_leaked_losses:.1f} elixir leaked in losses vs. "
-                f"{avg_leaked_wins:.1f} in wins)."
+                f"You lost {top.losses}/{top.games} games vs. {_fmt_arch(top.archetype)}"
+                f"{leak_note or f' ({top.win_rate:.0%} win rate)'}."
             )
         else:
+            wins_total = len(standard_battles) - total_losses
             bullets.append(
-                f"You lost {top.losses}/{top.games} games vs. {_fmt_arch(top.archetype)} "
-                f"({top.win_rate:.0%} win rate)."
+                f"Strong recent record ({wins_total}W/{total_losses}L) — no archetype is "
+                f"beating you below 50%; closest was {_fmt_arch(top.archetype)} "
+                f"({top.games - top.losses}W/{top.losses}L, {top.win_rate:.0%})."
             )
         if threat_cards:
             top_threats = ", ".join(
@@ -205,11 +216,16 @@ def diagnose_recent_losses(
             bullets.append(
                 f"Elixir discipline gap: you leaked {gap:.1f} more elixir per loss than win."
             )
-        if recommended:
+        if recommended and top.win_rate < 0.50:
             rec_names = " or ".join(_fmt_arch(a) for a in recommended[:2])
             bullets.append(
                 f"Consider shifting toward {rec_names} to punish "
                 f"{_fmt_arch(top.archetype)} matchups."
+            )
+        elif threat_cards and top.win_rate >= 0.50:
+            bullets.append(
+                f"Focus matchup prep on **{threat_cards[0].card_name}** "
+                f"({threat_cards[0].losses_against} of {total_losses} losses)."
             )
     else:
         bullets.append(

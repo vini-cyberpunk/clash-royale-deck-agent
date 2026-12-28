@@ -24,6 +24,7 @@ from cr_agent.models.clash import (
 from cr_agent.optimizer.solver import (
     FORMAT_DEFAULT_NUM_DECKS,
     GameFormat,
+    OptimizedDeckSet,
     OptimizerConfig,
     _filter_breakdowns_by_min_owned_level,
     _is_incomplete_deck,
@@ -518,7 +519,7 @@ def compute_upgrade_roadmap(
     synergy_scorer: SynergyScorer | None = None,
     top_n: int = 5,
     focus_limit: int = 48,
-    max_cards_to_test: int = 20,
+    max_cards_to_test: int = 28,
     max_forms_to_test: int = 16,
     max_per_archetype: int = 2,
     must_include_cards: frozenset[int] = frozenset(),
@@ -531,6 +532,7 @@ def compute_upgrade_roadmap(
     min_card_level: int | None = None,
     min_owned_card_level: int | None = None,
     require_complete_deck: bool = True,
+    baseline_solution: OptimizedDeckSet | None = None,
 ) -> UpgradeRoadmap:
     """Rank overall and per-rarity card upgrades plus separate Evo/Hero unlocks."""
     t0 = time.perf_counter()
@@ -612,22 +614,25 @@ def compute_upgrade_roadmap(
         min_owned_card_level=min_owned_card_level,
         require_complete_deck=require_complete_deck,
         max_candidates=max(n_decks, len(baseline_pool)),
-        max_time_seconds=0.50,
+        max_time_seconds=2.50,
     )
-    base_solutions, _ = solve_from_breakdowns(baseline_pool, baseline_solve_cfg)
-    if not base_solutions:
-        return UpgradeRoadmap(
-            baseline_q_set=0.0,
-            target_level=playstyle.target_level,
-            card_upgrades=(),
-            by_rarity=_empty_by_rarity(),
-            evo_unlocks=[],
-            hero_unlocks=[],
-            form_unlocks=(),
-            elapsed_seconds=round(time.perf_counter() - t0, 4),
-        )
+    if baseline_solution is not None and len(baseline_solution.decks) == n_decks:
+        baseline_sol = baseline_solution
+    else:
+        base_solutions, _ = solve_from_breakdowns(baseline_pool, baseline_solve_cfg)
+        if not base_solutions:
+            return UpgradeRoadmap(
+                baseline_q_set=0.0,
+                target_level=playstyle.target_level,
+                card_upgrades=(),
+                by_rarity=_empty_by_rarity(),
+                evo_unlocks=[],
+                hero_unlocks=[],
+                form_unlocks=(),
+                elapsed_seconds=round(time.perf_counter() - t0, 4),
+            )
+        baseline_sol = base_solutions[0]
 
-    baseline_sol = base_solutions[0]
     baseline_q_set = baseline_sol.set_score.total_score
     baseline_deck_ids = {d.deck_id for d in baseline_sol.decks}
     cards_by_id = {c.id: c for c in profile.cards}
@@ -645,7 +650,7 @@ def compute_upgrade_roadmap(
     solve_cfg = baseline_solve_cfg.model_copy(
         update={
             "max_candidates": max(n_decks, len(focus_breakdowns)),
-            "max_time_seconds": 0.35,
+            "max_time_seconds": 0.80,
         }
     )
 
@@ -780,11 +785,14 @@ def compute_upgrade_roadmap(
             sols, _ = solve_from_breakdowns(mutated_breakdowns, solve_cfg_card)
             if sols:
                 new_sol = sols[0]
-                new_q = new_sol.set_score.total_score
-                raw_delta = new_q - baseline_q_set
-                if raw_delta > 0.0:
+                candidate_affected = tuple(d.name for d in new_sol.decks if cid in d.card_ids)
+                raw_delta = new_sol.set_score.total_score - baseline_q_set
+                # Only credit gain when the upgraded card is actually in the winning lineup
+                # (prevents timeout discrepancies from creating phantom boosts).
+                if raw_delta > 0.0 and candidate_affected:
                     delta = raw_delta
-                    affected = tuple(d.name for d in new_sol.decks if cid in d.card_ids)
+                    new_q = new_sol.set_score.total_score
+                    affected = candidate_affected
                 else:
                     new_q = baseline_q_set
 
@@ -1004,6 +1012,9 @@ def compute_upgrade_roadmap(
             for d in new_sol.decks
             if (cid in d.active_evolutions if form == "evo" else cid in d.active_heroes)
         )
+        # Never credit a form unlock if the winning lineup does not even slot that form.
+        if not affected:
+            continue
         form_usage = (
             evo_usage_counts.get(cid, 0) if form == "evo" else hero_usage_counts.get(cid, 0)
         )

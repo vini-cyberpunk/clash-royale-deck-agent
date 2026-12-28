@@ -576,14 +576,28 @@ def solve_from_breakdowns(
         status = cp_model.INFEASIBLE
         status_name = "INFEASIBLE"
         if cfg.diverse_alternatives and previous_sets:
-            # Try enforcing the strict diversity cut against EVERY prior solution first,
-            # so Rank 3 cannot bounce back to sharing 3+ decks with Rank 1.
+            # Try enforcing strict deck-count AND card-overlap diversity against EVERY prior
+            # solution so 1-card swap clones (e.g., 30/32 identical cards) cannot masquerade
+            # as distinct alternatives.
+            max_shared_cards = (8 * n_decks) - (8 if n_decks >= 3 else 4)
             rank_lits: list[cp_model.IntVar] = []
             for prev_idx, prev_chosen in enumerate(previous_sets):
                 lit = model.new_bool_var(f"strict_div_{rank}_{prev_idx}")
                 model.add(
                     sum(x_vars[idx] for idx in prev_chosen) <= strict_overlap
                 ).only_enforce_if(lit)
+                prev_cards = {
+                    cid for idx in prev_chosen for cid in candidates[idx].card_ids
+                }
+                overlap_terms = [
+                    len(set(candidates[idx].card_ids) & prev_cards) * x_vars[idx]
+                    for idx in range(len(candidates))
+                    if set(candidates[idx].card_ids) & prev_cards
+                ]
+                if overlap_terms:
+                    model.add(
+                        cp_model.LinearExpr.sum(overlap_terms) <= max_shared_cards
+                    ).only_enforce_if(lit)
                 rank_lits.append(lit)
             model.clear_assumptions()
             for lit in (*active_strict_lits, *rank_lits):

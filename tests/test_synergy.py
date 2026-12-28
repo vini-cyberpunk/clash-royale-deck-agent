@@ -425,3 +425,29 @@ def test_clone_only_does_not_satisfy_spell_checks_and_ronin_duchess_synergy() ->
     )
     assert override_rep.brick_probability == pytest.approx(1.0)
     assert override_rep.four_card_cycle_cost == pytest.approx(19.0)
+
+
+def test_exe_nado_and_aq_shell_satisfy_air_defense_check() -> None:
+    exe_nado = (
+        26000011,  # Valkyrie
+        26000021,  # Hog Rider
+        26000025,  # Guards
+        26000030,  # Ice Spirit
+        26000045,  # Executioner
+        28000007,  # Lightning
+        28000011,  # The Log
+        28000012,  # Tornado
+    )
+    assert "air_defense" in analyze_deck_synergy(exe_nado, DeckArchetype.CONTROL).checks_passed
+
+    aq_xbow = (
+        26000000,  # Knight
+        26000010,  # Skeletons
+        26000031,  # Fire Spirit
+        26000072,  # Archer Queen
+        27000000,  # Cannon
+        27000008,  # X-Bow
+        28000000,  # Fireball
+        28000011,  # The Log
+    )
+    assert "air_defense" in analyze_deck_synergy(aq_xbow, DeckArchetype.SIEGE).checks_passed

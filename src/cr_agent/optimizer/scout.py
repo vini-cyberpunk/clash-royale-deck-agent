@@ -21,6 +21,7 @@ from cr_agent.domain.cards import (
 )
 from cr_agent.domain.modes import is_standard_competitive_match
 from cr_agent.ml.evaluation import EqualLevelMatchupModel
+from cr_agent.ml.level_calibrator import LevelCalibratorModel
 from cr_agent.models.clash import BattleLogEntry, BattleParticipant, PlayerProfile
 from cr_agent.optimizer.solver import (
     GameFormat,
@@ -109,6 +110,8 @@ class ScoutedDeck(BaseModel):
     games_seen: int = Field(ge=1)
     wins: int = Field(default=0, ge=0)
     weight: float = Field(gt=0.0, le=1.0)
+    card_levels: tuple[int, ...] = ()
+    tower_level: int | None = None
 
 
 class OpponentDossier(BaseModel):
@@ -147,6 +150,7 @@ class CounterLineupResult(BaseModel):
     worst_case_win_prob: float = Field(default=0.0, ge=0.0, le=1.0)
     unique_cards: int = Field(default=0, ge=0)
     status: str
+    is_level_adjusted: bool = False
 
 
 def format_scouted_deck_label(deck: ScoutedDeck, index: int) -> str:
@@ -191,10 +195,17 @@ def _fallback_dossier_deck(profile: PlayerProfile) -> ScoutedDeck | None:
     heroes = tuple(sorted(card.id for card in profile.current_deck if card.has_hero))
     if profile.current_deck_support_cards:
         tower_id = profile.current_deck_support_cards[0].id
+        tower_lvl = profile.current_deck_support_cards[0].normalized_level
     elif profile.support_cards:
         tower_id = profile.support_cards[0].id
+        tower_lvl = profile.support_cards[0].normalized_level
     else:
         tower_id = _DEFAULT_TOWER_TROOP_ID
+        tower_lvl = profile.king_tower_level
+    levels_by_id = {
+        card.id: (card.normalized_level if card.normalized_level is not None else 11)
+        for card in profile.current_deck
+    }
     return ScoutedDeck(
         card_ids=card_ids,
         card_names=card_names,
@@ -205,6 +216,8 @@ def _fallback_dossier_deck(profile: PlayerProfile) -> ScoutedDeck | None:
         games_seen=1,
         wins=0,
         weight=1.0,
+        card_levels=tuple(levels_by_id[cid] for cid in card_ids),
+        tower_level=tower_lvl,
     )
 
 
@@ -217,6 +230,9 @@ class _DeckBucket:
     games: int = 1
     wins: int = 0
     weight: float = 0.0
+    level_sums: list[int] | None = None
+    tower_level_sum: int = 0
+    tower_level_count: int = 0
 
 
 def scout_opponent(
@@ -241,11 +257,21 @@ def scout_opponent(
     buckets: dict[tuple[tuple[int, ...], int], _DeckBucket] = {}
     for rank_idx, entry in enumerate(standard_entries):
         opp_side, foe_side = _locate_opponent_side(entry, target_tag)
-        card_ids = tuple(sorted(card.id for card in opp_side.cards))
+        sorted_opp_cards = sorted(opp_side.cards, key=lambda c: c.id)
+        card_ids = tuple(card.id for card in sorted_opp_cards)
+        opp_levels = [
+            card.normalized_level if card.normalized_level is not None else 16
+            for card in sorted_opp_cards
+        ]
         tower_id = (
             opp_side.support_cards[0].id
             if opp_side.support_cards
             else _DEFAULT_TOWER_TROOP_ID
+        )
+        opp_tower_lvl = (
+            opp_side.support_cards[0].normalized_level
+            if opp_side.support_cards
+            else None
         )
         key = (card_ids, tower_id)
         recency_weight = math.exp(-_RECENCY_DECAY * rank_idx)
@@ -256,16 +282,25 @@ def scout_opponent(
             buckets[key] = _DeckBucket(
                 card_ids=card_ids,
                 tower_troop_id=tower_id,
-                evos=tuple(sorted(c.id for c in opp_side.cards if c.has_evolution)),
-                heroes=tuple(sorted(c.id for c in opp_side.cards if c.has_hero)),
+                evos=tuple(sorted(c.id for c in sorted_opp_cards if c.has_evolution)),
+                heroes=tuple(sorted(c.id for c in sorted_opp_cards if c.has_hero)),
                 games=1,
                 wins=won,
                 weight=recency_weight,
+                level_sums=list(opp_levels),
+                tower_level_sum=opp_tower_lvl if opp_tower_lvl is not None else 0,
+                tower_level_count=1 if opp_tower_lvl is not None else 0,
             )
         else:
             existing.games += 1
             existing.wins += won
             existing.weight += recency_weight
+            if existing.level_sums is not None:
+                for idx_lv, lv in enumerate(opp_levels):
+                    existing.level_sums[idx_lv] += lv
+            if opp_tower_lvl is not None:
+                existing.tower_level_sum += opp_tower_lvl
+                existing.tower_level_count += 1
 
     if buckets:
         ranked_buckets = sorted(
@@ -285,6 +320,16 @@ def scout_opponent(
                 games_seen=b.games,
                 wins=b.wins,
                 weight=round(b.weight / total_weight, 6),
+                card_levels=(
+                    tuple(round(s / b.games) for s in b.level_sums)
+                    if b.level_sums is not None
+                    else ()
+                ),
+                tower_level=(
+                    round(b.tower_level_sum / b.tower_level_count)
+                    if b.tower_level_count > 0
+                    else None
+                ),
             )
             for b in ranked_buckets
         )
@@ -389,15 +434,20 @@ def _score_counter_probabilities(
     candidates: Sequence[DeckScoreBreakdown],
     dossier: OpponentDossier,
     matchup_model: EqualLevelMatchupModel | None,
-) -> tuple[list[float], list[dict[str, float]]]:
+    *,
+    level_calibrator: LevelCalibratorModel | None = None,
+    player_levels: dict[int, int] | None = None,
+    tower_levels: dict[int, int] | None = None,
+    use_levels: bool = False,
+) -> tuple[list[float], list[dict[str, float]], bool]:
     """Compute weighted counter win probability and per-opponent breakdown per candidate."""
     opp_decks = dossier.top_decks
     if not candidates or not opp_decks:
-        return [0.50] * len(candidates), [{} for _ in candidates]
+        return [0.50] * len(candidates), [{} for _ in candidates], False
 
     opp_labels = [format_scouted_deck_label(deck, idx) for idx, deck in enumerate(opp_decks)]
 
-    if matchup_model is None:
+    if matchup_model is None and not (use_levels and level_calibrator is not None):
         weighted_probs: list[float] = []
         breakdowns: list[dict[str, float]] = []
         for cand in candidates:
@@ -411,34 +461,59 @@ def _score_counter_probabilities(
                 total_w += opp.weight
             weighted_probs.append(weighted_sum / total_w if total_w > 0.0 else 0.50)
             breakdowns.append(per_opp)
-        return weighted_probs, breakdowns
+        return weighted_probs, breakdowns, False
 
+    level_adjusted = bool(use_levels and level_calibrator is not None)
+    p_lvls = player_levels or {}
+    t_lvls = tower_levels or {}
     rows: list[dict[str, object]] = []
     for cand in candidates:
         cards_a = sorted(cand.card_ids)
+        levels_a = (
+            [p_lvls.get(cid, 11) for cid in cards_a] if level_adjusted else [16] * 8
+        )
+        tower_lvl_a = t_lvls.get(cand.tower_troop_id, 11) if level_adjusted else 16
         evo_a = sorted(cand.active_evolutions)
         hero_a = sorted(cand.active_heroes)
         for opp in opp_decks:
+            opp_pairs = sorted(
+                zip(
+                    opp.card_ids,
+                    opp.card_levels if len(opp.card_levels) == len(opp.card_ids) else [16] * 8,
+                    strict=False,
+                )
+            )
+            opp_cards_sorted = [cid for cid, _ in opp_pairs]
+            opp_levels_sorted = (
+                [lv for _, lv in opp_pairs] if level_adjusted else [16] * 8
+            )
+            opp_tower_lvl = (
+                opp.tower_level if (level_adjusted and opp.tower_level is not None) else 16
+            )
             rows.append(
                 {
                     "deck_a": cards_a,
-                    "deck_b": sorted(opp.card_ids),
+                    "deck_b": opp_cards_sorted,
                     "evo_a": evo_a,
                     "evo_b": sorted(opp.active_evolutions),
                     "hero_a": hero_a,
                     "hero_b": sorted(opp.active_heroes),
-                    "levels_a": [16] * 8,
-                    "levels_b": [16] * 8,
+                    "levels_a": levels_a,
+                    "levels_b": opp_levels_sorted,
                     "tower_a": cand.tower_troop_id,
                     "tower_b": opp.tower_troop_id,
-                    "tower_level_a": 16,
-                    "tower_level_b": 16,
+                    "tower_level_a": tower_lvl_a,
+                    "tower_level_b": opp_tower_lvl,
                 }
             )
 
     batch_df = pd.DataFrame(rows)
+    active_model = (
+        level_calibrator if level_adjusted and level_calibrator is not None else matchup_model
+    )
+    assert active_model is not None
     flat_probs = np.clip(
-        np.asarray(matchup_model.predict_proba(batch_df), dtype=np.float64),
+        np.asarray(active_model.predict_proba(batch_df), dtype=np.float64),
         0.0,
         1.0,
     )
@@ -458,7 +533,7 @@ def _score_counter_probabilities(
             total_w += opp.weight
         weighted_probs.append(weighted_sum / total_w if total_w > 0.0 else 0.50)
         breakdowns.append(per_opp)
-    return weighted_probs, breakdowns
+    return weighted_probs, breakdowns, level_adjusted
 
 
 def solve_counter_lineup(
@@ -470,6 +545,7 @@ def solve_counter_lineup(
     num_decks: int = 1,
     mode: ScoringMode | WeightPreset = ScoringMode.HIGH_LADDER,
     matchup_model: EqualLevelMatchupModel | None = None,
+    level_calibrator: LevelCalibratorModel | None = None,
     synergy_scorer: SynergyScorer | None = None,
     personalization_strength: float = 0.0,
     max_candidates: int = 300,
@@ -501,10 +577,24 @@ def solve_counter_lineup(
             status="INFEASIBLE",
         )
 
-    counter_probs, per_opp_list = _score_counter_probabilities(
+    p_levels = {
+        card.id: card.normalized_level
+        for card in player.cards
+        if card.normalized_level is not None
+    }
+    t_levels = {
+        troop.id: troop.normalized_level
+        for troop in player.support_cards
+        if troop.normalized_level is not None
+    }
+    counter_probs, per_opp_list, is_level_adjusted = _score_counter_probabilities(
         scored,
         dossier,
         matchup_model,
+        level_calibrator=level_calibrator,
+        player_levels=p_levels,
+        tower_levels=t_levels,
+        use_levels=(mode is not ScoringMode.LEVEL_CAPPED),
     )
 
     by_deck_id: dict[str, tuple[DeckScoreBreakdown, float, dict[str, float]]] = {}
@@ -578,6 +668,7 @@ def solve_counter_lineup(
         worst_case_win_prob=round(min(probs), 4),
         unique_cards=unique_cards,
         status=status,
+        is_level_adjusted=is_level_adjusted,
     )
 
 

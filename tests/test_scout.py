@@ -336,3 +336,48 @@ def test_solve_counter_lineup_duel_32_disjoint_and_heuristic_fallback() -> None:
     assert res_ml.status in {"OPTIMAL", "FEASIBLE"}
     assert len(res_ml.decks) == 4
     assert res_ml.unique_cards == 32
+
+
+def test_solve_counter_lineup_uses_level_calibrator_when_provided() -> None:
+    seed_decks = load_seed_meta_decks()
+    opp_d = seed_decks[0]
+    all_cards = {cid for d in seed_decks for cid in d.card_ids}
+    low_player = _make_max_profile(all_cards)
+    low_cards = [
+        c.model_copy(update={"level": 12}) for c in low_player.cards
+    ]
+    low_player = low_player.model_copy(update={"cards": low_cards})
+    opp_profile = _make_max_profile(set(opp_d.card_ids), tag="#LVLOPP", name="LvlOpp")
+    opp_logs = [
+        _make_battle_entry(
+            battle_time="20261225T120000.000Z",
+            battle_type="pathOfLegend",
+            deck_selection="collection",
+            opp_tag="#LVLOPP",
+            opp_cards=opp_d.card_ids,
+            foe_cards=seed_decks[1].card_ids,
+        )
+    ]
+    dossier = scout_opponent(opp_profile, opp_logs)
+    assert len(dossier.top_decks[0].card_levels) == 8
+    assert dossier.top_decks[0].tower_level == 16
+
+    class _LevelAwareCalibrator:
+        def predict_proba(self, df: pd.DataFrame) -> np.ndarray[object, np.dtype[np.float64]]:
+            probs = []
+            for la, lb in zip(df["levels_a"].tolist(), df["levels_b"].tolist(), strict=True):
+                diff = (sum(la) / len(la)) - (sum(lb) / len(lb))
+                probs.append(float(max(0.05, min(0.95, 0.50 + 0.08 * diff))))
+            return np.asarray(probs, dtype=np.float64)
+
+    res_lvl = solve_counter_lineup(
+        low_player,
+        None,
+        seed_decks,
+        dossier,
+        num_decks=1,
+        mode=ScoringMode.HIGH_LADDER,
+        level_calibrator=_LevelAwareCalibrator(),  # type: ignore[arg-type]
+    )
+    assert res_lvl.is_level_adjusted is True
+    assert res_lvl.decks[0].counter_win_prob < 0.30

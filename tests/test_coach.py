@@ -199,3 +199,51 @@ def test_coach_agent_mocked_gemini_and_openai_tool_calls(
 def test_streamlit_app_compiles() -> None:
     compiled = py_compile.compile(str(_APP_PATH), doraise=True)
     assert compiled is not None
+
+
+def test_parse_ampersand_bans_and_high_ladder_preservation() -> None:
+    amp = parse_constraints_from_message(
+        "Ban Mega Knight & Elixir Golem",
+        default_mode=ScoringMode.HIGH_LADDER,
+        default_format=GameFormat.CLAN_WAR,
+    )
+    assert 26000055 in amp.excluded_cards  # Mega Knight
+    assert 26000067 in amp.excluded_cards  # Elixir Golem
+
+    keep_hl = parse_constraints_from_message(
+        "Build my best Ladder deck",
+        default_mode=ScoringMode.HIGH_LADDER,
+        default_format=GameFormat.CLAN_WAR,
+    )
+    assert keep_hl.mode is ScoringMode.HIGH_LADDER
+    assert keep_hl.game_format is GameFormat.LADDER
+
+    explicit_hl = parse_constraints_from_message(
+        "high ladder deck with miner",
+        default_mode=ScoringMode.GENERAL,
+        default_format=GameFormat.CLAN_WAR,
+    )
+    assert explicit_hl.mode is ScoringMode.HIGH_LADDER
+    assert 26000032 in explicit_hl.must_include_cards
+
+
+def test_coach_tools_respects_ui_scoring_override_and_base_bans() -> None:
+    from cr_agent.scoring.evaluator import WAR_BALANCED_PRESET
+
+    player = PlayerProfile.model_validate(
+        json.loads((_FIXTURES_DIR / "player.json").read_text(encoding="utf-8"))
+    )
+    battlelog = [
+        BattleLogEntry.model_validate(entry)
+        for entry in json.loads((_FIXTURES_DIR / "battlelog.json").read_text(encoding="utf-8"))
+    ]
+    tools = CoachTools(
+        player,
+        profile_playstyle(player, battlelog),
+        load_seed_meta_decks(),
+        scoring_mode_override=WAR_BALANCED_PRESET,
+        base_excluded_cards=frozenset({26000021}),
+    )
+    res = tools.recommend_four_decks(game_format=GameFormat.CLAN_WAR, mode=ScoringMode.HIGH_LADDER)
+    assert res.solutions
+    assert 26000021 not in {cid for d in res.solutions[0].decks for cid in d.card_ids}

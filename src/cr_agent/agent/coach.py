@@ -25,7 +25,7 @@ from cr_agent.optimizer.solver import (
 )
 from cr_agent.profiler.loss_diagnosis import LossDiagnosisReport, diagnose_recent_losses
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
-from cr_agent.scoring.evaluator import MetaDeck, ScoringMode, SynergyScorer
+from cr_agent.scoring.evaluator import MetaDeck, ScoringMode, SynergyScorer, WeightPreset
 
 # Sort longest card name first so "Royal Giant" matches before "Giant".
 _CARDS_BY_NAME_DESC: Final[tuple[tuple[str, int], ...]] = tuple(
@@ -114,7 +114,7 @@ _TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
                 "num_decks": {"type": "integer"},
                 "mode": {
                     "type": "string",
-                    "enum": ["general", "balanced", "ladder_push", "level_capped"],
+                    "enum": ["high_ladder", "general", "balanced", "ladder_push", "level_capped"],
                 },
                 "must_include": {"type": "array", "items": {"type": "integer"}},
                 "excluded_cards": {"type": "array", "items": {"type": "integer"}},
@@ -193,7 +193,7 @@ def _extract_clause_cards(text: str, verbs: tuple[str, ...]) -> set[int]:
         rest = text[match.end() :]
         boundary = clause_break_re.search(rest)
         clause = rest[: boundary.start()] if boundary is not None else rest
-        for raw_item in re.split(r",|\band\b|\bor\b", clause):
+        for raw_item in re.split(r",|&|\band\b|\bor\b", clause):
             item = raw_item.strip()
             if not item:
                 continue
@@ -218,7 +218,11 @@ def parse_constraints_from_message(
     mode = default_mode
     if any(tok in lowered for tok in ("level capped", "level_capped", "tournament", "challenge")):
         mode = ScoringMode.LEVEL_CAPPED
-    elif any(tok in lowered for tok in ("ladder", "push")):
+    elif any(tok in lowered for tok in ("high ladder", "high_ladder", "pure meta")):
+        mode = ScoringMode.HIGH_LADDER
+    elif any(tok in lowered for tok in ("ladder push", "ladder_push", "push")) or (
+        "ladder" in lowered and default_mode is not ScoringMode.HIGH_LADDER
+    ):
         mode = ScoringMode.LADDER_PUSH
     elif any(tok in lowered for tok in ("balanced", "personal")):
         mode = ScoringMode.BALANCED
@@ -315,12 +319,30 @@ class CoachTools:
         *,
         battles: Sequence[BattleLogEntry] = (),
         synergy_scorer: SynergyScorer | None = None,
+        personalization_strength: float = 0.0,
+        min_card_level: int | None = None,
+        min_owned_card_level: int | None = None,
+        slot_min_card_levels: tuple[int | None, ...] | None = None,
+        scoring_mode_override: WeightPreset | None = None,
+        base_excluded_cards: frozenset[int] = frozenset(),
+        base_must_include_cards: frozenset[int] = frozenset(),
+        base_excluded_archetypes: frozenset[DeckArchetype] = frozenset(),
+        default_expand_variants: bool = False,
     ) -> None:
         self.profile = profile
         self.playstyle = playstyle
         self.meta_decks = list(meta_decks)
         self.battles = list(battles)
         self.synergy_scorer = synergy_scorer
+        self.personalization_strength = personalization_strength
+        self.min_card_level = min_card_level
+        self.min_owned_card_level = min_owned_card_level
+        self.slot_min_card_levels = slot_min_card_levels
+        self.scoring_mode_override = scoring_mode_override
+        self.base_excluded_cards = base_excluded_cards
+        self.base_must_include_cards = base_must_include_cards
+        self.base_excluded_archetypes = base_excluded_archetypes
+        self.default_expand_variants = default_expand_variants
 
     def fetch_and_profile_player(self, tag: str) -> tuple[PlayerProfile, PlayerPlaystyle]:
         """Fetch live player profile and battlelog via Clash Royale API and re-profile."""
@@ -355,15 +377,38 @@ class CoachTools:
         top_k: int = 1,
     ) -> OptimizationResult:
         """Run CP-SAT disjoint deck optimization for the requested format."""
+        use_variants = expand_variants or self.default_expand_variants
         candidates = (
             expand_corpus_with_safe_variants(
                 self.meta_decks,
                 self.profile,
                 target_level=self.playstyle.target_level,
+                min_card_level=self.min_card_level,
             )
-            if expand_variants
+            if use_variants
             else self.meta_decks
         )
+        effective_mode: ScoringMode | WeightPreset = (
+            self.scoring_mode_override
+            if (
+                self.scoring_mode_override is not None
+                and game_format is GameFormat.CLAN_WAR
+                and mode is not ScoringMode.LEVEL_CAPPED
+            )
+            else mode
+        )
+        resolved_slots = (
+            self.slot_min_card_levels
+            if (
+                self.slot_min_card_levels is not None
+                and game_format is GameFormat.SEASONAL_ARENA
+                and (num_decks is None or num_decks == len(self.slot_min_card_levels))
+            )
+            else None
+        )
+        all_excluded = self.base_excluded_cards | frozenset(int(c) for c in excluded_cards)
+        all_must = self.base_must_include_cards | frozenset(int(c) for c in must_include)
+        all_excl_arch = self.base_excluded_archetypes | frozenset(excluded_archetypes)
         return optimize_deck_sets(
             candidates,
             self.profile,
@@ -371,10 +416,14 @@ class CoachTools:
             config=OptimizerConfig(
                 game_format=game_format,
                 num_decks=num_decks,
-                mode=mode,
-                must_include_cards=frozenset(int(c) for c in must_include),
-                excluded_cards=frozenset(int(c) for c in excluded_cards),
-                excluded_archetypes=frozenset(excluded_archetypes),
+                mode=effective_mode,
+                personalization_strength=self.personalization_strength,
+                min_card_level=self.min_card_level,
+                min_owned_card_level=self.min_owned_card_level,
+                slot_min_card_levels=resolved_slots,
+                must_include_cards=all_must,
+                excluded_cards=all_excluded,
+                excluded_archetypes=all_excl_arch,
                 top_k=max(1, top_k),
             ),
             synergy_scorer=self.synergy_scorer,
@@ -389,15 +438,30 @@ class CoachTools:
         num_decks: int | None = None,
     ) -> UpgradeRoadmap:
         """Compute Top-N counterfactual card upgrade and Evo/Hero unlock ROI."""
+        effective_mode: ScoringMode | WeightPreset = (
+            self.scoring_mode_override
+            if (
+                self.scoring_mode_override is not None
+                and game_format is GameFormat.CLAN_WAR
+                and mode is not ScoringMode.LEVEL_CAPPED
+            )
+            else mode
+        )
         return compute_upgrade_roadmap(
             self.meta_decks,
             self.profile,
             self.playstyle,
-            mode=mode,
+            mode=effective_mode,
             game_format=game_format,
             num_decks=num_decks,
             synergy_scorer=self.synergy_scorer,
             top_n=top_n,
+            must_include_cards=self.base_must_include_cards,
+            excluded_cards=self.base_excluded_cards,
+            excluded_archetypes=frozenset(a.value for a in self.base_excluded_archetypes),
+            personalization_strength=self.personalization_strength,
+            min_card_level=self.min_card_level,
+            min_owned_card_level=self.min_owned_card_level,
         )
 
 
@@ -684,7 +748,11 @@ class DeckCoachAgent:
                 reply_text = ""
         if not reply_text:
             reply_text = _format_offline_reply(
-                parse_constraints_from_message(message, default_mode=default_mode),
+                parse_constraints_from_message(
+                    message,
+                    default_mode=default_mode,
+                    default_format=default_format,
+                ),
                 rec,
                 roadmap,
             )
@@ -767,7 +835,11 @@ class DeckCoachAgent:
                 reply_text = ""
         if not reply_text:
             reply_text = _format_offline_reply(
-                parse_constraints_from_message(message, default_mode=default_mode),
+                parse_constraints_from_message(
+                    message,
+                    default_mode=default_mode,
+                    default_format=default_format,
+                ),
                 rec,
                 roadmap,
             )

@@ -245,3 +245,81 @@ def test_level_calibrator_estimate_win_rate_vs_meta_monotonic() -> None:
     assert wr_13 is not None
     assert wr_boost is not None
     assert wr_16 > wr_boost > wr_13
+
+
+def test_estimate_win_rate_aligns_unsorted_cards_and_picks_by_volume() -> None:
+    from cr_agent.ml.level_calibrator import LevelCalibratorModel
+
+    eq_df = _rps_df(n_matches=120, seed=3)
+    bi = SkewSymmetricBilinearModel()
+    bi.fit(eq_df, val_fraction=0.2)
+
+    rng = random.Random(9)
+    un_rows: list[dict[str, Any]] = []
+    for i in range(160):
+        lvl_a = rng.choice([12, 14, 16])
+        lvl_b = rng.choice([12, 14, 16])
+        if lvl_a == lvl_b:
+            lvl_a = min(16, lvl_a + 1)
+        prob_a = float(1.0 / (1.0 + np.exp(-0.9 * (lvl_a - lvl_b))))
+        un_rows.append(
+            {
+                "match_id": f"un_align_{i}",
+                "battle_time_sec": 1_766_100_000 + i * 60,
+                "pool": "unequal_level",
+                "tag_a": "#A",
+                "tag_b": "#B",
+                "deck_a": list(_D0),
+                "deck_b": list(_D1),
+                "evo_a": [_D0[0]],
+                "evo_b": [_D1[0]],
+                "hero_a": [],
+                "hero_b": [],
+                "levels_a": [lvl_a] * 8,
+                "levels_b": [lvl_b] * 8,
+                "tower_a": 159000000,
+                "tower_b": 159000000,
+                "tower_level_a": lvl_a,
+                "tower_level_b": lvl_b,
+                "winner": 1 if rng.random() < prob_a else 0,
+                "archetype_a": "cycle",
+                "archetype_b": "cycle",
+            }
+        )
+    cal = LevelCalibratorModel(bi, backend="logistic")
+    cal.fit(pd.DataFrame(un_rows), val_fraction=0.2)
+
+    # Unsorted card_ids with varying levels must match sorted card_ids identically.
+    levels = {cid: 12 + (idx % 5) for idx, cid in enumerate(_D0)}
+    cand_sorted = MetaDeck(
+        deck_id="ds", name="S", card_ids=tuple(sorted(_D0)), tower_troop_id=159000000,
+        wins=10, matches=20,
+    )
+    cand_rev = cand_sorted.model_copy(
+        update={"deck_id": "dr", "card_ids": tuple(reversed(sorted(_D0)))}
+    )
+    low_vol_outlier = MetaDeck(
+        deck_id="outlier", name="Out", card_ids=tuple(_D2), tower_troop_id=159000000,
+        wins=19, matches=20,
+    )
+    high_vol_staple = MetaDeck(
+        deck_id="staple", name="Sta", card_ids=tuple(_D1), tower_troop_id=159000000,
+        wins=1000, matches=2000,
+    )
+    wr_sorted = cal.estimate_win_rate_vs_meta(
+        cand_sorted, [low_vol_outlier, high_vol_staple], levels, {159000000: 16},
+        target_level=16, max_opponents=1,
+    )
+    wr_rev = cal.estimate_win_rate_vs_meta(
+        cand_rev, [low_vol_outlier, high_vol_staple], levels, {159000000: 16},
+        target_level=16, max_opponents=1,
+    )
+    wr_only_staple = cal.estimate_win_rate_vs_meta(
+        cand_sorted, [high_vol_staple], levels, {159000000: 16},
+        target_level=16, max_opponents=1,
+    )
+    assert wr_sorted is not None
+    assert wr_rev is not None
+    assert wr_only_staple is not None
+    assert wr_sorted == pytest.approx(wr_rev, abs=1e-9)
+    assert wr_sorted == pytest.approx(wr_only_staple, abs=1e-9)

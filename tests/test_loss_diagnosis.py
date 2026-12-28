@@ -240,3 +240,50 @@ def test_diagnose_recent_losses_nemesis_elixir_and_coach_intent() -> None:
     assert resp.loss_diagnosis.total_losses == 3
     assert "Recent 1v1 Loss Diagnosis:" in resp.reply
     assert "Beatdown" in resp.reply
+
+
+def test_diagnose_recent_losses_winning_record_does_not_mislabel_50pct_nemesis() -> None:
+    seed_decks = load_seed_meta_decks()
+    my_deck = _find_archetype_deck(DeckArchetype.BAIT)
+    control_deck = _find_archetype_deck(DeckArchetype.CONTROL)
+    profile = _make_profile({cid for d in seed_decks for cid in d.card_ids})
+
+    battles = [
+        # 2 wins with MORE leaked elixir, 1 loss with LESS leaked elixir (67% WR vs Control)
+        _make_battle(
+            battle_time="20261225T120000.000Z",
+            battle_type="pathOfLegend",
+            deck_selection="collection",
+            my_cards=my_deck,
+            foe_cards=control_deck,
+            my_crowns=2,
+            foe_crowns=1,
+            my_elixir_leaked=3.0,
+        ),
+        _make_battle(
+            battle_time="20261225T115000.000Z",
+            battle_type="pathOfLegend",
+            deck_selection="collection",
+            my_cards=my_deck,
+            foe_cards=control_deck,
+            my_crowns=1,
+            foe_crowns=0,
+            my_elixir_leaked=2.4,
+        ),
+        _make_battle(
+            battle_time="20261225T114000.000Z",
+            battle_type="pathOfLegend",
+            deck_selection="collection",
+            my_cards=my_deck,
+            foe_cards=control_deck,
+            my_crowns=0,
+            foe_crowns=1,
+            my_elixir_leaked=0.8,
+        ),
+    ]
+    report = diagnose_recent_losses(profile, battles)
+    assert report.total_standard_games == 3
+    assert report.total_losses == 1
+    assert "no archetype is beating you below 50%" in report.summary_bullets[0]
+    assert "0.8 elixir leaked" not in " ".join(report.summary_bullets)
+    assert any("Focus matchup prep" in b for b in report.summary_bullets)
