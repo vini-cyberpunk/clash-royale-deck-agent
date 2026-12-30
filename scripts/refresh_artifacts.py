@@ -203,11 +203,7 @@ def merge_rolling_matches(
         return pd.DataFrame()
     combined = pd.concat(frames, ignore_index=True)
 
-    dedup_col = (
-        "match_key"
-        if "match_key" in combined.columns
-        else ("match_id" if "match_id" in combined.columns else None)
-    )
+    dedup_col = "match_id" if "match_id" in combined.columns else None
     if dedup_col is not None:
         combined = combined.drop_duplicates(subset=[dedup_col], keep="last")
 

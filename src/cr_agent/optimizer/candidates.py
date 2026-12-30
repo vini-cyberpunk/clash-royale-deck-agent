@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from cr_agent.domain.cards import DeckArchetype, get_card_metadata, get_safe_substitutes
+from cr_agent.domain.cards import CardRole, DeckArchetype, get_card_metadata, get_safe_substitutes
 from cr_agent.domain.interactions import analyze_deck_breakpoints
 from cr_agent.domain.synergy import analyze_deck_synergy, get_locked_card_ids
 from cr_agent.models.clash import PlayerProfile
@@ -156,9 +156,18 @@ def generate_safe_one_card_variants(
                 other_cards = deck_card_set - {old_id}
                 if not (other_cards & _ALL_RESET_IDS) and new_id not in _ALL_RESET_IDS:
                     continue
-            elif old_id == 28000008 and new_id not in _ALL_RESET_IDS:
+            elif old_id in (28000008, 26000084) and new_id not in _ALL_RESET_IDS:
                 other_cards = deck_card_set - {old_id}
                 if not (other_cards & _ALL_RESET_IDS):
+                    continue
+            elif old_id == 26000044:
+                # Hunter serves as both ranged air defense and tank killer; never drop sole role.
+                other_roles = [get_card_metadata(cid).roles for cid in deck_card_set - {old_id}]
+                new_roles = get_card_metadata(new_id).roles
+                if (
+                    not any(CardRole.TANK_KILLER in r for r in other_roles)
+                    and CardRole.TANK_KILLER not in new_roles
+                ):
                     continue
 
             # Preserve bridge-spam dual-lane punish pressure.

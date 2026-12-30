@@ -53,9 +53,10 @@ def _select_representatives_by_archetype(
 
     reps: dict[DeckArchetype, list[MetaDeck]] = {}
     for arch, decks in grouped.items():
+        # Prefer high-volume meta staples over tiny-sample win-rate flukes.
         ranked = sorted(
             decks,
-            key=lambda d: (empirical_bayes_win_rate(d.wins, d.matches), d.matches),
+            key=lambda d: (d.matches, empirical_bayes_win_rate(d.wins, d.matches), d.deck_id),
             reverse=True,
         )
         reps[arch] = ranked[: max(1, max_per_archetype)]

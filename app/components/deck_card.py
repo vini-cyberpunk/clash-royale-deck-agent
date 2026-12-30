@@ -9,7 +9,12 @@ import streamlit as st
 from components.data import resolve_image_url
 from cr_agent.domain.cards import TOWER_TROOP_NAMES, get_card_metadata
 from cr_agent.ml.matchups import MatchupReport
-from cr_agent.optimizer.scout import OpponentDossier, format_scouted_deck_label
+from cr_agent.optimizer.scout import (
+    CounterLineupResult,
+    OpponentDossier,
+    ScoutedDeck,
+    format_scouted_deck_label,
+)
 from cr_agent.optimizer.solver import order_deck_slots
 from cr_agent.scoring.evaluator import DeckScoreBreakdown, ScoringMode
 
@@ -74,12 +79,15 @@ def render_deck_card_html(
     target_level: int = 16,
     slot_label: str | None = None,
     boost_min_level: int | None = None,
+    display_fixed_level: int | None = None,
     est_meta_wr: float | None = None,
 ) -> str:
     safe_name = html.escape(deck.name)
     safe_arch = html.escape(deck.archetype.value.replace("_", " "))
     tower_name = TOWER_TROOP_NAMES.get(deck.tower_troop_id, f"Tower {deck.tower_troop_id}")
-    if deck.tower_troop_id in tower_levels:
+    if display_fixed_level is not None:
+        tower_name = f"{tower_name} Lv{display_fixed_level}"
+    elif deck.tower_troop_id in tower_levels:
         tower_name = f"{tower_name} Lv{tower_levels[deck.tower_troop_id]}"
     safe_tower = html.escape(tower_name)
     tower_url = resolve_image_url(icon_map.get(deck.tower_troop_id, {}).get("medium"), None)
@@ -144,7 +152,9 @@ def render_deck_card_html(
             media_html = f'<div class="cr-card-fallback">{initials}</div>'
 
         lv_cls = "cr-lv-badge"
-        if cid in player_levels:
+        if display_fixed_level is not None:
+            lv_text = f"Lv {display_fixed_level}"
+        elif cid in player_levels:
             real_lv = player_levels[cid]
             if boost_min_level is not None and real_lv < boost_min_level:
                 lv_text = f"Lv {boost_min_level}↑"
@@ -250,6 +260,7 @@ def render_single_deck_tile(
     matchup_report: MatchupReport | None = None,
     personalization_strength: float = 0.0,
     boost_min_level: int | None = None,
+    display_fixed_level: int | None = None,
     est_meta_wr: float | None = None,
 ) -> None:
     ordered_ids = order_deck_slots(
@@ -268,6 +279,7 @@ def render_single_deck_tile(
             target_level=target_level,
             slot_label=slot_label,
             boost_min_level=boost_min_level,
+            display_fixed_level=display_fixed_level,
             est_meta_wr=est_meta_wr,
         ),
         unsafe_allow_html=True,
@@ -276,7 +288,22 @@ def render_single_deck_tile(
     render_deck_details_expander(deck, matchup_report, mode, personalization_strength)
 
 
-def render_opponent_dossier_html(dossier: OpponentDossier) -> str:
+def _format_form_tags(deck: ScoutedDeck) -> str:
+    tags: list[str] = []
+    if deck.active_evolutions:
+        evo_names = ", ".join(get_card_metadata(c).name for c in deck.active_evolutions)
+        tags.append(f"Evo: {evo_names}")
+    if deck.active_heroes:
+        hero_names = ", ".join(get_card_metadata(c).name for c in deck.active_heroes)
+        tags.append(f"Hero: {hero_names}")
+    return " · ".join(tags)
+
+
+def render_opponent_dossier_html(
+    dossier: OpponentDossier,
+    *,
+    highlight_index: int | None = None,
+) -> str:
     safe_name = html.escape(dossier.name)
     safe_tag = html.escape(dossier.tag)
     tower_label = (
@@ -299,9 +326,14 @@ def render_opponent_dossier_html(dossier: OpponentDossier) -> str:
         cards_text = html.escape(", ".join(deck.card_names))
         wr = (deck.wins / deck.games_seen) * 100.0 if deck.games_seen else 0.0
         t_name = html.escape(TOWER_TROOP_NAMES.get(deck.tower_troop_id, "Tower Princess"))
+        form_info = _format_form_tags(deck)
+        form_html = f" · <em>{html.escape(form_info)}</em>" if form_info else ""
+        cls = "cr-dossier-deck targeted" if highlight_index == idx else "cr-dossier-deck"
+        target_pill = " · 🎯 TARGET" if highlight_index == idx else ""
         deck_rows.append(
-            '<div class="cr-dossier-deck">'
-            f"<strong>{label}</strong> · {deck.games_seen}g ({wr:.0f}% W) · {t_name}"
+            f'<div class="{cls}">'
+            f"<strong>{label}</strong>{target_pill} · "
+            f"{deck.games_seen}g ({wr:.0f}% W) · {t_name}{form_html}"
             f"<br /><span>{cards_text}</span>"
             "</div>"
         )
@@ -318,5 +350,148 @@ def render_opponent_dossier_html(dossier: OpponentDossier) -> str:
         "</div>"
         f"{sig_html}"
         f'{"".join(deck_rows)}'
+        "</div>"
+    )
+
+
+def render_target_deck_html(
+    deck: ScoutedDeck,
+    icon_map: dict[int, dict[str, str]],
+    *,
+    label: str = "Target Deck",
+    display_level: int | None = None,
+) -> str:
+    """Render a compact visual preview of an opponent's single target deck."""
+    ordered_ids = order_deck_slots(
+        deck.card_ids,
+        active_evolutions=deck.active_evolutions,
+        active_heroes=deck.active_heroes,
+        champion_ids=[cid for cid in deck.card_ids if get_card_metadata(cid).is_champion],
+    )
+    tower_name = TOWER_TROOP_NAMES.get(deck.tower_troop_id, f"Tower {deck.tower_troop_id}")
+    if display_level is not None:
+        tower_name = f"{tower_name} Lv{display_level}"
+    safe_arch = html.escape(deck.archetype.value.replace("_", " "))
+    safe_title = html.escape(format_scouted_deck_label(deck, 0).removeprefix("#1 "))
+    tiles: list[str] = []
+    for slot_idx, cid in enumerate(ordered_ids):
+        meta = get_card_metadata(cid)
+        safe_card = html.escape(meta.name)
+        urls = icon_map.get(cid, {})
+        is_evo = cid in deck.active_evolutions
+        is_hero = cid in deck.active_heroes
+        tile_cls = "cr-card-tile"
+        pill_html = ""
+        base_url = urls.get("medium") or None
+        img_url: str | None = base_url
+        if slot_idx == 0 and is_evo:
+            tile_cls += " evo"
+            pill_html = '<span class="cr-form-pill evo">EVO</span>'
+            img_url = urls.get("evo") or base_url
+        elif slot_idx == 1 and is_hero:
+            tile_cls += " hero"
+            pill_html = '<span class="cr-form-pill hero">HERO</span>'
+            img_url = urls.get("hero") or base_url
+        elif slot_idx == 1 and meta.is_champion:
+            tile_cls += " hero"
+            pill_html = '<span class="cr-form-pill hero">CHAMP</span>'
+        elif slot_idx == 2 and is_evo:
+            tile_cls += " evo"
+            pill_html = '<span class="cr-form-pill evo">WILD</span>'
+            img_url = urls.get("evo") or base_url
+        elif slot_idx == 2 and (is_hero or meta.is_champion):
+            tile_cls += " hero"
+            pill_html = '<span class="cr-form-pill hero">WILD</span>'
+            if is_hero:
+                img_url = urls.get("hero") or base_url
+        resolved_img = resolve_image_url(img_url, base_url)
+        if resolved_img:
+            media_html = (
+                f'<img class="cr-card-img" loading="lazy" '
+                f'src="{html.escape(resolved_img)}" alt="{safe_card}" />'
+            )
+        else:
+            media_html = f'<div class="cr-card-fallback">{html.escape(meta.name[:2].upper())}</div>'
+        lv_html = (
+            f'<div class="cr-lv-badge">Lv {display_level}</div>'
+            if display_level is not None
+            else ""
+        )
+        tiles.append(
+            f'<div class="{tile_cls}">{pill_html}{media_html}{lv_html}'
+            f'<div class="cr-card-caption">{safe_card}</div></div>'
+        )
+    return (
+        '<div class="cr-dossier-box">'
+        f'<div class="cr-slot-label">{html.escape(label)}</div>'
+        '<div class="cr-deck-head">'
+        f'<div class="cr-deck-name">{safe_title}<span class="cr-arch-pill">{safe_arch}</span></div>'
+        f'<div class="cr-kpi-chip">{html.escape(tower_name)}</div>'
+        "</div>"
+        f'<div class="cr-card-grid">{"".join(tiles)}</div>'
+        "</div>"
+    )
+
+
+def render_duel_assignment_html(counter_result: CounterLineupResult) -> str:
+    """Render optimal 1-to-1 Duel pairing plan plus a color-coded matchup matrix."""
+    if not counter_result.assignments:
+        return ""
+    opp_labels = [
+        format_scouted_deck_label(opp, idx)
+        for idx, opp in enumerate(counter_result.dossier.top_decks)
+    ]
+    rows_html: list[str] = []
+    for p in counter_result.assignments:
+        pill_cls = "good" if p.win_prob >= 0.54 else ("even" if p.win_prob >= 0.48 else "bad")
+        rows_html.append(
+            '<div class="cr-pairing-row">'
+            f"<span><strong>Duel Deck #{p.your_deck_index + 1}</strong> "
+            f"({html.escape(p.your_deck_name)})"
+            '<span class="cr-pairing-arrow">→</span>'
+            f"vs <strong>{html.escape(p.opponent_deck_label)}</strong></span>"
+            f'<span class="cr-counter-pill {pill_cls}" style="margin:0;">'
+            f"{p.win_prob:.0%} Est.</span>"
+            "</div>"
+        )
+
+    matrix_html = ""
+    if opp_labels and counter_result.decks:
+        header_cells = "".join(
+            f"<th>{html.escape(lbl)}</th>" for lbl in opp_labels
+        )
+        body_rows: list[str] = []
+        for idx, c_deck in enumerate(counter_result.decks):
+            cells: list[str] = []
+            for opp_j, opp_lbl in enumerate(opp_labels):
+                wp = c_deck.per_opponent_deck_probs.get(opp_lbl)
+                if wp is None:
+                    cells.append("<td>—</td>")
+                    continue
+                cls = "good" if wp >= 0.54 else ("even" if wp >= 0.48 else "bad")
+                if c_deck.assigned_opponent_index == opp_j:
+                    cls += " assigned"
+                    mark = " ★"
+                else:
+                    mark = ""
+                cells.append(f'<td class="cr-matrix-cell {cls}">{wp:.0%}{mark}</td>')
+            row_title = html.escape(f"#{idx + 1} {c_deck.breakdown.name}")
+            body_rows.append(
+                f'<tr><th class="row-head">{row_title}</th>{"".join(cells)}</tr>'
+            )
+        matrix_html = (
+            '<div class="cr-matrix-wrap">'
+            '<table class="cr-matrix-table">'
+            f"<thead><tr><th>Your Deck \\ Opp Deck</th>{header_cells}</tr></thead>"
+            f"<tbody>{''.join(body_rows)}</tbody>"
+            "</table></div>"
+        )
+
+    return (
+        '<div class="cr-pairing-box">'
+        '<div class="cr-pairing-title">'
+        "🎯 Recommended Duel Matchups (Who Plays Whom · ★ Best Pair)</div>"
+        f'{"".join(rows_html)}'
+        f"{matrix_html}"
         "</div>"
     )

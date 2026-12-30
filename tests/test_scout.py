@@ -11,11 +11,16 @@ import pytest
 from cr_agent.models import BattleLogEntry, PlayerProfile
 from cr_agent.optimizer import (
     OpponentDossier,
+    ScoutedDeck,
+    build_single_deck_dossier,
+    format_scouted_deck_label,
     load_seed_meta_decks,
     order_deck_slots,
+    parse_deck_copy_url,
     scout_opponent,
     solve_counter_lineup,
 )
+from cr_agent.optimizer.solver import build_deck_copy_url
 from cr_agent.scoring import ScoringMode
 
 
@@ -381,3 +386,216 @@ def test_solve_counter_lineup_uses_level_calibrator_when_provided() -> None:
     )
     assert res_lvl.is_level_adjusted is True
     assert res_lvl.decks[0].counter_win_prob < 0.30
+
+    # Friendly Lv11 cap MUST ignore level_calibrator AND card/tower levels completely.
+    res_friendly_low = solve_counter_lineup(
+        low_player,
+        None,
+        seed_decks,
+        dossier,
+        num_decks=1,
+        mode=ScoringMode.GENERAL,
+        level_calibrator=_LevelAwareCalibrator(),  # type: ignore[arg-type]
+        friendly_level_cap=True,
+    )
+    max_player = _make_max_profile(all_cards)
+    res_friendly_max = solve_counter_lineup(
+        max_player,
+        None,
+        seed_decks,
+        dossier,
+        num_decks=1,
+        mode=ScoringMode.GENERAL,
+        level_calibrator=_LevelAwareCalibrator(),  # type: ignore[arg-type]
+        friendly_level_cap=True,
+    )
+    assert res_friendly_low.friendly_level_cap is True
+    assert res_friendly_low.is_level_adjusted is False
+    assert res_friendly_low.decks[0].breakdown.deck_id == (
+        res_friendly_max.decks[0].breakdown.deck_id
+    )
+    assert res_friendly_low.decks[0].breakdown.total_score == pytest.approx(
+        res_friendly_max.decks[0].breakdown.total_score
+    )
+    assert res_friendly_low.decks[0].counter_win_prob == pytest.approx(
+        res_friendly_max.decks[0].counter_win_prob
+    )
+    assert res_friendly_low.decks[0].counter_win_prob >= 0.50
+
+
+def test_parse_deck_copy_url_and_build_single_deck_dossier() -> None:
+    seed_decks = load_seed_meta_decks()
+    d0 = seed_decks[0]
+    url = build_deck_copy_url(d0.card_ids, 159000001)
+    parsed_ids, parsed_tt = parse_deck_copy_url(url)
+    assert set(parsed_ids) == set(d0.card_ids)
+    assert len(parsed_ids) == 8
+    assert parsed_tt == 159000001
+
+    # Also accepts bare deck= query string and URL-encoded delimiters.
+    bare = "deck=" + "%3B".join(str(cid) for cid in d0.card_ids)
+    bare_ids, bare_tt = parse_deck_copy_url(bare)
+    assert set(bare_ids) == set(d0.card_ids)
+    assert bare_tt is None
+
+    for bad in ("", "https://example.com", "deck=26000021;26000021", "deck=99999999"):
+        with pytest.raises(ValueError, match=r".+"):
+            parse_deck_copy_url(bad)
+
+    dossier = build_single_deck_dossier(
+        parsed_ids,
+        tower_troop_id=159000001,
+        active_evolutions=(parsed_ids[0],),
+        name="Custom Target",
+    )
+    assert len(dossier.top_decks) == 1
+    assert dossier.top_decks[0].tower_troop_id == 159000001
+    assert dossier.top_decks[0].active_evolutions == (parsed_ids[0],)
+    assert dossier.top_decks[0].weight == pytest.approx(1.0)
+    assert len(dossier.top_decks[0].card_levels) == 8
+
+
+def test_format_scouted_deck_label_disambiguates_same_archetype() -> None:
+    from cr_agent.domain import DeckArchetype
+
+    s1 = ScoutedDeck(
+        card_ids=(26000000, 26000010, 26000014, 26000030, 26000038, 27000008, 28000000, 28000011),
+        card_names=("Knight", "Skeletons", "Musketeer", "Ice Spirit", "Ice Golem", "X-Bow",
+                    "Fireball", "The Log"),
+        tower_troop_id=159000000,
+        archetype=DeckArchetype.SIEGE,
+        games_seen=2,
+        wins=1,
+        weight=0.5,
+    )
+    s2 = ScoutedDeck(
+        card_ids=(26000000, 26000010, 26000032, 26000041, 26000049, 27000002, 28000003, 28000011),
+        card_names=("Knight", "Skeletons", "Miner", "Goblin Gang", "Bats", "Mortar",
+                    "Rocket", "The Log"),
+        tower_troop_id=159000000,
+        archetype=DeckArchetype.SIEGE,
+        games_seen=2,
+        wins=1,
+        weight=0.5,
+    )
+    lbl1 = format_scouted_deck_label(s1, 0)
+    lbl2 = format_scouted_deck_label(s2, 1)
+    assert "X-Bow" in lbl1
+    assert "Mortar" in lbl2
+
+
+def test_duel_assignment_pairs_specialist_counters_one_to_one() -> None:
+    # Build 4 pairwise-disjoint player decks and 4 opponent decks with diagonal counter matrix.
+    base_cards = list(range(26000000, 26000032))  # 32 unique real card IDs? pick from seed corpus
+    seed_decks = load_seed_meta_decks()
+    # Find 4 disjoint seed decks via greedy selection.
+    disjoint = []
+    used: set[int] = set()
+    for d in seed_decks:
+        if not (set(d.card_ids) & used):
+            disjoint.append(d.model_copy(update={"deck_id": f"p_{len(disjoint)}",
+                                                 "wins": 50, "matches": 100}))
+            used.update(d.card_ids)
+        if len(disjoint) == 4:
+            break
+    assert len(disjoint) == 4
+    _ = base_cards
+
+    # Opponent has 4 decks; player deck i hard-counters opp deck (3 - i) at 0.78, else 0.42.
+    opp_decks_raw = [seed_decks[idx] for idx in range(4)]
+    opp_scouted = tuple(
+        ScoutedDeck(
+            card_ids=tuple(sorted(od.card_ids)),
+            card_names=tuple(f"C{c}" for c in sorted(od.card_ids)),
+            tower_troop_id=od.tower_troop_id,
+            archetype=od.resolved_archetype,
+            games_seen=2,
+            wins=1,
+            weight=0.25,
+            card_levels=(16,) * 8,
+            tower_level=16,
+        )
+        for od in opp_decks_raw
+    )
+    dossier = OpponentDossier(
+        tag="#RPS4",
+        name="RPS",
+        trophies=12000,
+        top_decks=opp_scouted,
+    )
+
+    pair_probs: dict[tuple[tuple[int, ...], tuple[int, ...]], float] = {}
+    for p_idx, pd_item in enumerate(disjoint):
+        p_key = tuple(sorted(pd_item.card_ids))
+        for o_idx, od_item in enumerate(opp_scouted):
+            pair_probs[(p_key, od_item.card_ids)] = 0.78 if o_idx == (3 - p_idx) else 0.42
+
+    class _MatrixModel:
+        def predict_proba(self, df: pd.DataFrame) -> np.ndarray[object, np.dtype[np.float64]]:
+            return np.asarray(
+                [
+                    pair_probs.get((tuple(sorted(a)), tuple(sorted(b))), 0.50)
+                    for a, b in zip(df["deck_a"].tolist(), df["deck_b"].tolist(), strict=True)
+                ],
+                dtype=np.float64,
+            )
+
+    player = _make_max_profile(used)
+    res = solve_counter_lineup(
+        player,
+        None,
+        disjoint,
+        dossier,
+        num_decks=4,
+        matchup_model=_MatrixModel(),
+        friendly_level_cap=True,
+        max_per_archetype=4,
+    )
+    assert res.status in {"OPTIMAL", "FEASIBLE"}
+    assert res.unique_cards == 32
+    assert len(res.assignments) == 4
+    assert {a.opponent_deck_index for a in res.assignments} == {0, 1, 2, 3}
+    assert res.overall_counter_win_prob == pytest.approx(0.78)
+    assert res.worst_case_win_prob == pytest.approx(0.78)
+    for idx, c_deck in enumerate(res.decks):
+        assert c_deck.assigned_opponent_index == idx
+        assert c_deck.counter_win_prob == pytest.approx(0.78)
+
+    # Targeting a single opponent deck (#2) picks deck p_1 (which counters opp 2 at 0.78).
+    res_single_target = solve_counter_lineup(
+        player,
+        None,
+        disjoint,
+        dossier,
+        num_decks=1,
+        matchup_model=_MatrixModel(),
+        friendly_level_cap=True,
+        target_deck_index=2,
+        top_k=3,
+    )
+    assert res_single_target.target_deck_index == 2
+    assert len(res_single_target.decks) == 3
+    assert res_single_target.decks[0].breakdown.deck_id == "p_1"
+    assert res_single_target.decks[0].counter_win_prob == pytest.approx(0.78)
+
+    # Duel 4v3: 3 paired decks + 1 flex backup deck.
+    dossier_3 = OpponentDossier(
+        tag="#RPS3",
+        name="RPS3",
+        trophies=12000,
+        top_decks=opp_scouted[:3],
+    )
+    res_4v3 = solve_counter_lineup(
+        player,
+        None,
+        disjoint,
+        dossier_3,
+        num_decks=4,
+        matchup_model=_MatrixModel(),
+        friendly_level_cap=True,
+        max_per_archetype=4,
+    )
+    assert len(res_4v3.assignments) == 3
+    assert res_4v3.unique_cards == 32
+    assert res_4v3.decks[3].assigned_opponent_index is None
+    assert res_4v3.overall_counter_win_prob == pytest.approx(0.78)

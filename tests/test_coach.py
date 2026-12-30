@@ -249,3 +249,15 @@ def test_coach_tools_respects_ui_scoring_override_and_base_bans() -> None:
     res = tools.recommend_four_decks(game_format=GameFormat.CLAN_WAR, mode=ScoringMode.HIGH_LADDER)
     assert res.solutions
     assert 26000021 not in {cid for d in res.solutions[0].decks for cid in d.card_ids}
+
+
+def test_parse_log_bait_ban_does_not_ban_the_log_or_override_general_mode() -> None:
+    intent = parse_constraints_from_message(
+        "Build a deck for ladder without log bait",
+        default_mode=ScoringMode.GENERAL,
+        default_format=GameFormat.CLAN_WAR,
+    )
+    assert intent.game_format is GameFormat.LADDER
+    assert intent.mode is ScoringMode.GENERAL
+    assert DeckArchetype.BAIT in intent.excluded_archetypes
+    assert 28000011 not in intent.excluded_cards  # The Log must NOT be banned!

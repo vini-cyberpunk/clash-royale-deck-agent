@@ -25,9 +25,6 @@ ml = [
     "pyarrow>=18.0,<24.0",
     "scikit-learn>=1.5,<2.0",
 ]
-torch = [
-    "torch>=2.2,<3.0",
-]
 app = [
     "streamlit>=1.36,<2.0",
 ]
@@ -69,8 +66,6 @@ module = [
     "pandas.*",
     "scipy.*",
     "sklearn.*",
-    "torch",
-    "torch.*",
 ]
 ignore_missing_imports = true
 
@@ -78,9 +73,3 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-q"
-
-[[tool.mypy.overrides]]
-module = ["cr_agent.ml.synergy_net"]
-disallow_subclassing_any = false
-disallow_untyped_decorators = false
-warn_unused_ignores = false

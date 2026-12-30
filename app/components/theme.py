@@ -462,6 +462,75 @@ button[data-testid="stBaseButton-pillsActive"],
     border: 1px solid rgba(244, 63, 94, 0.48);
     color: #fda4af;
 }
+.cr-dossier-deck.targeted {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(120, 53, 15, 0.22);
+}
+.cr-pairing-box {
+    background: linear-gradient(155deg, rgba(19, 28, 49, 0.94), rgba(11, 17, 32, 0.96));
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    border-radius: 14px;
+    padding: 0.78rem 0.92rem;
+    margin: 0.4rem 0 0.85rem 0;
+}
+.cr-pairing-title {
+    font-size: 0.86rem;
+    font-weight: 800;
+    color: #f8fafc;
+    margin-bottom: 0.45rem;
+}
+.cr-pairing-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 9px;
+    padding: 0.38rem 0.62rem;
+    margin-bottom: 0.3rem;
+    font-size: 0.78rem;
+    color: #e2e8f0;
+}
+.cr-pairing-arrow {
+    color: #fbbf24;
+    font-weight: 800;
+    margin: 0 0.3rem;
+}
+.cr-matrix-wrap {
+    overflow-x: auto;
+    margin-top: 0.55rem;
+}
+.cr-matrix-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.74rem;
+}
+.cr-matrix-table th,
+.cr-matrix-table td {
+    padding: 0.34rem 0.45rem;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    text-align: center;
+    color: #e2e8f0;
+}
+.cr-matrix-table th {
+    background: rgba(15, 23, 42, 0.92);
+    color: #cbd5e1;
+    font-weight: 700;
+}
+.cr-matrix-table th.row-head {
+    text-align: left;
+    white-space: nowrap;
+}
+.cr-matrix-cell.good { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+.cr-matrix-cell.even { background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+.cr-matrix-cell.bad { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+.cr-matrix-cell.assigned {
+    outline: 2px solid #fbbf24;
+    outline-offset: -2px;
+    font-weight: 800;
+}
 @media (max-width: 640px) {
     .cr-hero-title { font-size: 1.2rem; }
     .cr-card-grid { gap: 5px; }

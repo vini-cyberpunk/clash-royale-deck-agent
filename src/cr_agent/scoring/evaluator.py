@@ -112,9 +112,9 @@ WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
     ScoringMode.LEVEL_CAPPED: WeightPreset(
         meta=0.45,
         level=0.00,
-        evo_tower=0.20,
-        affinity=0.20,
-        synergy=0.15,
+        evo_tower=0.25,
+        affinity=0.00,
+        synergy=0.30,
     ),
 }
 
@@ -660,7 +660,7 @@ def evaluate_deck(
         effective_tt = (
             max(tt_norm, min_card_level) if min_card_level is not None else tt_norm
         )
-        if mode is ScoringMode.LEVEL_CAPPED:
+        if weights.level == 0.0:
             tt_readiness = 1.0
         else:
             tt_delta = max(0.0, playstyle.target_level - float(effective_tt))
@@ -685,7 +685,7 @@ def evaluate_deck(
 
     weighted_deficit = weighted_deficit_sum / total_sensitivity if total_sensitivity > 0.0 else 0.0
     level_score = math.exp(-level_decay_lambda * weighted_deficit)
-    if mode is ScoringMode.LEVEL_CAPPED:
+    if weights.level == 0.0:
         breakpoint_report = BreakpointReport()
     else:
         breakpoint_report = analyze_deck_breakpoints(
@@ -708,7 +708,7 @@ def evaluate_deck(
 
     # Steep win-condition floor penalty so an unplayable -3+ WC isn't masked by maxed support.
     # Also penalize even a single severely under-leveled (-3+) non-WC card (e.g. Ghost Lv13).
-    if mode is not ScoringMode.LEVEL_CAPPED and weights.level > 0.0:
+    if weights.level > 0.0:
         worst_wincon_deficit = max(
             (
                 max(0.0, playstyle.target_level - float(player_card_levels[cid]))

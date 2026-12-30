@@ -28,7 +28,7 @@ from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, PlayerPro
 from cr_agent.optimizer.scout import OpponentDossier, scout_opponent
 from cr_agent.optimizer.solver import humanize_deck_name, load_seed_meta_decks
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
-from cr_agent.scoring.evaluator import MetaDeck, SynergyScorer
+from cr_agent.scoring.evaluator import MetaDeck, SynergyScorer, get_form_slot_limits
 
 FIXTURE_PLAYER = Path("tests/fixtures/player.json")
 FIXTURE_BATTLELOG = Path("tests/fixtures/battlelog.json")
@@ -229,6 +229,8 @@ def fetch_live_player_raw(
 
 def compute_player_fingerprint(profile: PlayerProfile) -> str:
     payload = [
+        profile.king_tower_level,
+        get_form_slot_limits(profile.trophies),
         *((c.id, c.level, c.evolution_level) for c in sorted(profile.cards, key=lambda x: x.id)),
         *(
             (s.id, s.level, s.evolution_level)
@@ -290,7 +292,7 @@ def load_meta_freshness_label(artifacts_dir: Path = ARTIFACTS_DIR) -> str | None
 def build_demo_opponent(
     meta_decks: list[MetaDeck],
 ) -> tuple[PlayerProfile, list[BattleLogEntry]]:
-    pool = meta_decks if len(meta_decks) >= 3 else load_seed_meta_decks()
+    pool = meta_decks if len(meta_decks) >= 4 else load_seed_meta_decks()
     chosen_decks: list[MetaDeck] = []
     seen_archs: set[DeckArchetype] = set()
     for deck in pool:
@@ -298,10 +300,14 @@ def build_demo_opponent(
         if arch not in seen_archs:
             chosen_decks.append(deck)
             seen_archs.add(arch)
-        if len(chosen_decks) == 3:
+        if len(chosen_decks) == 4:
             break
-    if len(chosen_decks) < 3:
-        chosen_decks = list(pool[:3])
+    if len(chosen_decks) < 4:
+        for deck in pool:
+            if deck not in chosen_decks:
+                chosen_decks.append(deck)
+            if len(chosen_decks) == 4:
+                break
 
     def _card_payload(cid: int, *, evo: bool = False, hero: bool = False) -> dict[str, Any]:
         meta = get_card_metadata(cid)
@@ -326,7 +332,16 @@ def build_demo_opponent(
 
     opp_tag = "#RIVAL99"
     opp_name = "Royal Rival"
-    schedule = [(0, 2, 1), (0, 1, 2), (1, 3, 0), (1, 2, 1), (2, 1, 0), (0, 2, 0)]
+    schedule = [
+        (0, 2, 1),
+        (0, 1, 2),
+        (1, 3, 0),
+        (1, 2, 1),
+        (2, 1, 0),
+        (2, 0, 1),
+        (3, 2, 0),
+        (3, 1, 2),
+    ]
     entries: list[BattleLogEntry] = []
     for idx, (deck_idx, opp_crowns, foe_crowns) in enumerate(schedule):
         d = chosen_decks[deck_idx % len(chosen_decks)]

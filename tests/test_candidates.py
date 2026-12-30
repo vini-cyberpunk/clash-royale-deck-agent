@@ -74,6 +74,8 @@ def _make_profile(card_levels: dict[int, int]) -> PlayerProfile:
         26000017: ("rare", 14, 2),  # Wizard
         26000007: ("epic", 11, 5),  # Witch
         26000045: ("epic", 11, 5),  # Executioner
+        26000044: ("epic", 11, 5),  # Hunter
+        26000016: ("epic", 11, 5),  # Prince
         26000051: ("legendary", 8, 8),  # Ram Rider
         28000003: ("rare", 14, 2),  # Rocket
         26000049: ("common", 16, 0),  # Bats
@@ -785,3 +787,84 @@ def test_sole_zap_reset_protected_and_breakpoint_clean_ranking() -> None:
     assert len(ranked) == 2
     assert ARROWS in ranked[0].card_ids
     assert 28000015 in ranked[1].card_ids
+
+
+def test_sole_electro_spirit_reset_and_hunter_tank_killer_protected() -> None:
+    hunter = 26000044
+    prince = 26000016
+
+    # Electro Spirit as sole reset tool must not swap to non-reset Ice Spirit.
+    es_deck = MetaDeck(
+        deck_id="es_only_reset",
+        name="ES Only Reset",
+        card_ids=(
+            HOG_RIDER,
+            MUSKETEER,
+            ARCHERS,
+            CANNON,
+            ELECTRO_SPIRIT,
+            SKELETONS,
+            FIREBALL,
+            THE_LOG,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    es_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            MUSKETEER: 16,
+            ARCHERS: 16,
+            CANNON: 16,
+            ELECTRO_SPIRIT: 13,
+            ICE_SPIRIT: 16,
+            FIRE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 16,
+            THE_LOG: 16,
+        }
+    )
+    assert (
+        generate_safe_one_card_variants(es_deck, es_profile, max_deficit=1.0, target_level=16.0)
+        == []
+    )
+
+    # Hunter as sole tank killer must not swap to Dart Goblin / Musketeer (non-TK),
+    # while tank killer Prince remains allowed when air defense stays >= 2.
+    hunter_deck = MetaDeck(
+        deck_id="hunter_only_tk",
+        name="Hunter Only TK",
+        card_ids=(
+            HOG_RIDER,
+            hunter,
+            ARCHERS,
+            MUSKETEER,
+            ICE_SPIRIT,
+            SKELETONS,
+            FIREBALL,
+            THE_LOG,
+        ),
+        tower_troop_id=DEFAULT_TOWER_TROOP_ID,
+        wins=260,
+        matches=500,
+    )
+    hunter_profile = _make_profile(
+        {
+            HOG_RIDER: 16,
+            hunter: 13,
+            ARCHERS: 16,
+            MUSKETEER: 16,
+            DART_GOBLIN: 16,
+            ICE_SPIRIT: 16,
+            SKELETONS: 16,
+            FIREBALL: 16,
+            THE_LOG: 16,
+            prince: 16,
+        }
+    )
+    variants = generate_safe_one_card_variants(
+        hunter_deck, hunter_profile, max_deficit=1.0, target_level=16.0
+    )
+    assert all(DART_GOBLIN not in v.card_ids for v in variants)
+    assert any(prince in v.card_ids for v in variants)

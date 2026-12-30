@@ -275,11 +275,23 @@ def test_coach_and_scout_views(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Royal Rival" in scout_md
     assert "#RIVAL99" in scout_md
     assert "Your Counter Lineup" in scout_md
+    assert "No Card Level Bias" in scout_md
+    assert "Lv 11" in scout_md
+    assert "cr-lv-badge low" not in scout_md
+    assert "#1 Best Counter" in scout_md
+
+    # Target one specific deck from the opponent's scouted dossier.
+    target_sel = next(s for s in at.selectbox if s.label == "Target Opponent Deck")
+    target_sel.set_value(0).run()
+    assert not at.exception
+    assert "🎯 TARGET" in "\n".join(el.value for el in at.markdown)
 
     fmt_radio = next(r for r in at.radio if r.label == "Counter Format")
     fmt_radio.set_value("duel").run()
     assert not at.exception
-    assert "32/32" in "\n".join(el.value for el in at.markdown)
+    duel_md = "\n".join(el.value for el in at.markdown)
+    assert "32/32" in duel_md
+    assert "Recommended Duel Matchups" in duel_md
     assert any("Unique Cards:" in el.value for el in at.markdown)
 
     opp_input = next(t for t in at.text_input if t.label == "Opponent #TAG")
@@ -287,3 +299,22 @@ def test_coach_and_scout_views(monkeypatch: pytest.MonkeyPatch) -> None:
         opp_input.set_value(bad_tag)
         _find_button(at, "Scout & Counter").click().run()
         assert not at.exception
+
+    # Switch to Single Deck target mode and load a Clash Royale deck copy link.
+    fmt_radio = next(r for r in at.radio if r.label == "Counter Format")
+    fmt_radio.set_value("snipe").run()
+    assert not at.exception
+    tgt_radio = next(r for r in at.radio if r.label == "Target")
+    tgt_radio.set_value("single_deck").run()
+    assert not at.exception
+    link_input = next(t for t in at.text_input if t.label == "Paste Opponent Deck Link")
+    link_input.set_value(
+        "https://link.clashroyale.com/en?clashroyale://copyDeck?"
+        "deck=26000021;26000014;27000000;26000038;26000030;26000010;28000000;28000011&tt=159000000"
+    )
+    _find_button(at, "Load Link").click().run()
+    assert not at.exception
+    single_md = "\n".join(el.value for el in at.markdown)
+    assert "Target Opponent Deck" in single_md
+    assert "#1 Best Counter" in single_md
+    assert "Counter Option #2" in single_md

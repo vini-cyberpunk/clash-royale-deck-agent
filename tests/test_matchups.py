@@ -202,3 +202,29 @@ def test_rerank_lineups_by_coverage_prefers_blind_spot_free_close_lineup() -> No
     )
     assert [s.set_score.total_score for s in reranked] == [71.68, 72.27, 69.00]
     assert [s.rank for s in reranked] == [1, 2, 3]
+
+
+def test_select_representatives_prefers_high_volume_meta_staples() -> None:
+    from cr_agent.ml.matchups import _select_representatives_by_archetype
+
+    seed = load_seed_meta_decks()[0]
+    fluke = seed.model_copy(
+        update={
+            "deck_id": "fluke",
+            "name": "Fluke 15g",
+            "archetype": DeckArchetype.HYBRID,
+            "wins": 15,
+            "matches": 15,
+        }
+    )
+    staple = seed.model_copy(
+        update={
+            "deck_id": "staple",
+            "name": "Staple 2000g",
+            "archetype": DeckArchetype.HYBRID,
+            "wins": 1060,
+            "matches": 2000,
+        }
+    )
+    reps = _select_representatives_by_archetype([fluke, staple], max_per_archetype=1)
+    assert reps[DeckArchetype.HYBRID][0].deck_id == "staple"

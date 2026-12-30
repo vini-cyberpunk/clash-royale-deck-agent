@@ -28,7 +28,7 @@ AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** d
 flowchart LR
     API["Clash Royale API<br/>(PoL Rankings + 1-Hop BFS)"] --> Filter["Strict Mode Filter<br/>(modes.py)"]
     Filter --> Corpus["Meta Corpus Builder<br/>(meta_decks.parquet)"]
-    Filter --> ML["Hybrid ML Scoring<br/>(LightGBM + ValidityGate<br/>/ PyTorch DeckSynergyNet)"]
+    Filter --> ML["Hybrid ML Scoring<br/>(Skew-Symmetric Bilinear<br/>+ ValidityGate)"]
     API --> Profiler["Playstyle Profiler<br/>(Zero-Propensity Mastery<br/>+ 6D Skill Transfer)"]
     Stats["Level-11 Stats JSON<br/>(MediaWiki PR Auto-Sync)"] --> BP["Breakpoint Simulator<br/>(Spells + 4 Tower Troops)"]
     Corpus --> Eval["5-Pillar Evaluator<br/>(HIGH_LADDER + 2026 Slots)"]
@@ -45,7 +45,7 @@ flowchart LR
 | Layer | Modules | Responsibility |
 | --- | --- | --- |
 | **Data & Domain** | `models/clash.py`, `api/client.py`, `domain/cards.py`, `domain/modes.py`, `domain/economy.py`, `domain/interactions.py`, `domain/synergy.py` | Strict Pydantic v2 schemas, rarity-offset level normalizer (`1–16`), Evo/Hero bitmask parsing (`1`/`2`/`3`), 124-card role & sensitivity registry, strict competitive mode allowlist, upgrade economy tables, exact `Lv11–16` Spell/Troop/Tower-Troop breakpoint simulator, and synergy module (protected core pairs, tower troop synergy, 70-hand starting-hand brick probability, 4-card cycle). |
-| **ML Scoring** | `ml/features.py`, `ml/synergy_lgbm.py`, `ml/level_calibrator.py`, `ml/validity_gate.py`, `ml/synergy_net.py` | Anti-symmetric LightGBM Model A + monotonic Model B level calibrator, scale-invariant `DeckValidityGate`, `HybridSynergyScorer`, and optional PyTorch Set-Attention `DeckSynergyNet` with Bradley-Terry skip & 2-stage training. |
+| **ML Scoring** | `ml/features.py`, `ml/bilinear.py`, `ml/synergy_lgbm.py`, `ml/level_calibrator.py`, `ml/validity_gate.py`, `ml/matchups.py` | Anti-symmetric `SkewSymmetricBilinearModel` (default) + optional LightGBM baseline, monotonic Model B level calibrator, scale-invariant `DeckValidityGate`, `HybridSynergyScorer`, and volume-weighted meta matchup analyzer. |
 | **Optimization & ROI** | `profiler/playstyle.py`, `scoring/evaluator.py`, `optimizer/candidates.py`, `optimizer/solver.py`, `optimizer/advisor.py` | Zero-Propensity Mastery + 6D Skill-Transfer profiling, hard feasibility gates, 2026 3-slot Evo/Hero/Wild rules, 5-pillar scoring (`general`, `balanced`, `ladder_push`, `high_ladder`, `level_capped`), safe 1-card substitutions, Multi-Format CP-SAT solver (`1`/`2`/`4` decks), and per-rarity counterfactual upgrade & Evo/Hero ROI advisor. |
 | **Agent, Feedback & UI** | `agent/coach.py`, `feedback/store.py`, `scripts/recommend_decks.py`, `app/streamlit_app.py` | Natural-language constraint parsing + optional Gemini/OpenAI-compatible tool calling (with offline deterministic fallback), CLI recommender, 5-second Google Sheet feedback loop, and live Streamlit dashboard with 1-click Clash Royale copy URLs. |
 
@@ -67,7 +67,6 @@ uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install -e ".[dev,ml]"       # Core + LightGBM baseline
 uv pip install -e ".[dev,ml,app]"   # Add Streamlit dashboard
-uv pip install -e ".[torch]"        # Optional PyTorch DeckSynergyNet
 
 cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_KEY / OPENAI_API_KEY)
 ```
@@ -87,11 +86,8 @@ cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_
 # Aggregate top competitive meta decks
 .venv/bin/python scripts/build_meta_corpus.py --input data/raw/matches.parquet --output data/meta_decks.parquet
 
-# Train LightGBM Model A + DeckValidityGate + Model B calibrator
+# Train Skew-Symmetric Bilinear Model A + DeckValidityGate + Model B calibrator
 .venv/bin/python scripts/train_baseline.py --matches data/raw/matches.parquet --meta-decks data/meta_decks.parquet
-
-# Optional (GPU/CPU): Train permutation-invariant PyTorch DeckSynergyNet
-.venv/bin/python scripts/train_synergy_net.py --matches data/raw/matches.parquet --meta-decks data/meta_decks.parquet
 ```
 
 ### 3. Recommend Decks (CLI & Streamlit UI)
@@ -143,8 +139,7 @@ scripts/
   collect_matches.py        Resumable async 1-hop BFS match crawler
   build_meta_corpus.py      8-card core de-fragmented meta-deck Parquet aggregator
   refresh_artifacts.py      Quality-gated 14-day rolling meta & ML refresh pipeline
-  train_baseline.py         LightGBM Model A + ValidityGate + Model B training CLI
-  train_synergy_net.py      2-stage PyTorch DeckSynergyNet training CLI
+  train_baseline.py         Bilinear/LightGBM Model A + ValidityGate + Model B training CLI
   recommend_decks.py        CLI Multi-Format recommender with copy URLs
   benchmark_players.py      Multi-player clan benchmark CLI vs. Greedy & Top-Meta
 src/cr_agent/
@@ -154,7 +149,7 @@ src/cr_agent/
   profiler/                 Zero-Propensity Mastery + 6D Skill-Transfer profiler
   scoring/                  Feasibility gates & 5-pillar evaluator
   optimizer/                Safe 1-card variants, Multi-Format CP-SAT & ROI advisor
-  ml/                       LightGBM, ValidityGate, calibrator, DeckSynergyNet
+  ml/                       Bilinear, LightGBM, ValidityGate, calibrator & matchups
   feedback/                 Feedback store & Google Sheet loop
   agent/                    Tool-calling AI strategist with offline fallback
 tests/                      Unit, invariance, sync, stress & CLI tests

@@ -238,6 +238,14 @@ def test_feasibility_structural_sanity_for_substituted_decks() -> None:
     assert any("average elixir" in r for r in cheap_res.reasons)
 
 
+def test_level_capped_has_zero_level_and_zero_default_affinity_bias() -> None:
+    from cr_agent.scoring import WEIGHT_PRESETS
+
+    preset = WEIGHT_PRESETS[ScoringMode.LEVEL_CAPPED]
+    assert preset.level == 0.0
+    assert preset.affinity == 0.0
+
+
 def test_level_sensitivity_monotonicity() -> None:
     """5-tier breakpoint weights: spells > Fireball-check troops > win-cons > bruisers > cycle."""
     deck = _base_hog_deck()

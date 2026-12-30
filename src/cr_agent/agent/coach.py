@@ -180,6 +180,15 @@ class CoachResponse(BaseModel):
     tool_calls: tuple[str, ...] = ()
 
 
+_MULTIWORD_ARCHETYPE_SYNONYMS: Final[tuple[str, ...]] = tuple(
+    sorted(
+        (syn for syn in _ARCHETYPE_SYNONYMS if " " in syn or "-" in syn),
+        key=len,
+        reverse=True,
+    )
+)
+
+
 def _extract_clause_cards(text: str, verbs: tuple[str, ...]) -> set[int]:
     """Extract one or more card IDs following ``verbs`` (e.g., 'ban giant and hog')."""
     matched_ids: set[int] = set()
@@ -194,6 +203,11 @@ def _extract_clause_cards(text: str, verbs: tuple[str, ...]) -> set[int]:
         clause = rest[: boundary.start()] if boundary is not None else rest
         for raw_item in re.split(r",|&|\band\b|\bor\b", clause):
             item = raw_item.strip()
+            if not item:
+                continue
+            # Strip multi-word archetype phrases (e.g. "log bait") so "log" isn't banned as The Log.
+            for syn in _MULTIWORD_ARCHETYPE_SYNONYMS:
+                item = re.sub(rf"\b{re.escape(syn)}\b", "", item).strip()
             if not item:
                 continue
             for card_name, card_id in _ALL_CARD_PATTERNS_DESC:
@@ -219,9 +233,7 @@ def parse_constraints_from_message(
         mode = ScoringMode.LEVEL_CAPPED
     elif any(tok in lowered for tok in ("high ladder", "high_ladder", "pure meta")):
         mode = ScoringMode.HIGH_LADDER
-    elif any(tok in lowered for tok in ("ladder push", "ladder_push", "push")) or (
-        "ladder" in lowered and default_mode is not ScoringMode.HIGH_LADDER
-    ):
+    elif any(tok in lowered for tok in ("ladder push", "ladder_push", "push")):
         mode = ScoringMode.LADDER_PUSH
     elif any(tok in lowered for tok in ("balanced", "personal")):
         mode = ScoringMode.BALANCED
