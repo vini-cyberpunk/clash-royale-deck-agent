@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quality-gated daily meta corpus & LightGBM artifact refresh pipeline.
+"""Quality-gated daily meta corpus & ML artifact refresh pipeline.
 
 Orchestrates:
   1. ``collect_matches`` -> deduplicated competitive matches Parquet.
@@ -41,7 +41,7 @@ from train_baseline import train_and_evaluate  # noqa: E402
 
 app = typer.Typer(
     add_completion=False,
-    help="Refresh live meta corpus and LightGBM artifacts behind strict quality gates.",
+    help="Refresh live meta corpus and ML artifacts behind strict quality gates.",
 )
 
 DEFAULT_MATCHES_PATH: Final[Path] = Path("data/raw/matches.parquet")
@@ -358,7 +358,7 @@ def main(
         typer.Option("--artifacts-dir", help="Target directory for promoted artifacts."),
     ] = DEFAULT_ARTIFACTS_DIR,
 ) -> None:
-    """Run quality-gated daily meta & LightGBM artifact refresh."""
+    """Run quality-gated daily meta & ML artifact refresh."""
     result = refresh_artifacts(
         seed_limit=seed_limit,
         ladder_seed_limit=ladder_seed_limit,

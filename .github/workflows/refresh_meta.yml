@@ -85,7 +85,7 @@ jobs:
           from pathlib import Path
           meta = json.loads(Path("artifacts/metadata.json").read_text(encoding="utf-8"))
           lines = [
-              "Automated daily meta corpus & LightGBM refresh (`scripts/refresh_artifacts.py`).",
+              "Automated daily meta corpus & bilinear model refresh (`scripts/refresh_artifacts.py`).",
               "",
               "| Metric | Value |",
               "| --- | --- |",

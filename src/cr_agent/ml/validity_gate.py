@@ -405,7 +405,7 @@ class HybridSynergyScorer:
         )
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray[Any, Any]:
-        """Delegate equal-level matchup probabilities to the underlying LightGBM model."""
+        """Delegate equal-level matchup probabilities to the underlying matchup model."""
         return self.matchup_model.predict_proba(df)
 
     def score_single_deck(self, deck: MetaDeck) -> float:

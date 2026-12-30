@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train pure-CPU LightGBM Model A + Model B baselines and print Error Analysis Report."""
+"""Train pure-CPU Model A (bilinear default or LightGBM) + Model B baselines and report metrics."""
 
 from __future__ import annotations
 
