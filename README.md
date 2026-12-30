@@ -20,7 +20,8 @@ AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** d
 - **Zero-Propensity Mastery + 6D Skill-Transfer Personalization**: Profiles player mastery and playstyle without propensity bias and transfers learned skill across 6D deck features.
 - **Overall Versatility & Deck-Unlock Upgrade Advisor**: Mode-independent upgrade and Evo/Hero recommendations scored across the entire real meta corpus (`All`, `Ready Now`, `Unlock Decks`, and per-rarity views) to maximize archetype breadth and unlock stronger playable decks rather than tunnel-visioning on one active lineup.
 - **5-Second Google Sheet Feedback Loop**: Lightweight in-app feedback capture feeding directly into a Google Sheet for continuous evaluation and tuning.
-- **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**302 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
+- **Opponent Scout & Counter Builder**: Counter a player `#TAG` pool or a **single deck** (copy-deck link, 8-card picker, or meta preset), target one scouted deck or all decks with **Top 1–5** counters, run **4v4 Duel CP-SAT 1-to-1 pairing** with a color-coded matchup matrix, and toggle **Friendly (Lv 11 Cap)** for zero card/tower/elixir bias.
+- **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**310 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
 
 ## Architecture
 
@@ -51,12 +52,12 @@ flowchart LR
 
 ## Verified Benchmarks
 
-- **Dataset**: 49,402 live deduplicated competitive 1v1 matches (`42,057` equal-level, `7,345` unequal-level) via Path of Legends global seeding & 1-hop BFS.
-- **Model A (Skew-Symmetric Bilinear equal-level matchup)**: `ECE = 0.0096`, `AUROC = 0.6235`, `log_loss = 0.6684`.
+- **Dataset**: 91,094 live deduplicated competitive 1v1 matches (`72,662` equal-level, `18,432` unequal-level) via Path of Legends global seeding & 1-hop BFS.
+- **Model A (Skew-Symmetric Bilinear equal-level matchup)**: `ECE = 0.0093`, `AUROC = 0.6332`.
 - **Anti-Bullshit `DeckValidityGate`**: `AUROC = 1.0000` (real mean `0.476` combined hybrid score vs. broken `0.003`).
 - **20-Player Real Clan Benchmark (`scripts/benchmark_players.py`)**: `553` de-fragmented 8-card cores, **`100%`** Ladder / Seasonal / War feasibility, `p50 = 1208 ms` solve latency, `WCDef = 1.60`, and **War 4-Deck CP-SAT** `Mean Q_set = 72.65` / `MinDeck = 65.06` vs. Greedy `70.19 / 59.89` vs. Top-Meta `65.39 / 56.97`.
 - **CP-SAT Solver**: `OPTIMAL` on 1,931 expanded candidates (stratified pruning to top 300, 8 workers), guaranteeing exact disjoint rosters across `Ladder 1` / `Seasonal 2` / `War 4`.
-- **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **302 passing tests** (enforced in CI before CD promotes `main` → `production`).
+- **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **310 passing tests** (enforced in CI before CD promotes `main` → `production`).
 
 ## Quickstart
 
@@ -65,7 +66,7 @@ flowchart LR
 ```bash
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-uv pip install -e ".[dev,ml]"       # Core + LightGBM baseline
+uv pip install -e ".[dev,ml]"       # Core + bilinear/LightGBM ML stack
 uv pip install -e ".[dev,ml,app]"   # Add Streamlit dashboard
 
 cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_KEY / OPENAI_API_KEY)
@@ -116,8 +117,8 @@ cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_
 
 - **CI** (`.github/workflows/ci.yml`): Runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` on pushes and PRs to `main`.
 - **CD** (`.github/workflows/cd.yml`): Fast-forwards `main` → `production` automatically after `CI` succeeds.
-- **Meta Refresh** (`.github/workflows/refresh_meta.yml`): Runs daily (`cron: "0 4 * * *"`) + manual `workflow_dispatch`; runs a 14-day rolling match crawl, builds the 8-card core de-fragmented corpus, retrains LightGBM artifacts behind quality gates, verifies ML/optimizer tests, and opens a review PR scoped to `artifacts/`.
-- **Stat Auto-Sync** (`.github/workflows/sync_stats.yml`): Runs daily (`cron: "0 5 * * *"`) + manual `workflow_dispatch`; syncs exact `Lv11–16` stats from Fandom MediaWiki with `±40%` guardrails & verifier, verifies `pytest tests/test_interactions.py`, and opens a PR scoped strictly to `data/card_stats_lv11.json` via `peter-evans/create-pull-request@v6`.
+- **Meta Refresh** (`.github/workflows/refresh_meta.yml`): Runs daily (`cron: "0 4 * * *"`) + manual `workflow_dispatch`; runs a 30-day rolling match crawl, builds the 8-card core de-fragmented corpus, retrains bilinear artifacts behind quality gates, verifies ML/optimizer tests, and auto-merges + promotes `production`.
+- **Stat Auto-Sync** (`.github/workflows/sync_stats.yml`): Runs daily (`cron: "0 5 * * *"`) + manual `workflow_dispatch`; syncs exact `Lv11–16` stats from Fandom MediaWiki with `±40%` guardrails & verifier, verifies `pytest tests/test_interactions.py tests/test_evaluator.py`, and auto-merges + promotes `production`.
 - **Keep-Alive** (`.github/workflows/keep_alive.yml`): Runs every 6 hours (`cron: "0 */6 * * *"`) + manual `workflow_dispatch` to wake the hosted Streamlit app if sleeping.
 
 ## Repository Structure
@@ -127,8 +128,8 @@ cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_
   ci.yml                    Lint, strict mypy (via pyproject.toml), and pytest on main
   cd.yml                    Promote green main -> production
   keep_alive.yml            6-hour Playwright wake-up ping for Streamlit app
-  refresh_meta.yml          Daily 14-day rolling crawl, corpus & LightGBM refresh PR
-  sync_stats.yml            Daily MediaWiki exact Lv11-16 stat sync PR workflow
+  refresh_meta.yml          Daily 30-day rolling crawl, corpus & bilinear refresh (auto-merge)
+  sync_stats.yml            Daily MediaWiki exact Lv11-16 stat sync (auto-merge)
 app/streamlit_app.py        Live dashboard, ROI guide, feedback loop & AI chat
 data/
   card_stats_lv11.json      Exact Lv11-16 stats (spells, troops, 4 tower troops)
@@ -138,7 +139,7 @@ scripts/
   fetch_fixtures.py         Sanitized API fixture capture CLI
   collect_matches.py        Resumable async 1-hop BFS match crawler
   build_meta_corpus.py      8-card core de-fragmented meta-deck Parquet aggregator
-  refresh_artifacts.py      Quality-gated 14-day rolling meta & ML refresh pipeline
+  refresh_artifacts.py      Quality-gated 30-day rolling meta & ML refresh pipeline
   train_baseline.py         Bilinear/LightGBM Model A + ValidityGate + Model B training CLI
   recommend_decks.py        CLI Multi-Format recommender with copy URLs
   benchmark_players.py      Multi-player clan benchmark CLI vs. Greedy & Top-Meta
