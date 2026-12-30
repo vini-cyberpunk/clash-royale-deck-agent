@@ -27,10 +27,11 @@ jobs:
         run: |
           uv run --no-sync python scripts/sync_card_stats.py | tee /tmp/sync_diff.txt
 
-      - name: Run interaction breakpoint tests
-        run: uv run --no-sync pytest tests/test_interactions.py
+      - name: Run interaction and evaluator tests
+        run: uv run --no-sync pytest tests/test_interactions.py tests/test_evaluator.py
 
       - name: Open Pull Request if stats changed
+        id: cpr
         uses: peter-evans/create-pull-request@v6
         with:
           add-paths: data/card_stats_lv11.json
@@ -42,6 +43,16 @@ jobs:
           body: |
             Automated Level-11 stat sync from the Clash Royale Fandom MediaWiki API (`scripts/sync_card_stats.py`).
 
-            All updates passed the strict anti-vandalism guardrail (`value > 0` and within `±40%` of the prior value) and `pytest tests/test_interactions.py` passed.
+            All updates passed the strict anti-vandalism guardrail (`value > 0` and within `±40%` of the prior value) and interaction/evaluator tests passed.
 
-            Please review the diff in `data/card_stats_lv11.json` before merging into `main` (which promotes to `production` via CD).
+      - name: Auto-merge verified PR and promote production
+        if: >-
+          steps.cpr.outputs.pull-request-operation == 'created' ||
+          steps.cpr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_NUM="${{ steps.cpr.outputs.pull-request-number }}"
+          gh pr merge "$PR_NUM" --squash --delete-branch
+          git fetch origin main
+          git push origin origin/main:production

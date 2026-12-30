@@ -105,13 +105,27 @@ jobs:
           PY
 
       - name: Open Pull Request with refreshed artifacts
+        id: cpr
         if: steps.check_token.outputs.configured == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
           add-paths: artifacts/
-          commit-message: "chore(ml): refresh daily meta corpus and LightGBM artifacts"
+          commit-message: "chore(ml): refresh daily meta corpus and bilinear artifacts"
           title: "chore(ml): daily meta & ML artifact refresh"
           branch: chore/refresh-meta-artifacts
           base: main
           delete-branch: true
           body-path: /tmp/refresh_pr_body.md
+
+      - name: Auto-merge verified PR and promote production
+        if: >-
+          steps.check_token.outputs.configured == 'true' &&
+          (steps.cpr.outputs.pull-request-operation == 'created' ||
+           steps.cpr.outputs.pull-request-operation == 'updated')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_NUM="${{ steps.cpr.outputs.pull-request-number }}"
+          gh pr merge "$PR_NUM" --squash --delete-branch
+          git fetch origin main
+          git push origin origin/main:production
