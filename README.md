@@ -15,13 +15,13 @@ AI-powered Clash Royale **Multi-Format (`Ladder 1` / `Seasonal 2` / `War 4`)** d
 - **`HIGH_LADDER` Preset**: Dedicated high-ladder scoring preset alongside `general`, `balanced`, `ladder_push`, and `level_capped`.
 - **Data-Driven Exact `Lv11–16` Breakpoint Simulator**:
   - Backed by `data/card_stats_lv11.json` (zero hardcoded victim/miss lists) with exact `Lv11–16` tables (`resolve_stat()`), fallback 10% per-level scaling, wave-by-wave shield absorption (`Guards`), ground-only spell filtering, **troop-vs-troop swarm/splash 1-shot flips**, and **all 4 Tower Troops** (`Tower Princess`, `Cannoneer`, `Dagger Duchess`, `Royal Chef`) using physics-based `hit_speed <= 0.5` burst-tower rules.
-  - **Daily MediaWiki Auto-Sync**: `.github/workflows/sync_stats.yml` runs daily (`cron: "0 5 * * *"`), parses Fandom's rendered HTML `unit-statistics-table` for exact `Lv11–16` values (`scripts/sync_card_stats.py`), enforces `value > 0`, `±40%` anti-vandalism guardrails, and monotonicity / `±3%` drift verification (`--verify-only`), runs `pytest tests/test_interactions.py`, and opens a review PR scoped strictly to `data/card_stats_lv11.json` against `main`.
+  - **Daily MediaWiki Auto-Sync**: `.github/workflows/sync_stats.yml` runs daily (`cron: "0 5 * * *"`), parses Fandom's rendered HTML `unit-statistics-table` for exact `Lv11–16` values (`scripts/sync_card_stats.py`), enforces `value > 0`, `±40%` anti-vandalism guardrails, and monotonicity checks, runs full CI gates (`ruff check`, `mypy src`, `pytest`), opens a PR scoped strictly to `data/card_stats_lv11.json`, and auto-merges + promotes `production` once checks pass.
 - **Batched ML Synergy & Validity Scoring**: Vectorized `score_batch()` across `SynergyLightGBMModel`, `DeckValidityGate`, and `HybridSynergyScorer` for fast corpus evaluation.
 - **Zero-Propensity Mastery + 6D Skill-Transfer Personalization**: Profiles player mastery and playstyle without propensity bias and transfers learned skill across 6D deck features.
 - **Overall Versatility & Deck-Unlock Upgrade Advisor**: Mode-independent upgrade and Evo/Hero recommendations scored across the entire real meta corpus (`All`, `Ready Now`, `Unlock Decks`, and per-rarity views) to maximize archetype breadth and unlock stronger playable decks rather than tunnel-visioning on one active lineup.
 - **5-Second Google Sheet Feedback Loop**: Lightweight in-app feedback capture feeding directly into a Google Sheet for continuous evaluation and tuning.
 - **Opponent Scout & Counter Builder**: Counter a player `#TAG` pool or a **single deck** (copy-deck link, 8-card picker, or meta preset), target one scouted deck or all decks with **Top 1–5** counters, run **4v4 Duel CP-SAT 1-to-1 pairing** with a color-coded matchup matrix, and toggle **Friendly (Lv 11 Cap)** for zero card/tower/elixir bias.
-- **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**310 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
+- **CI/CD Pipeline (`main -> CI -> production`)**: Every push/PR to `main` runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` (**298 passing tests**); green `CI` runs automatically fast-forward `production` via `.github/workflows/cd.yml`.
 
 ## Architecture
 
@@ -55,9 +55,9 @@ flowchart LR
 - **Dataset**: 91,094 live deduplicated competitive 1v1 matches (`72,662` equal-level, `18,432` unequal-level) via Path of Legends global seeding & 1-hop BFS.
 - **Model A (Skew-Symmetric Bilinear equal-level matchup)**: `ECE = 0.0093`, `AUROC = 0.6332`.
 - **Anti-Bullshit `DeckValidityGate`**: `AUROC = 1.0000` (real mean `0.476` combined hybrid score vs. broken `0.003`).
-- **20-Player Real Clan Benchmark (`scripts/benchmark_players.py`)**: `553` de-fragmented 8-card cores, **`100%`** Ladder / Seasonal / War feasibility, `p50 = 1208 ms` solve latency, `WCDef = 1.60`, and **War 4-Deck CP-SAT** `Mean Q_set = 72.65` / `MinDeck = 65.06` vs. Greedy `70.19 / 59.89` vs. Top-Meta `65.39 / 56.97`.
-- **CP-SAT Solver**: `OPTIMAL` on 1,931 expanded candidates (stratified pruning to top 300, 8 workers), guaranteeing exact disjoint rosters across `Ladder 1` / `Seasonal 2` / `War 4`.
-- **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **310 passing tests** (enforced in CI before CD promotes `main` → `production`).
+- **20-Player Real Clan Benchmark (`scripts/benchmark_players.py`, 91K bilinear `artifacts/`)**: **`100%`** Ladder / Seasonal / War feasibility, `WCDef = 1.52`, `CritBP = 3.70`, and **War 4-Deck CP-SAT** `Mean Q_set = 72.39` / `MinDeck = 64.65` vs. Greedy `69.64 / 60.18` vs. Top-Meta `64.55 / 55.55` (run under shared CPU load; idle `p50 ≈ 1.2s`).
+- **CP-SAT Solver**: `OPTIMAL` on expanded candidates (stratified pruning to top 300, up to 4 workers), guaranteeing exact disjoint rosters across `Ladder 1` / `Seasonal 2` / `War 4`.
+- **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **298 passing tests** (enforced in CI before CD promotes `main` → `production`).
 
 ## Quickstart
 
@@ -117,8 +117,8 @@ cp .env.example .env                # Set CR_API_TOKEN (and optional GEMINI_API_
 
 - **CI** (`.github/workflows/ci.yml`): Runs `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and `pytest` on pushes and PRs to `main`.
 - **CD** (`.github/workflows/cd.yml`): Fast-forwards `main` → `production` automatically after `CI` succeeds.
-- **Meta Refresh** (`.github/workflows/refresh_meta.yml`): Runs daily (`cron: "0 4 * * *"`) + manual `workflow_dispatch`; runs a 30-day rolling match crawl, builds the 8-card core de-fragmented corpus, retrains bilinear artifacts behind quality gates, verifies ML/optimizer tests, and auto-merges + promotes `production`.
-- **Stat Auto-Sync** (`.github/workflows/sync_stats.yml`): Runs daily (`cron: "0 5 * * *"`) + manual `workflow_dispatch`; syncs exact `Lv11–16` stats from Fandom MediaWiki with `±40%` guardrails & verifier, verifies `pytest tests/test_interactions.py tests/test_evaluator.py`, and auto-merges + promotes `production`.
+- **Meta Refresh** (`.github/workflows/refresh_meta.yml`): Runs daily (`cron: "0 4 * * *"`) + manual `workflow_dispatch`; runs a 30-day rolling match crawl, builds the 8-card core de-fragmented corpus, retrains bilinear artifacts behind quality gates, runs full CI (`ruff`, `mypy src`, `pytest`), and auto-merges + promotes `production`.
+- **Stat Auto-Sync** (`.github/workflows/sync_stats.yml`): Runs daily (`cron: "0 5 * * *"`) + manual `workflow_dispatch`; syncs exact `Lv11–16` stats from Fandom MediaWiki with `±40%` guardrails, runs full CI (`ruff`, `mypy src`, `pytest`), and auto-merges + promotes `production`.
 - **Keep-Alive** (`.github/workflows/keep_alive.yml`): Runs every 6 hours (`cron: "0 */6 * * *"`) + manual `workflow_dispatch` to wake the hosted Streamlit app if sleeping.
 
 ## Repository Structure

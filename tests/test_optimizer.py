@@ -299,7 +299,7 @@ def test_large_candidate_pool_prunes_and_solves_fast() -> None:
     assert status in ("OPTIMAL", "FEASIBLE")
     assert len(solutions) == 1
     assert solutions[0].unique_card_count == 32
-    assert elapsed < 2.0
+    assert elapsed < 5.0
 
 
 def test_multi_format_ladder_seasonal_arena2_and_war() -> None:

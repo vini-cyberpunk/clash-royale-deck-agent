@@ -72,9 +72,12 @@ jobs:
             data/raw/matches.state.json
           key: cr-matches-v2-${{ github.run_id }}
 
-      - name: Verify ML & optimizer tests
+      - name: Run full CI gates (ruff, mypy, pytest)
         if: steps.check_token.outputs.configured == 'true'
-        run: uv run --no-sync pytest tests/test_ml_baseline.py tests/test_validity_gate.py tests/test_optimizer.py
+        run: |
+          uv run --no-sync ruff check
+          uv run --no-sync mypy src
+          uv run --no-sync pytest
 
       - name: Build PR body from artifacts/metadata.json
         if: steps.check_token.outputs.configured == 'true'
@@ -97,7 +100,7 @@ jobs:
               f"| ECE | `{meta['ece']}` |",
               f"| Anti-Bullshit AUROC | `{meta['anti_bullshit_auroc']}` |",
               "",
-              "All quality gates and verification tests passed. Please review before merging into `main` (CD promotes green `main` to `production`).",
+              "All quality gates (ruff, mypy, full pytest) passed. Auto-merged into `main` and promoted to `production`.",
           ]
           body = "\n".join(lines) + "\n"
           with open("/tmp/refresh_pr_body.md", "w", encoding="utf-8") as fh:

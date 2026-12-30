@@ -27,8 +27,11 @@ jobs:
         run: |
           uv run --no-sync python scripts/sync_card_stats.py | tee /tmp/sync_diff.txt
 
-      - name: Run interaction and evaluator tests
-        run: uv run --no-sync pytest tests/test_interactions.py tests/test_evaluator.py
+      - name: Run full CI gates (ruff, mypy, pytest)
+        run: |
+          uv run --no-sync ruff check
+          uv run --no-sync mypy src
+          uv run --no-sync pytest
 
       - name: Open Pull Request if stats changed
         id: cpr

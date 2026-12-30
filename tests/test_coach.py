@@ -143,11 +143,14 @@ def test_coach_agent_mocked_gemini_and_openai_tool_calls(
         respx.mock(assert_all_called=True) as mock_router,
         httpx.Client() as http_client,
     ):
-        mock_router.post(
+        route = mock_router.post(
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-2.5-flash:generateContent?key=fake-gemini-key"
+            "gemini-2.5-flash:generateContent"
         ).mock(return_value=httpx.Response(200, json=gemini_payload))
         resp = DeckCoachAgent(tools, http_client=http_client).chat("Build 4 decks")
+
+    assert route.calls.last.request.headers.get("x-goog-api-key") == "fake-gemini-key"
+    assert "key=" not in str(route.calls.last.request.url)
 
     assert resp.provider_used == "gemini"
     assert resp.tool_calls == ("recommend_four_decks",)

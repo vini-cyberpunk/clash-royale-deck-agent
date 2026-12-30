@@ -589,11 +589,16 @@ class DeckCoachAgent:
         args: dict[str, Any],
         fallback_mode: ScoringMode,
         fallback_format: GameFormat = GameFormat.CLAN_WAR,
-    ) -> tuple[OptimizationResult | None, UpgradeRoadmap | None, dict[str, Any]]:
+    ) -> tuple[
+        OptimizationResult | None,
+        UpgradeRoadmap | None,
+        LossDiagnosisReport | None,
+        dict[str, Any],
+    ]:
         if name == "fetch_and_profile_player":
             tag = str(args.get("tag", ""))
             prof, ps = self.tools.fetch_and_profile_player(tag)
-            return None, None, {"tag": prof.tag, "target_level": ps.target_level}
+            return None, None, None, {"tag": prof.tag, "target_level": ps.target_level}
         if name == "recommend_four_decks":
             raw_mode = args.get("mode", fallback_mode.value)
             mode = ScoringMode(str(raw_mode))
@@ -639,7 +644,7 @@ class DeckCoachAgent:
                     else {}
                 ),
             }
-            return res, None, summary
+            return res, None, None, summary
         if name == "compute_upgrade_roadmap":
             top_n = int(args.get("top_n", 5))
             roadmap = self.tools.compute_upgrade_roadmap(top_n=top_n)
@@ -667,12 +672,13 @@ class DeckCoachAgent:
                     for f in roadmap.form_unlocks
                 ],
             }
-            return None, roadmap, roadmap_summary
+            return None, roadmap, None, roadmap_summary
         if name == "diagnose_losses":
             diag = self.tools.diagnose_losses()
             return (
                 None,
                 None,
+                diag,
                 {
                     "total_standard_games": diag.total_standard_games,
                     "total_losses": diag.total_losses,
@@ -681,7 +687,7 @@ class DeckCoachAgent:
                     "summary_bullets": list(diag.summary_bullets),
                 },
             )
-        return None, None, {"error": f"Unknown tool: {name}"}
+        return None, None, None, {"error": f"Unknown tool: {name}"}
 
     def _run_openai_compatible(
         self,
@@ -716,12 +722,13 @@ class DeckCoachAgent:
         called_names: list[str] = []
         rec: OptimizationResult | None = None
         roadmap: UpgradeRoadmap | None = None
+        loss_diag: LossDiagnosisReport | None = None
         tool_messages: list[dict[str, Any]] = []
         for call in raw_calls:
             fn = call.get("function") or {}
             fn_name = str(fn.get("name", ""))
             fn_args = json.loads(fn.get("arguments") or "{}")
-            r_opt, r_map, summary = self._execute_tool(
+            r_opt, r_map, r_diag, summary = self._execute_tool(
                 fn_name, fn_args, default_mode, default_format
             )
             called_names.append(fn_name)
@@ -729,6 +736,8 @@ class DeckCoachAgent:
                 rec = r_opt
             if r_map is not None:
                 roadmap = r_map
+            if r_diag is not None:
+                loss_diag = r_diag
             tool_messages.append(
                 {
                     "role": "tool",
@@ -769,6 +778,7 @@ class DeckCoachAgent:
             mode_used=default_mode,
             recommendation=rec,
             roadmap=roadmap,
+            loss_diagnosis=loss_diag,
             provider_used="openai_compatible",
             tool_calls=tuple(called_names),
         )
@@ -783,13 +793,14 @@ class DeckCoachAgent:
         model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={api_key}"
+            f"{model}:generateContent"
         )
+        headers = {"x-goog-api-key": api_key}
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": message}]}],
             "tools": [{"functionDeclarations": _TOOL_DECLARATIONS}],
         }
-        data = self._post_json(url, payload, {})
+        data = self._post_json(url, payload, headers)
         candidates = data.get("candidates") or []
         if not candidates:
             return None
@@ -799,6 +810,7 @@ class DeckCoachAgent:
         function_responses: list[dict[str, Any]] = []
         rec: OptimizationResult | None = None
         roadmap: UpgradeRoadmap | None = None
+        loss_diag: LossDiagnosisReport | None = None
         for part in parts:
             if "text" in part:
                 text_chunks.append(str(part["text"]))
@@ -806,14 +818,16 @@ class DeckCoachAgent:
             if isinstance(fn_call, dict):
                 fn_name = str(fn_call.get("name", ""))
                 fn_args = dict(fn_call.get("args") or {})
-                r_opt, r_map, summary = self._execute_tool(
-                fn_name, fn_args, default_mode, default_format
-            )
+                r_opt, r_map, r_diag, summary = self._execute_tool(
+                    fn_name, fn_args, default_mode, default_format
+                )
                 called_names.append(fn_name)
                 if r_opt is not None:
                     rec = r_opt
                 if r_map is not None:
                     roadmap = r_map
+                if r_diag is not None:
+                    loss_diag = r_diag
                 function_responses.append(
                     {
                         "functionResponse": {
@@ -832,7 +846,7 @@ class DeckCoachAgent:
                         {"role": "user", "parts": function_responses},
                     ],
                 }
-                followup_data = self._post_json(url, followup_payload, {})
+                followup_data = self._post_json(url, followup_payload, headers)
                 f_cands = followup_data.get("candidates") or []
                 if f_cands:
                     f_parts = (f_cands[0].get("content") or {}).get("parts") or []
@@ -856,6 +870,7 @@ class DeckCoachAgent:
             mode_used=default_mode,
             recommendation=rec,
             roadmap=roadmap,
+            loss_diagnosis=loss_diag,
             provider_used="gemini",
             tool_calls=tuple(called_names),
         )

@@ -1356,11 +1356,14 @@ def main() -> None:
                     single_ids = [name_to_id[n] for n in picked_single_names]
                     single_evo_ids = [name_to_id[n] for n in single_evo_names if n in name_to_id]
                     single_hero_ids = [name_to_id[n] for n in single_hero_names if n in name_to_id]
+                    target_lvl = 11 if friendly_lv11 else playstyle.target_level
                     active_dossier = build_single_deck_dossier(
                         single_ids,
                         tower_troop_id=single_tt_id,
                         active_evolutions=single_evo_ids,
                         active_heroes=single_hero_ids,
+                        card_levels=[target_lvl] * 8,
+                        tower_level=target_lvl,
                         name="Single Target Deck",
                         tag="#SINGLE",
                     )
