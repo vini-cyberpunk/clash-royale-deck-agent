@@ -52,10 +52,12 @@ flowchart LR
 
 ## Verified Benchmarks
 
-- **Dataset**: 91,094 live deduplicated competitive 1v1 matches (`72,662` equal-level, `18,432` unequal-level) via Path of Legends global seeding & 1-hop BFS.
-- **Model A (Skew-Symmetric Bilinear equal-level matchup)**: `ECE = 0.0093`, `AUROC = 0.6332`.
+> *Note: Live dataset and model metrics auto-refresh daily at `04:00 UTC` via GitHub Actions (`.github/workflows/refresh_meta.yml`); see [`artifacts/metadata.json`](artifacts/metadata.json) for the latest snapshot. Snapshot below: **`2026-12-30`**.*
+
+- **Dataset**: 118,770 live deduplicated competitive 1v1 matches (`94,559` equal-level, `24,211` unequal-level) via Path of Legends global seeding & 1-hop BFS (`1,000` meta decks).
+- **Model A (Skew-Symmetric Bilinear equal-level matchup)**: `ECE = 0.0150`, `AUROC = 0.6510`.
 - **Anti-Bullshit `DeckValidityGate`**: `AUROC = 1.0000` (real mean `0.476` combined hybrid score vs. broken `0.003`).
-- **20-Player Real Clan Benchmark (`scripts/benchmark_players.py`, 91K bilinear `artifacts/`)**: **`100%`** Ladder / Seasonal / War feasibility, `WCDef = 1.52`, `CritBP = 3.70`, and **War 4-Deck CP-SAT** `Mean Q_set = 72.39` / `MinDeck = 64.65` vs. Greedy `69.64 / 60.18` vs. Top-Meta `64.55 / 55.55` (run under shared CPU load; idle `p50 ≈ 1.2s`).
+- **20-Player Real Clan Benchmark (`scripts/benchmark_players.py`, prior 91K bilinear `artifacts/`)**: **`100%`** Ladder / Seasonal / War feasibility, `WCDef = 1.52`, `CritBP = 3.70`, and **War 4-Deck CP-SAT** `Mean Q_set = 72.39` / `MinDeck = 64.65` vs. Greedy `69.64 / 60.18` vs. Top-Meta `64.55 / 55.55` (run under shared CPU load; idle `p50 ≈ 1.2s`).
 - **CP-SAT Solver**: `OPTIMAL` on expanded candidates (stratified pruning to top 300, up to 4 workers), guaranteeing exact disjoint rosters across `Ladder 1` / `Seasonal 2` / `War 4`.
 - **Quality Gates**: `ruff check`, `mypy src` (`strict = true` in `pyproject.toml`), and **298 passing tests** (enforced in CI before CD promotes `main` → `production`).
 
