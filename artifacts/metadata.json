@@ -1,9 +1,13 @@
 {
-  "refreshed_at_utc": "2026-12-30T11:27:00.764622Z",
-  "total_matches": 118770,
-  "equal_level_matches": 94559,
+  "refreshed_at_utc": "2026-12-31T11:46:47.714437Z",
+  "total_matches": 149870,
+  "equal_level_matches": 117845,
+  "unequal_level_matches": 32025,
   "meta_deck_count": 1000,
-  "matchup_auroc": 0.651014,
-  "ece": 0.01504,
-  "anti_bullshit_auroc": 1.0
+  "matchup_auroc": 0.646678,
+  "ece": 0.013982,
+  "anti_bullshit_auroc": 1.0,
+  "sklearn_version": "1.10.0",
+  "model_b_auroc": 0.659428,
+  "model_b_ece": 0.029245
 }
