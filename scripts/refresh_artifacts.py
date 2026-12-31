@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Annotated, Any, Final
 
 import pandas as pd
+import sklearn
 import typer
 
 SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent
@@ -54,6 +55,9 @@ MIN_META_DECKS: Final[int] = 150
 MIN_MATCHUP_AUROC: Final[float] = 0.54
 MAX_MATCHUP_ECE: Final[float] = 0.03
 MIN_ANTI_BULLSHIT_AUROC: Final[float] = 0.95
+MIN_MODEL_B_SAMPLES: Final[int] = 200
+MIN_MODEL_B_AUROC: Final[float] = 0.54
+MAX_MODEL_B_ECE: Final[float] = 0.06
 
 REQUIRED_ARTIFACT_FILES: Final[tuple[str, ...]] = (
     "meta_decks.parquet",
@@ -123,6 +127,16 @@ def evaluate_quality_gates(
             f"anti_bullshit.auroc={ab_auroc} < {cfg.min_anti_bullshit_auroc}"
         )
 
+    b_metrics = report.get("model_b_unequal_val") or {}
+    b_n = _as_finite_float(b_metrics.get("n")) or 0.0
+    if b_n >= MIN_MODEL_B_SAMPLES:
+        b_auroc = _as_finite_float(b_metrics.get("auroc"))
+        if b_auroc is None or b_auroc < MIN_MODEL_B_AUROC:
+            failures.append(f"model_b.auroc={b_auroc} < {MIN_MODEL_B_AUROC}")
+        b_ece = _as_finite_float(b_metrics.get("ece"))
+        if b_ece is None or b_ece > MAX_MODEL_B_ECE:
+            failures.append(f"model_b.ece={b_ece} > {MAX_MODEL_B_ECE}")
+
     return failures
 
 
@@ -135,22 +149,37 @@ def build_artifact_metadata(
 ) -> dict[str, Any]:
     """Construct the ``artifacts/metadata.json`` payload."""
     eq_metrics = report.get("model_a_equal_val") or {}
+    un_metrics = report.get("model_b_unequal_val") or {}
     ab_metrics = report.get("anti_bullshit") or {}
     equal_level_matches = (
         int((matches_df["pool"] == "equal_level").sum())
         if "pool" in matches_df.columns
         else len(matches_df)
     )
+    unequal_level_matches = (
+        int((matches_df["pool"] == "unequal_level").sum())
+        if "pool" in matches_df.columns
+        else 0
+    )
     timestamp = refreshed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    return {
+    payload: dict[str, Any] = {
         "refreshed_at_utc": timestamp,
         "total_matches": len(matches_df),
         "equal_level_matches": equal_level_matches,
+        "unequal_level_matches": unequal_level_matches,
         "meta_deck_count": int(meta_deck_count),
         "matchup_auroc": round(float(eq_metrics["auroc"]), 6),
         "ece": round(float(eq_metrics["ece"]), 6),
         "anti_bullshit_auroc": round(float(ab_metrics["auroc"]), 6),
+        "sklearn_version": str(sklearn.__version__),
     }
+    b_auroc = _as_finite_float(un_metrics.get("auroc"))
+    b_ece = _as_finite_float(un_metrics.get("ece"))
+    if b_auroc is not None:
+        payload["model_b_auroc"] = round(b_auroc, 6)
+    if b_ece is not None:
+        payload["model_b_ece"] = round(b_ece, 6)
+    return payload
 
 
 def _promote_artifacts(

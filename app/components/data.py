@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,11 @@ from cr_agent.ml.level_calibrator import LevelCalibratorModel
 from cr_agent.ml.validity_gate import HybridSynergyScorer
 from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, PlayerProfile
 from cr_agent.optimizer.scout import OpponentDossier, scout_opponent
-from cr_agent.optimizer.solver import humanize_deck_name, load_seed_meta_decks
+from cr_agent.optimizer.solver import (
+    disambiguate_deck_names,
+    humanize_deck_name,
+    load_seed_meta_decks,
+)
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
 from cr_agent.scoring.evaluator import MetaDeck, SynergyScorer, get_form_slot_limits
 
@@ -38,6 +43,15 @@ LIVE_META_PARQUET = Path("data/meta_decks.parquet")
 SEED_META_JSON = Path("data/seed_meta_decks.json")
 MODELS_DIR = Path("models")
 MAX_CACHE_ENTRIES = 16
+
+
+_IMAGE_PROBE_CLIENT = httpx.Client(timeout=1.5, follow_redirects=True)
+_LAST_SCORER_ERROR: str | None = None
+
+
+def get_scorer_load_error() -> str | None:
+    """Return the last ML artifact load error message, if ``load_scorer`` fell back."""
+    return _LAST_SCORER_ERROR
 
 
 def _is_safe_http_url(url: str) -> bool:
@@ -74,6 +88,15 @@ def hydrate_env_from_secrets() -> None:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
+def _head_url_ok(url: str) -> bool:
+    try:
+        response = _IMAGE_PROBE_CLIENT.head(url)
+        return response.status_code < 400
+    except Exception:
+        return False
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
 def resolve_image_url(
     primary_url: str | None,
     fallback_url: str | None,
@@ -89,13 +112,26 @@ def resolve_image_url(
         return safe_fallback
     if os.environ.get("CR_OFFLINE_TEST") == "1":
         return safe_primary
-    try:
-        response = httpx.head(safe_primary, timeout=1.5, follow_redirects=True)
-        if response.status_code < 400:
-            return safe_primary
-    except Exception:
-        pass
+    if _head_url_ok(safe_primary):
+        return safe_primary
     return safe_fallback
+
+
+def prefetch_image_urls(urls: list[tuple[str | None, str | None]]) -> None:
+    """Warm image URL probe cache concurrently to avoid sequential TLS stalls."""
+    if os.environ.get("CR_OFFLINE_TEST") == "1":
+        return
+    unique_primaries = list(
+        dict.fromkeys(
+            u.strip()
+            for u, _ in urls
+            if u and _is_safe_http_url(u.strip())
+        )
+    )
+    if len(unique_primaries) <= 1:
+        return
+    with ThreadPoolExecutor(max_workers=min(8, len(unique_primaries))) as pool:
+        list(pool.map(_head_url_ok, unique_primaries))
 
 
 def discover_meta_corpus_options() -> list[Path]:
@@ -116,7 +152,10 @@ def _discover_ml_artifact_pair() -> tuple[Path, Path] | None:
     return None
 
 
-def load_meta_corpus(path: Path) -> list[MetaDeck]:
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_meta_corpus_cached(path_str: str, mtime_ns: int) -> list[MetaDeck]:
+    _ = mtime_ns
+    path = Path(path_str)
     if path.suffix.lower() == ".json":
         return load_seed_meta_decks(path)
     df = pd.read_parquet(path)
@@ -143,7 +182,14 @@ def load_meta_corpus(path: Path) -> list[MetaDeck]:
                 required_hero_card_ids=tuple(int(c) for c in row["required_hero_card_ids"]),
             )
         )
-    return decks
+    return disambiguate_deck_names(decks)
+
+
+def load_meta_corpus(path: Path) -> list[MetaDeck]:
+    """Load and cache the meta-deck corpus, auto-invalidating on file mtime changes."""
+    resolved = path.resolve()
+    mtime_ns = resolved.stat().st_mtime_ns if resolved.exists() else 0
+    return _load_meta_corpus_cached(str(resolved), mtime_ns)
 
 
 @st.cache_resource
@@ -188,10 +234,18 @@ def build_player_icon_map(profile: PlayerProfile) -> dict[int, dict[str, str]]:
 
 @st.cache_resource
 def load_scorer() -> SynergyScorer | None:
+    global _LAST_SCORER_ERROR
     pair = _discover_ml_artifact_pair()
-    if pair is not None:
-        return HybridSynergyScorer.from_paths(*pair)
-    return None
+    if pair is None:
+        _LAST_SCORER_ERROR = None
+        return None
+    try:
+        scorer = HybridSynergyScorer.from_paths(*pair)
+        _LAST_SCORER_ERROR = None
+        return scorer
+    except Exception as exc:
+        _LAST_SCORER_ERROR = f"{type(exc).__name__}: {exc}"
+        return None
 
 
 @st.cache_resource
@@ -201,7 +255,7 @@ def load_level_calibrator() -> LevelCalibratorModel | None:
         if cal_path.exists():
             try:
                 return LevelCalibratorModel.load(cal_path)
-            except (OSError, TypeError, ValueError):
+            except Exception:
                 return None
     return None
 
@@ -224,7 +278,11 @@ def fetch_live_player_raw(
         async with ClashRoyaleClient(settings) as client:
             return await client.get_player_raw(tag), await client.get_battlelog_raw(tag)
 
-    return asyncio.run(_fetch())
+    try:
+        return asyncio.run(_fetch())
+    except RuntimeError:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(_fetch())).result()
 
 
 def compute_player_fingerprint(profile: PlayerProfile) -> str:

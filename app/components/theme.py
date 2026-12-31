@@ -165,6 +165,31 @@ button[data-testid="stBaseButton-pillsActive"],
     color: #fbbf24;
     border: 1px solid rgba(245, 158, 11, 0.36);
 }
+.cr-src-pill {
+    display: inline-block;
+    margin-left: 0.3rem;
+    padding: 0.08rem 0.44rem;
+    border-radius: 999px;
+    font-size: 0.6rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+.cr-src-pill.custom {
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+}
+.cr-src-pill.swap {
+    background: rgba(168, 85, 247, 0.18);
+    color: #d8b4fe;
+    border: 1px solid rgba(168, 85, 247, 0.42);
+}
+.cr-src-pill.meta {
+    background: rgba(148, 163, 184, 0.14);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+}
 .cr-q-badge {
     background: linear-gradient(135deg, #f59e0b, #d97706);
     color: #0b1120;

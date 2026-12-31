@@ -136,6 +136,60 @@ def humanize_deck_name(
     return f"{title} {arch_label}"
 
 
+def disambiguate_deck_names(decks: Sequence[MetaDeck]) -> list[MetaDeck]:
+    """Append distinguishing card names when multiple decks share a humanized title."""
+    name_counts: dict[str, int] = defaultdict(int)
+    for deck in decks:
+        name_counts[deck.name] += 1
+    collisions = {name for name, cnt in name_counts.items() if cnt > 1}
+    if not collisions:
+        return list(decks)
+
+    # Group colliding decks so we can pick the highest-rarity/most-distinguishing diff cards.
+    groups: dict[str, list[MetaDeck]] = defaultdict(list)
+    for deck in decks:
+        if deck.name in collisions:
+            groups[deck.name].append(deck)
+
+    overrides: dict[str, str] = {}
+    for base_name, members in groups.items():
+        card_sets = [set(m.card_ids) for m in members]
+        common_cards = set.intersection(*card_sets) if card_sets else set()
+        used_names: set[str] = set()
+        # Sort stably by matches desc then deck_id so popular variants get the cleanest label.
+        for member in sorted(members, key=lambda d: (-d.matches, d.deck_id)):
+            diff_cards = [
+                get_card_metadata(cid)
+                for cid in member.card_ids
+                if cid not in common_cards
+            ]
+            # Prefer spells/buildings/higher-elixir signature cards for readability.
+            diff_cards.sort(
+                key=lambda m: (
+                    0 if m.is_win_condition else (1 if m.is_spell else 2),
+                    -(m.elixir_cost or 0),
+                    m.name,
+                )
+            )
+            candidate_name = base_name
+            for pick_count in (1, 2):
+                if len(diff_cards) >= pick_count:
+                    extras = " · ".join(m.name for m in diff_cards[:pick_count])
+                    trial = f"{base_name} [{extras}]"
+                    if trial not in used_names:
+                        candidate_name = trial
+                        break
+            if candidate_name == base_name or candidate_name in used_names:
+                candidate_name = f"{base_name} [{member.deck_id[-4:]}]"
+            used_names.add(candidate_name)
+            overrides[member.deck_id] = candidate_name
+
+    return [
+        d.model_copy(update={"name": overrides[d.deck_id]}) if d.deck_id in overrides else d
+        for d in decks
+    ]
+
+
 class GameFormat(StrEnum):
     """Supported Clash Royale competitive deck-building formats."""
 
@@ -949,6 +1003,7 @@ __all__ = [
     "OptimizedDeckSet",
     "OptimizerConfig",
     "build_deck_copy_url",
+    "disambiguate_deck_names",
     "humanize_deck_name",
     "load_seed_meta_decks",
     "optimize_deck_sets",

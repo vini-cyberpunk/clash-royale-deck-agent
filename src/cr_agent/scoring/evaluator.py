@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -141,6 +142,7 @@ class MetaDeck(BaseModel):
     matches: int = Field(ge=0)
     archetype: DeckArchetype | None = None
     is_substituted: bool = False
+    is_synthesized: bool = False
     substitutions_count: int = Field(default=0, ge=0)
     required_evo_card_ids: tuple[int, ...] = ()
     required_hero_card_ids: tuple[int, ...] = ()
@@ -218,6 +220,8 @@ class DeckScoreBreakdown(BaseModel):
     missing_evolutions: tuple[int, ...] = ()
     missing_heroes: tuple[int, ...] = ()
     is_substituted: bool = False
+    is_synthesized: bool = False
+    source_label: str = "meta"
     breakpoint_report: BreakpointReport | None = None
     synergy_report: SynergyReport | None = None
 
@@ -244,17 +248,19 @@ def empirical_bayes_win_rate(
     return (wins + prior_matches * prior_winrate) / (matches + prior_matches)
 
 
-def _rank_against_reference(
+def _rank_against_sorted_ref(
     value: float,
-    ref_values: Sequence[float],
+    sorted_ref: Sequence[float],
     *,
     is_member: bool,
 ) -> float:
-    n_ref = len(ref_values)
+    n_ref = len(sorted_ref)
     if n_ref <= 1:
         return 0.5
-    below = sum(1 for v in ref_values if v < value)
-    equal = sum(1 for v in ref_values if math.isclose(v, value, abs_tol=1e-12))
+    tol = 1e-12
+    below = bisect.bisect_left(sorted_ref, value - tol)
+    above = bisect.bisect_right(sorted_ref, value + tol)
+    equal = max(0, above - below)
     if is_member or equal > 0:
         return max(0.0, min(1.0, (below + 0.5 * max(0, equal - 1)) / float(n_ref - 1)))
     return max(0.0, min(1.0, (below + 0.5 * equal) / float(n_ref)))
@@ -275,20 +281,24 @@ def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
     if len(decks) == 1:
         return {decks[0].deck_id: 0.5}
 
-    base_decks = [d for d in decks if not d.is_substituted and d.substitutions_count == 0]
+    base_decks = [
+        d
+        for d in decks
+        if not d.is_substituted and not d.is_synthesized and d.substitutions_count == 0
+    ]
     ref_decks = base_decks if len(base_decks) >= 2 else list(decks)
     ref_ids = {d.deck_id for d in ref_decks}
 
-    ref_rates = [empirical_bayes_win_rate(d.wins, d.matches) for d in ref_decks]
-    ref_log_matches = [math.log1p(d.matches) for d in ref_decks]
+    sorted_ref_rates = sorted(empirical_bayes_win_rate(d.wins, d.matches) for d in ref_decks)
+    sorted_ref_log_matches = sorted(math.log1p(d.matches) for d in ref_decks)
 
     percentiles: dict[str, float] = {}
     for deck in decks:
         rate = empirical_bayes_win_rate(deck.wins, deck.matches)
         log_m = math.log1p(deck.matches)
         is_member = deck.deck_id in ref_ids
-        rate_pct = _rank_against_reference(rate, ref_rates, is_member=is_member)
-        pop_pct = _rank_against_reference(log_m, ref_log_matches, is_member=is_member)
+        rate_pct = _rank_against_sorted_ref(rate, sorted_ref_rates, is_member=is_member)
+        pop_pct = _rank_against_sorted_ref(log_m, sorted_ref_log_matches, is_member=is_member)
         percentiles[deck.deck_id] = 0.65 * rate_pct + 0.35 * pop_pct
     return percentiles
 
@@ -489,7 +499,7 @@ def check_deck_feasibility(
             f"(max {max_hc} allowed for {profile.trophies} trophies)"
         )
 
-    if deck.is_substituted or deck.substitutions_count > 0:
+    if deck.is_substituted or deck.is_synthesized or deck.substitutions_count > 0:
         metas = [get_card_metadata(cid) for cid in deck.card_ids]
         win_cons = sum(1 for m in metas if m.is_win_condition)
         spells = sum(1 for m in metas if m.is_spell)
@@ -583,6 +593,7 @@ def evaluate_deck(
     personalization_strength: float = 0.0,
     min_card_level: int | None = None,
     _precomputed_synergy: float | None = None,
+    _precomputed_synth_meta: float | None = None,
 ) -> DeckScoreBreakdown:
     """Evaluate a feasible deck across all 5 scoring pillars."""
     if min_card_level is not None and not (1 <= min_card_level <= 16):
@@ -612,20 +623,30 @@ def evaluate_deck(
     avg_elixir = deck_average_elixir(deck.card_ids, elixir_overrides=merged_elixir)
 
     # M(d): Empirical Bayes smoothed win rate normalized via popularity-stabilized percentile.
+    # Synthesized decks use fair ML matchup strength (when available) instead of shrinking a
+    # parent deck's win rate blindly.
     num_swaps = (
         deck.substitutions_count
         if deck.substitutions_count > 0
         else (1 if deck.is_substituted else 0)
     )
     smoothed_wr = empirical_bayes_win_rate(deck.wins, deck.matches)
-    meta_score = (
-        max(0.0, min(1.0, meta_percentile))
-        if meta_percentile is not None
-        else smoothed_wr
-    )
-    if num_swaps > 0:
-        meta_score = 0.50 + (meta_score - 0.50) * (_SWAP_META_SHRINK_FACTOR**num_swaps)
-        meta_score = max(0.0, min(1.0, meta_score))
+    if deck.is_synthesized:
+        if _precomputed_synth_meta is not None:
+            meta_score = max(0.0, min(1.0, _precomputed_synth_meta))
+        elif meta_percentile is not None:
+            meta_score = max(0.0, min(1.0, meta_percentile))
+        else:
+            meta_score = 0.50
+    else:
+        meta_score = (
+            max(0.0, min(1.0, meta_percentile))
+            if meta_percentile is not None
+            else smoothed_wr
+        )
+        if num_swaps > 0:
+            meta_score = 0.50 + (meta_score - 0.50) * (_SWAP_META_SHRINK_FACTOR**num_swaps)
+            meta_score = max(0.0, min(1.0, meta_score))
 
     # L(d, P): Role-weighted convex level deficit decay + fatal breakpoint decay.
     total_sensitivity = 0.0
@@ -818,12 +839,18 @@ def evaluate_deck(
         ),
     )
     if isinstance(scorer, DefaultSynergyScorer):
-        synergy_score = 0.50 * raw_synergy + 0.50 * synergy_report.domain_synergy_score
+        synergy_score = (
+            synergy_report.domain_synergy_score
+            if deck.is_synthesized
+            else 0.50 * raw_synergy + 0.50 * synergy_report.domain_synergy_score
+        )
     elif raw_synergy < 0.05:
         synergy_score = raw_synergy
     else:
-        synergy_score = 0.75 * raw_synergy + 0.25 * synergy_report.domain_synergy_score
-        # Surface severe structural defects directly so 75% ML cannot mask broken/heavy decks.
+        ml_w = 0.70 if deck.is_synthesized else 0.75
+        dom_w = 1.0 - ml_w
+        synergy_score = ml_w * raw_synergy + dom_w * synergy_report.domain_synergy_score
+        # Surface severe structural defects directly so ML cannot mask broken/heavy decks.
         for msg in synergy_report.anti_synergies:
             if msg.startswith(("Deck lacks a win condition", "Deck has no spells")):
                 synergy_score -= 0.20
@@ -836,7 +863,7 @@ def evaluate_deck(
                 )
             ):
                 synergy_score -= 0.08
-    if num_swaps > 0:
+    if num_swaps > 0 and not deck.is_synthesized:
         synergy_score -= _SWAP_SYNERGY_PENALTY * num_swaps
     synergy_score = max(0.0, min(1.0, synergy_score))
 
@@ -849,6 +876,11 @@ def evaluate_deck(
     )
     total_score = max(0.0, min(100.0, total_score))
 
+    source_label = (
+        "custom"
+        if deck.is_synthesized
+        else ("1-swap" if (deck.is_substituted or deck.substitutions_count > 0) else "meta")
+    )
     return DeckScoreBreakdown(
         deck_id=deck.deck_id,
         name=deck.name,
@@ -870,6 +902,8 @@ def evaluate_deck(
         missing_evolutions=missing_evos,
         missing_heroes=missing_heroes,
         is_substituted=deck.is_substituted,
+        is_synthesized=deck.is_synthesized,
+        source_label=source_label,
         breakpoint_report=breakpoint_report,
         synergy_report=synergy_report,
     )
@@ -904,8 +938,54 @@ def evaluate_corpus(
     if feasible_decks and isinstance(synergy_scorer, _BatchSynergyScorer):
         batched_scores = synergy_scorer.score_batch(feasible_decks)
 
+    # Fair Model A-based meta percentile for synthesized decks (no blind parent-WR shrink).
+    synth_meta_scores: dict[int, float] = {}
+    has_synth = any(d.is_synthesized for d in feasible_decks)
+    if has_synth and batched_scores is not None:
+        matchup_model = getattr(synergy_scorer, "matchup_model", None)
+        validity_gate = getattr(synergy_scorer, "validity_gate", None)
+        real_indices = [
+            i for i, d in enumerate(feasible_decks) if not d.is_synthesized and not d.is_substituted
+        ]
+        synth_indices = [i for i, d in enumerate(feasible_decks) if d.is_synthesized]
+        if (
+            matchup_model is not None
+            and hasattr(matchup_model, "score_batch")
+            and len(real_indices) >= 2
+        ):
+            all_real_m = sorted(
+                float(x)
+                for x in matchup_model.score_batch([feasible_decks[i] for i in real_indices])
+            )
+            synth_m = [
+                float(x)
+                for x in matchup_model.score_batch([feasible_decks[i] for i in synth_indices])
+            ]
+            synth_v = (
+                [
+                    float(x)
+                    for x in validity_gate.predict_proba_decks(
+                        [feasible_decks[i] for i in synth_indices]
+                    )
+                ]
+                if validity_gate is not None and hasattr(validity_gate, "predict_proba_decks")
+                else [1.0] * len(synth_indices)
+            )
+            for idx_pos, feat_i in enumerate(synth_indices):
+                m_pct = _rank_against_sorted_ref(synth_m[idx_pos], all_real_m, is_member=False)
+                v_prob = synth_v[idx_pos]
+                # Full Model A percentile when validity >= 0.70; smoothly damped below 0.70.
+                v_gate = min(1.0, v_prob / 0.70) if v_prob < 0.70 else 1.0
+                # Cap gently at 0.85 so unproven synthesized decks earn top spots through real
+                # level/evo/playstyle/synergy superiority rather than extrapolating past meta #1.
+                synth_meta_scores[feat_i] = min(0.85, m_pct * v_gate)
+        else:
+            for feat_i in synth_indices:
+                synth_meta_scores[feat_i] = 0.50
+
     for idx, deck in enumerate(feasible_decks):
         precomputed = batched_scores[idx] if batched_scores is not None else None
+        precomputed_synth_meta = synth_meta_scores.get(idx)
         scored.append(
             evaluate_deck(
                 deck,
@@ -919,6 +999,7 @@ def evaluate_corpus(
                 personalization_strength=personalization_strength,
                 min_card_level=min_card_level,
                 _precomputed_synergy=precomputed,
+                _precomputed_synth_meta=precomputed_synth_meta,
             )
         )
     return scored, rejected

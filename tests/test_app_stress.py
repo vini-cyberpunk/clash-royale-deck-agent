@@ -179,7 +179,7 @@ def test_infeasible_constraints_and_auto_upgrades(monkeypatch: pytest.MonkeyPatc
     assert not at.exception
     assert len(at.number_input) == 0
     upg_md = "\n".join(el.value for el in at.markdown)
-    assert "Best Overall Upgrades" in upg_md
+    assert "Smart Upgrade Guide" in upg_md
     assert "Next Evolution & Hero to Unlock" in upg_md
     assert "Active Lineup" not in upg_md
     assert "cr-roi-card" in upg_md
@@ -221,7 +221,7 @@ def test_infeasible_constraints_and_auto_upgrades(monkeypatch: pytest.MonkeyPatc
     at.session_state["active_view"] = "Upgrades"
     at.run()
     assert not at.exception
-    assert "Best Overall Upgrades" in "\n".join(el.value for el in at.markdown)
+    assert "Smart Upgrade Guide" in "\n".join(el.value for el in at.markdown)
 
 
 def test_compact_feedback_and_webhook_failure(

@@ -58,6 +58,18 @@ _CARD_ALIASES: Final[tuple[tuple[str, int], ...]] = (
     ("rg", 26000024),  # Royal Giant
     ("e-giant", 26000085),  # Electro Giant
     ("egiant", 26000085),  # Electro Giant
+    ("e-wiz", 26000042),  # Electro Wizard
+    ("ewiz", 26000042),  # Electro Wizard
+    ("e-drag", 26000063),  # Electro Dragon
+    ("edrag", 26000063),  # Electro Dragon
+    ("barb barrel", 28000015),  # Barbarian Barrel
+    ("gob barrel", 28000004),  # Goblin Barrel
+    ("gob gang", 26000041),  # Goblin Gang
+    ("gob drill", 27000013),  # Goblin Drill
+    ("mini pekka", 26000018),  # Mini P.E.K.K.A
+    ("ice wiz", 26000023),  # Ice Wizard
+    ("snowball", 28000017),  # Giant Snowball
+    ("piggies", 26000059),  # Royal Hogs
     ("pekka", 26000004),  # P.E.K.K.A
     ("xbow", 27000008),  # X-Bow
 )
@@ -77,6 +89,22 @@ _BAN_VERBS: Final[tuple[str, ...]] = (
     "avoid ",
     "skip ",
     "drop ",
+    "don't use ",
+    "dont use ",
+    "do not use ",
+    "never use ",
+    "can't use ",
+    "cant use ",
+    "cannot use ",
+    "don't include ",
+    "dont include ",
+    "do not include ",
+    "don't want ",
+    "dont want ",
+    "do not want ",
+    "hate ",
+    "sick of ",
+    "tired of ",
 )
 _INCLUDE_VERBS: Final[tuple[str, ...]] = (
     "must include ",
@@ -86,6 +114,12 @@ _INCLUDE_VERBS: Final[tuple[str, ...]] = (
     "with ",
     "require ",
     "use ",
+)
+_NEGATION_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\bdon['\u2019]?t|\bdo\s+not|\bnever|\bcannot|\bcan['\u2019]?t|\bcant|\bnot|\bno|\bwithout)\s+$"
+)
+_ITEM_QUALIFIER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:evo|evolved|hero|heroic|the|a|an|my)\s+)+"
 )
 
 _TOOL_DECLARATIONS: Final[list[dict[str, Any]]] = [
@@ -189,15 +223,25 @@ _MULTIWORD_ARCHETYPE_SYNONYMS: Final[tuple[str, ...]] = tuple(
 )
 
 
-def _extract_clause_cards(text: str, verbs: tuple[str, ...]) -> set[int]:
+def _extract_clause_cards(
+    text: str,
+    verbs: tuple[str, ...],
+    *,
+    skip_negated: bool = False,
+) -> set[int]:
     """Extract one or more card IDs following ``verbs`` (e.g., 'ban giant and hog')."""
     matched_ids: set[int] = set()
     clause_break_re = re.compile(
         r"[.;\n]|(?:\b(?:must include|include|force|keep|with|require|use|"
-        r"no|ban|exclude|without|avoid|skip|drop|show|give|build|recommend)\b)"
+        r"no|ban|exclude|without|avoid|skip|drop|hate|show|give|build|recommend)\b)"
     )
-    verb_pattern = "|".join(re.escape(v.strip()) for v in verbs)
+    verb_pattern = "|".join(
+        re.escape(v.strip())
+        for v in sorted(verbs, key=lambda s: len(s.strip()), reverse=True)
+    )
     for match in re.finditer(rf"\b(?:{verb_pattern})\s+", text):
+        if skip_negated and _NEGATION_PREFIX_RE.search(text[: match.start()]):
+            continue
         rest = text[match.end() :]
         boundary = clause_break_re.search(rest)
         clause = rest[: boundary.start()] if boundary is not None else rest
@@ -208,6 +252,7 @@ def _extract_clause_cards(text: str, verbs: tuple[str, ...]) -> set[int]:
             # Strip multi-word archetype phrases (e.g. "log bait") so "log" isn't banned as The Log.
             for syn in _MULTIWORD_ARCHETYPE_SYNONYMS:
                 item = re.sub(rf"\b{re.escape(syn)}\b", "", item).strip()
+            item = _ITEM_QUALIFIER_RE.sub("", item).strip()
             if not item:
                 continue
             for card_name, card_id in _ALL_CARD_PATTERNS_DESC:
@@ -260,7 +305,9 @@ def parse_constraints_from_message(
                 excluded_archetypes.add(archetype)
 
     excluded_cards = _extract_clause_cards(lowered, _BAN_VERBS)
-    must_include_cards = _extract_clause_cards(lowered, _INCLUDE_VERBS) - excluded_cards
+    must_include_cards = (
+        _extract_clause_cards(lowered, _INCLUDE_VERBS, skip_negated=True) - excluded_cards
+    )
 
     expand_variants = any(
         tok in lowered for tok in ("variant", "swap", "substitute", "flex")
@@ -600,21 +647,56 @@ class DeckCoachAgent:
             prof, ps = self.tools.fetch_and_profile_player(tag)
             return None, None, None, {"tag": prof.tag, "target_level": ps.target_level}
         if name == "recommend_four_decks":
-            raw_mode = args.get("mode", fallback_mode.value)
-            mode = ScoringMode(str(raw_mode))
-            raw_fmt = args.get("game_format", fallback_format.value)
-            game_fmt = GameFormat(str(raw_fmt))
+            raw_mode = str(args.get("mode", fallback_mode.value))
+            try:
+                mode = ScoringMode(raw_mode)
+            except ValueError:
+                mode = fallback_mode
+            raw_fmt = str(args.get("game_format", fallback_format.value))
+            try:
+                game_fmt = GameFormat(raw_fmt)
+            except ValueError:
+                game_fmt = fallback_format
             raw_num = args.get("num_decks")
-            excl_arch = [DeckArchetype(str(a)) for a in args.get("excluded_archetypes", ())]
+            num_decks: int | None = None
+            if raw_num is not None:
+                try:
+                    parsed_n = int(raw_num)
+                    if 1 <= parsed_n <= 4:
+                        num_decks = parsed_n
+                except (TypeError, ValueError):
+                    num_decks = None
+            excl_arch: list[DeckArchetype] = []
+            for a in args.get("excluded_archetypes", ()):
+                try:
+                    excl_arch.append(DeckArchetype(str(a)))
+                except ValueError:
+                    continue
+            must_ids: list[int] = []
+            for c in args.get("must_include", ()):
+                try:
+                    must_ids.append(int(c))
+                except (TypeError, ValueError):
+                    continue
+            excl_ids: list[int] = []
+            for c in args.get("excluded_cards", ()):
+                try:
+                    excl_ids.append(int(c))
+                except (TypeError, ValueError):
+                    continue
+            try:
+                top_k = max(1, min(5, int(args.get("top_k", 1))))
+            except (TypeError, ValueError):
+                top_k = 1
             res = self.tools.recommend_four_decks(
                 mode=mode,
                 game_format=game_fmt,
-                num_decks=int(raw_num) if raw_num is not None else None,
-                must_include=[int(c) for c in args.get("must_include", ())],
-                excluded_cards=[int(c) for c in args.get("excluded_cards", ())],
+                num_decks=num_decks,
+                must_include=must_ids,
+                excluded_cards=excl_ids,
                 excluded_archetypes=excl_arch,
                 expand_variants=bool(args.get("expand_variants", False)),
-                top_k=int(args.get("top_k", 1)),
+                top_k=top_k,
             )
             best = res.solutions[0] if res.solutions else None
             summary = {
@@ -772,6 +854,7 @@ class DeckCoachAgent:
                 ),
                 rec,
                 roadmap,
+                loss_diag,
             )
         return CoachResponse(
             reply=reply_text,
@@ -864,6 +947,7 @@ class DeckCoachAgent:
                 ),
                 rec,
                 roadmap,
+                loss_diag,
             )
         return CoachResponse(
             reply=reply_text,

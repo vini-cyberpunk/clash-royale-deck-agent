@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -184,7 +184,7 @@ def analyze_lineup_coverage(
 
 def rerank_lineups_by_coverage(
     solutions: Sequence[Any],
-    matchup_reports_by_rank: dict[int, Sequence[MatchupReport]],
+    matchup_reports_by_rank: Mapping[int, Sequence[MatchupReport]],
     *,
     counter_threshold: float = 0.47,
     blind_spot_penalty: float = 1.5,

@@ -76,7 +76,7 @@ jobs:
         if: steps.check_token.outputs.configured == 'true'
         run: |
           uv run --no-sync ruff check
-          uv run --no-sync mypy src
+          uv run --no-sync mypy src scripts
           uv run --no-sync pytest
 
       - name: Build PR body from artifacts/metadata.json

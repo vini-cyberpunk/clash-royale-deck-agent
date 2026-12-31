@@ -175,10 +175,14 @@ def test_refresh_artifacts_promotes_and_writes_metadata_when_gates_pass(
     assert (artifacts_dir / "meta_decks.parquet").exists()
 
     written_meta = json.loads((artifacts_dir / "metadata.json").read_text(encoding="utf-8"))
+    sklearn_version = written_meta.pop("sklearn_version")
+    assert isinstance(sklearn_version, str)
+    assert sklearn_version
     assert written_meta == {
         "refreshed_at_utc": "2026-12-25T18:00:00Z",
         "total_matches": 200,
         "equal_level_matches": 180,
+        "unequal_level_matches": 20,
         "meta_deck_count": 250,
         "matchup_auroc": 0.57,
         "ece": 0.012,

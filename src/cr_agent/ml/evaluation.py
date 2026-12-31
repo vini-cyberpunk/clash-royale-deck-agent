@@ -19,7 +19,10 @@ from cr_agent.scoring.evaluator import DEFAULT_TOWER_TROOP_ID, MetaDeck
 class EqualLevelMatchupModel(Protocol):
     """Structural interface shared by Model A implementations for error analysis."""
 
-    seen_deck_keys: set[tuple[int, ...]]
+    @property
+    def seen_deck_keys(self) -> set[tuple[int, ...]]:
+        """Return train-fold canonical deck keys."""
+        ...
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray[Any, Any]:
         """Return calibrated equal-level win probabilities ``P(A beats B)``."""

@@ -20,6 +20,7 @@ from components.data import (  # noqa: E402
     cache_set,
     compute_player_fingerprint,
     discover_meta_corpus_options,
+    get_scorer_load_error,
     get_secret_or_env,
     hydrate_env_from_secrets,
     load_level_calibrator,
@@ -56,7 +57,10 @@ from cr_agent.ml.matchups import (  # noqa: E402
 )
 from cr_agent.ml.validity_gate import HybridSynergyScorer  # noqa: E402
 from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap  # noqa: E402
-from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants  # noqa: E402
+from cr_agent.optimizer.candidates import (  # noqa: E402
+    expand_corpus_with_safe_variants,
+    synthesize_custom_decks,
+)
 from cr_agent.optimizer.scout import (  # noqa: E402
     CounterLineupResult,
     OpponentDossier,
@@ -89,6 +93,11 @@ _FORMAT_LABELS: dict[str, str] = {
     GameFormat.LADDER.value: "🏆 Ladder (1)",
     GameFormat.SEASONAL_ARENA.value: "⚔️ Seasonal (2)",
     GameFormat.CLAN_WAR.value: "🛡️ Clan War (4)",
+}
+_BUILD_MODE_LABELS: dict[str, str] = {
+    "smart_mix": "✨ Smart Mix",
+    "pure_meta": "📚 Pure Meta",
+    "my_collection": "🛠️ My Collection",
 }
 _GOAL_LABELS: dict[str, str] = {
     "best_overall": "Best Overall (Meta + Levels)",
@@ -256,6 +265,7 @@ def main() -> None:
     st.session_state.setdefault("use_demo", not bool(get_secret_or_env("CR_API_TOKEN")))
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
     st.session_state.setdefault("_saved_format", GameFormat.LADDER.value)
+    st.session_state.setdefault("_saved_build_mode", "smart_mix")
     st.session_state.setdefault("_saved_goal", "best_overall")
     st.session_state.setdefault("_saved_pers", 0.0)
     st.session_state.setdefault("_saved_expand", False)
@@ -263,6 +273,7 @@ def main() -> None:
     st.session_state.setdefault("_saved_seasonal_boost", 15)
     st.session_state.setdefault("_saved_war_separate", False)
     st.session_state.setdefault("selected_format", st.session_state["_saved_format"])
+    st.session_state.setdefault("selected_build_mode", st.session_state["_saved_build_mode"])
     st.session_state.setdefault("selected_goal", st.session_state["_saved_goal"])
     st.session_state.setdefault("personalization_strength", st.session_state["_saved_pers"])
     st.session_state.setdefault("expand_variants", st.session_state["_saved_expand"])
@@ -287,6 +298,7 @@ def main() -> None:
     st.session_state.setdefault("roadmap_cache", {})
     st.session_state.setdefault("matchup_cache", {})
     st.session_state.setdefault("scout_cache", {})
+    st.session_state.setdefault("last_active_decks", ())
     st.session_state.setdefault("scout_dossier", None)
     st.session_state.setdefault("scout_format", "snipe")
     st.session_state.setdefault("scout_target_mode", "player")
@@ -306,6 +318,11 @@ def main() -> None:
         st.toast("Refreshing live player data...", icon="🔄")
 
     scorer = load_scorer()
+    scorer_error = get_scorer_load_error()
+    if scorer_error:
+        st.caption(
+            f"⚠️ ML matchup model unavailable ({scorer_error}); using rule-based synergy fallback."
+        )
     level_calibrator = load_level_calibrator()
     freshness = load_meta_freshness_label()
     freshness_html = (
@@ -361,6 +378,7 @@ def main() -> None:
                         or st.session_state["use_demo"]
                     ):
                         st.session_state["chat_history"] = []
+                        st.session_state["last_active_decks"] = ()
                         st.session_state["arena1_default_names"] = []
                         st.session_state["arena1_nonce"] = int(st.session_state["arena1_nonce"]) + 1
                     st.session_state["active_tag"] = clean_tag
@@ -372,6 +390,7 @@ def main() -> None:
         elif clicked_demo:
             if not st.session_state["use_demo"] or st.session_state["active_tag"] != "DEMO":
                 st.session_state["chat_history"] = []
+                st.session_state["last_active_decks"] = ()
                 st.session_state["arena1_default_names"] = []
                 st.session_state["arena1_nonce"] = int(st.session_state["arena1_nonce"]) + 1
             st.session_state["use_demo"] = True
@@ -383,6 +402,8 @@ def main() -> None:
             st.session_state["roadmap_cache"] = {}
             st.session_state["matchup_cache"] = {}
             st.session_state["scout_cache"] = {}
+            st.session_state["synth_cache"] = {}
+            st.session_state["last_active_decks"] = ()
             st.session_state["chat_history"] = []
             st.session_state["refresh_toast"] = True
             st.rerun()
@@ -433,6 +454,7 @@ def main() -> None:
     if is_upgrades_view:
         # Persist mode/filter selections across unmounted rerun on Upgrades.
         st.session_state["_saved_format"] = str(st.session_state["selected_format"])
+        st.session_state["_saved_build_mode"] = str(st.session_state["selected_build_mode"])
         st.session_state["_saved_goal"] = str(st.session_state["selected_goal"])
         st.session_state["_saved_pers"] = float(st.session_state["personalization_strength"])
         st.session_state["_saved_expand"] = bool(st.session_state["expand_variants"])
@@ -440,6 +462,7 @@ def main() -> None:
         st.session_state["_saved_seasonal_boost"] = raw_saved_boost
         st.session_state["_saved_war_separate"] = war_keep_separate
         game_format = GameFormat(str(st.session_state["_saved_format"]))
+        build_mode = str(st.session_state["_saved_build_mode"])
         goal_key = str(st.session_state["_saved_goal"])
         personalization_strength = float(st.session_state["_saved_pers"])
         expand_variants = bool(st.session_state["_saved_expand"])
@@ -447,7 +470,10 @@ def main() -> None:
         format_options = list(_FORMAT_LABELS.keys())
         if str(st.session_state["selected_format"]) not in format_options:
             st.session_state["selected_format"] = GameFormat.LADDER.value
-        c_fmt, c_flt_hint = st.columns([2.8, 2.0], vertical_alignment="center")
+        build_options = list(_BUILD_MODE_LABELS.keys())
+        if str(st.session_state["selected_build_mode"]) not in build_options:
+            st.session_state["selected_build_mode"] = "smart_mix"
+        c_fmt, c_bld, c_flt_hint = st.columns([2.2, 2.0, 1.4], vertical_alignment="center")
         with c_fmt:
             st.segmented_control(
                 "Format",
@@ -457,10 +483,23 @@ def main() -> None:
                 label_visibility="collapsed",
                 key="selected_format",
             )
+        with c_bld:
+            st.segmented_control(
+                "Build Strategy",
+                options=build_options,
+                format_func=lambda b: _BUILD_MODE_LABELS[b],
+                selection_mode="single",
+                label_visibility="collapsed",
+                key="selected_build_mode",
+            )
         if st.session_state["selected_format"] is None:
             st.session_state["selected_format"] = GameFormat.LADDER.value
+        if st.session_state["selected_build_mode"] is None:
+            st.session_state["selected_build_mode"] = "smart_mix"
         game_format = GameFormat(str(st.session_state["selected_format"]))
+        build_mode = str(st.session_state["selected_build_mode"])
         st.session_state["_saved_format"] = game_format.value
+        st.session_state["_saved_build_mode"] = build_mode
 
         with st.expander("⚙️ Filters & Options", expanded=False):
             g1, g2, g3 = st.columns([1.6, 1.3, 1.1])
@@ -584,13 +623,19 @@ def main() -> None:
         st.stop()
 
     try:
-        with st.spinner("Loading player profile and meta decks..."):
+        with st.spinner("Loading meta decks..."):
+            meta_decks = load_meta_corpus(Path(selected_corpus))
+    except Exception as exc:
+        st.error(f"Could not load meta deck data: {exc}")
+        st.stop()
+
+    try:
+        with st.spinner("Loading player profile..."):
             player, playstyle, player_battles = load_player_bundle(
                 use_demo,
                 active_tag,
                 refresh_nonce=int(st.session_state["refresh_nonce"]),
             )
-            meta_decks = load_meta_corpus(Path(selected_corpus))
     except InvalidTagError as exc:
         st.warning(f"Invalid or unknown player tag: {exc}")
         st.stop()
@@ -679,10 +724,12 @@ def main() -> None:
     safe_player = html.escape(f"{player.name} ({player.tag})")
 
     if is_upgrades_view:
-        roadmap_key = (active_tag, player_fingerprint, selected_corpus)
+        active_focus_decks = tuple(st.session_state.get("last_active_decks") or ())
+        focus_sig = tuple(tuple(d.card_ids) for d in active_focus_decks)
+        roadmap_key = (active_tag, player_fingerprint, selected_corpus, focus_sig)
         roadmap_cache: dict[tuple[Any, ...], UpgradeRoadmap] = st.session_state["roadmap_cache"]
         if roadmap_key not in roadmap_cache:
-            with st.spinner("Analyzing all meta decks for your best upgrades..."):
+            with st.spinner("Analyzing upgrades for your decks, ROI, and meta versatility..."):
                 cache_set(
                     roadmap_cache,
                     roadmap_key,
@@ -691,6 +738,7 @@ def main() -> None:
                         player,
                         playstyle,
                         top_n=6,
+                        focus_decks=active_focus_decks,
                     ),
                 )
         roadmap = roadmap_cache[roadmap_key]
@@ -707,16 +755,54 @@ def main() -> None:
         render_upgrades_view(roadmap, icon_map)
         return
 
-    candidates = (
-        expand_corpus_with_safe_variants(
-            meta_decks,
-            player,
-            target_level=playstyle.target_level,
-            min_card_level=effective_min_card_level,
-        )
-        if expand_variants
-        else meta_decks
+    effective_pers = (
+        max(0.35, personalization_strength)
+        if build_mode == "my_collection"
+        else personalization_strength
     )
+    use_swaps = expand_variants or build_mode in ("smart_mix", "my_collection")
+    use_custom_synth = build_mode in ("smart_mix", "my_collection")
+    scorer_key = "ml" if scorer is not None else "rules"
+    synth_cache_key = (
+        player_fingerprint,
+        selected_corpus,
+        build_mode,
+        effective_min_card_level,
+        must_include_ids,
+        effective_excluded_ids,
+        excluded_archs,
+        scorer_key,
+    )
+    synth_cache: dict[tuple[Any, ...], list[Any]] = st.session_state.setdefault("synth_cache", {})
+    if use_swaps:
+        if synth_cache_key not in synth_cache:
+            with st.spinner("Building decks tailored to your collection..."):
+                pool = expand_corpus_with_safe_variants(
+                    meta_decks,
+                    player,
+                    target_level=playstyle.target_level,
+                    min_card_level=effective_min_card_level,
+                )
+                if use_custom_synth:
+                    custom_decks = synthesize_custom_decks(
+                        meta_decks,
+                        player,
+                        playstyle,
+                        synergy_scorer=scorer,
+                        target_level=playstyle.target_level,
+                        min_card_level=effective_min_card_level,
+                        must_include_cards=frozenset(must_include_ids),
+                        excluded_cards=frozenset(effective_excluded_ids),
+                        excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
+                        max_swaps=3 if build_mode == "my_collection" else 2,
+                        max_custom_decks=36 if build_mode == "my_collection" else 20,
+                        comfort_weight=0.28 if build_mode == "my_collection" else 0.16,
+                    )
+                    pool = [*pool, *custom_decks]
+                cache_set(synth_cache, synth_cache_key, pool)
+        candidates = synth_cache[synth_cache_key]
+    else:
+        candidates = meta_decks
 
     # --- Solve & Coverage-Rerank Once (shared across KPI, Decks, Feedback, Coach) ---
     scoring_mode_key = (
@@ -731,11 +817,12 @@ def main() -> None:
         game_format.value,
         effective_num_decks,
         scoring_mode_key,
-        personalization_strength,
+        build_mode,
+        effective_pers,
         effective_min_card_level,
         min_owned_card_level,
         slot_min_card_levels,
-        expand_variants,
+        use_swaps,
         must_include_ids,
         effective_excluded_ids,
         excluded_archs,
@@ -755,7 +842,7 @@ def main() -> None:
                         game_format=game_format,
                         num_decks=effective_num_decks,
                         mode=effective_scoring_mode,
-                        personalization_strength=personalization_strength,
+                        personalization_strength=effective_pers,
                         min_card_level=effective_min_card_level,
                         min_owned_card_level=min_owned_card_level,
                         slot_min_card_levels=slot_min_card_levels,
@@ -809,11 +896,13 @@ def main() -> None:
         ordered_solutions = reranked
 
     top_sol = ordered_solutions[0] if ordered_solutions else None
+    if top_sol is not None:
+        st.session_state["last_active_decks"] = tuple(top_sol.decks)
     best_score_label = f"{top_sol.set_score.total_score:.0f}/100" if top_sol else "No match"
     if c_flt_hint is not None:
         with c_flt_hint:
             active_filters_note = _GOAL_LABELS[goal_key]
-            if expand_variants:
+            if build_mode == "pure_meta" and expand_variants:
                 active_filters_note += " · Swaps On"
             if effective_excluded_ids or must_include_ids or excluded_archs:
                 active_filters_note += " · Custom Bans"
@@ -851,7 +940,7 @@ def main() -> None:
         else:
             if (
                 game_format is GameFormat.CLAN_WAR
-                and not expand_variants
+                and not use_swaps
                 and top_sol is not None
                 and any(d.level_score < 0.50 for d in top_sol.decks)
             ):
@@ -1200,20 +1289,20 @@ def main() -> None:
                             None,
                             *range(len(active_dossier.top_decks)),
                         ]
-                        target_deck_idx = cast(
-                            int | None,
-                            st.selectbox(
-                                "Target Opponent Deck",
-                                options=deck_choice_opts,
-                                format_func=lambda idx: (
-                                    "All Scouted Decks (weighted avg)"
-                                    if idx is None
-                                    else format_scouted_deck_label(
-                                        active_dossier.top_decks[idx], idx
-                                    )
-                                ),
-                                key=f"scout_target_idx_{active_dossier.tag}",
+                        target_idx_key = f"scout_target_idx_{active_dossier.tag}"
+                        prev_idx = st.session_state.get(target_idx_key)
+                        if prev_idx not in deck_choice_opts:
+                            st.session_state[target_idx_key] = None
+                        dossier_decks = active_dossier.top_decks
+                        target_deck_idx = st.selectbox(
+                            "Target Opponent Deck",
+                            options=deck_choice_opts,
+                            format_func=lambda idx: (
+                                "All Scouted Decks (weighted avg)"
+                                if idx is None
+                                else format_scouted_deck_label(dossier_decks[idx], idx)
                             ),
+                            key=target_idx_key,
                         )
                     st.markdown(
                         render_opponent_dossier_html(
@@ -1326,13 +1415,23 @@ def main() -> None:
                         for n in st.session_state["scout_single_heroes"]
                         if n in picked_single_names
                     ]
+                    evo_key = f"scout_single_evos_{single_nonce}"
+                    hero_key = f"scout_single_heroes_{single_nonce}"
+                    if evo_key in st.session_state:
+                        st.session_state[evo_key] = [
+                            n for n in st.session_state[evo_key] if n in picked_single_names
+                        ]
+                    if hero_key in st.session_state:
+                        st.session_state[hero_key] = [
+                            n for n in st.session_state[hero_key] if n in picked_single_names
+                        ]
                     single_evo_names = list(
                         st.multiselect(
                             "Opponent Active Evolutions",
                             options=picked_single_names,
                             default=default_evos,
                             max_selections=2,
-                            key=f"scout_single_evos_{single_nonce}",
+                            key=evo_key,
                         )
                     )
                     single_hero_names = list(
@@ -1341,7 +1440,7 @@ def main() -> None:
                             options=picked_single_names,
                             default=default_heroes,
                             max_selections=2,
-                            key=f"scout_single_heroes_{single_nonce}",
+                            key=hero_key,
                         )
                     )
                     st.session_state["scout_single_evos"] = single_evo_names
@@ -1356,7 +1455,7 @@ def main() -> None:
                     single_ids = [name_to_id[n] for n in picked_single_names]
                     single_evo_ids = [name_to_id[n] for n in single_evo_names if n in name_to_id]
                     single_hero_ids = [name_to_id[n] for n in single_hero_names if n in name_to_id]
-                    target_lvl = 11 if friendly_lv11 else playstyle.target_level
+                    target_lvl = 11 if friendly_lv11 else target_int
                     active_dossier = build_single_deck_dossier(
                         single_ids,
                         tower_troop_id=single_tt_id,
@@ -1381,12 +1480,13 @@ def main() -> None:
                 scout_num_decks = 4 if scout_format == "duel" else 1
                 scout_top_k = 1
                 if scout_num_decks == 1:
+                    if not (1 <= int(st.session_state["scout_top_k"]) <= 5):
+                        st.session_state["scout_top_k"] = 3
                     scout_top_k = int(
                         st.slider(
                             "Counter Options",
                             min_value=1,
                             max_value=5,
-                            value=int(st.session_state["scout_top_k"]),
                             key="scout_top_k",
                         )
                     )

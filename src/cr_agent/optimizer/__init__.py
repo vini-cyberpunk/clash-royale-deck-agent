@@ -4,12 +4,14 @@ from cr_agent.optimizer.advisor import (
     CardUpgradeROI,
     FormKind,
     FormUnlockROI,
+    UpgradeFocus,
     UpgradeRoadmap,
     compute_upgrade_roadmap,
 )
 from cr_agent.optimizer.candidates import (
     expand_corpus_with_safe_variants,
     generate_safe_one_card_variants,
+    synthesize_custom_decks,
 )
 from cr_agent.optimizer.scout import (
     CounterDeckResult,
@@ -31,6 +33,7 @@ from cr_agent.optimizer.solver import (
     OptimizedDeckSet,
     OptimizerConfig,
     build_deck_copy_url,
+    disambiguate_deck_names,
     humanize_deck_name,
     load_seed_meta_decks,
     optimize_deck_sets,
@@ -54,10 +57,12 @@ __all__ = [
     "OptimizedDeckSet",
     "OptimizerConfig",
     "ScoutedDeck",
+    "UpgradeFocus",
     "UpgradeRoadmap",
     "build_deck_copy_url",
     "build_single_deck_dossier",
     "compute_upgrade_roadmap",
+    "disambiguate_deck_names",
     "expand_corpus_with_safe_variants",
     "format_scouted_deck_label",
     "generate_safe_one_card_variants",
@@ -70,4 +75,5 @@ __all__ = [
     "solve_counter_lineup",
     "solve_from_breakdowns",
     "solve_slot_assigned_from_breakdowns",
+    "synthesize_custom_decks",
 ]

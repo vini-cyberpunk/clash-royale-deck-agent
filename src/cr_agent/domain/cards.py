@@ -178,6 +178,47 @@ SUBSTITUTION_GROUPS: Final[dict[str, frozenset[int]]] = {
         26000043,  # Elite Barbarians
         26000044,  # Hunter
     }),
+    "heavy_tank_killer": frozenset({
+        26000004,  # P.E.K.K.A
+        26000008,  # Barbarians
+        26000016,  # Prince
+        26000018,  # Mini P.E.K.K.A
+        26000020,  # Giant Skeleton
+        26000043,  # Elite Barbarians
+        26000055,  # Mega Knight
+    }),
+    "flying_air_support": frozenset({
+        26000005,  # Minions
+        26000015,  # Baby Dragon
+        26000039,  # Mega Minion
+        26000080,  # Skeleton Dragons
+        26000087,  # Phoenix
+    }),
+    "bait_support": frozenset({
+        26000019,  # Spear Goblins
+        26000026,  # Princess
+        26000040,  # Dart Goblin
+        26000041,  # Goblin Gang
+        26000064,  # Firecracker
+    }),
+    "win_con_ground_fast": frozenset({
+        26000021,  # Hog Rider
+        26000036,  # Battle Ram
+        26000051,  # Ram Rider
+        26000059,  # Royal Hogs
+    }),
+    "win_con_beatdown": frozenset({
+        26000003,  # Giant
+        26000009,  # Golem
+        26000060,  # Goblin Giant
+        26000085,  # Electro Giant
+    }),
+    "win_con_chip_bait": frozenset({
+        26000032,  # Miner
+        26000056,  # Skeleton Barrel
+        26000058,  # Wall Breakers
+        27000013,  # Goblin Drill
+    }),
 }
 
 _CARD_TO_GROUP: Final[dict[int, str]] = {

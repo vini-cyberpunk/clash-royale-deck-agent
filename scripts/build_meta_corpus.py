@@ -12,7 +12,11 @@ import pandas as pd
 import typer
 
 from cr_agent.domain.cards import classify_deck_archetype
-from cr_agent.scoring.evaluator import MetaDeck, empirical_bayes_win_rate
+from cr_agent.scoring.evaluator import (
+    MetaDeck,
+    compute_corpus_percentiles,
+    empirical_bayes_win_rate,
+)
 
 app = typer.Typer(
     add_completion=False,
@@ -97,18 +101,18 @@ def build_meta_corpus(
     )
 
     for row in filtered.itertuples(index=False):
-        winner = int(row.winner)  # type: ignore[arg-type]
-        core_a = _canonical_core_key(list(row.deck_a))  # type: ignore[arg-type]
+        winner = int(row.winner)
+        core_a = _canonical_core_key(list(row.deck_a))
         variant_a = _canonical_variant_key(
-            list(row.evo_a),  # type: ignore[arg-type]
-            list(row.hero_a),  # type: ignore[arg-type]
-            int(row.tower_a),  # type: ignore[arg-type]
+            list(row.evo_a),
+            list(row.hero_a),
+            int(row.tower_a),
         )
-        core_b = _canonical_core_key(list(row.deck_b))  # type: ignore[arg-type]
+        core_b = _canonical_core_key(list(row.deck_b))
         variant_b = _canonical_variant_key(
-            list(row.evo_b),  # type: ignore[arg-type]
-            list(row.hero_b),  # type: ignore[arg-type]
-            int(row.tower_b),  # type: ignore[arg-type]
+            list(row.evo_b),
+            list(row.hero_b),
+            int(row.tower_b),
         )
         core_totals[core_a][0] += winner
         core_totals[core_a][1] += 1
@@ -163,9 +167,30 @@ def build_meta_corpus(
             ]
         )
 
+    raw_corpus = pd.DataFrame(records)
+    temp_decks = [
+        MetaDeck(
+            deck_id=str(row["deck_id"]),
+            name=str(row["deck_id"]),
+            card_ids=tuple(int(c) for c in row["card_ids"]),
+            tower_troop_id=int(row["tower_troop_id"]),
+            wins=int(row["wins"]),
+            matches=int(row["matches"]),
+            required_evo_card_ids=tuple(int(c) for c in row["required_evo_card_ids"]),
+            required_hero_card_ids=tuple(int(c) for c in row["required_hero_card_ids"]),
+        )
+        for row in raw_corpus.to_dict(orient="records")
+    ]
+    pop_quality = compute_corpus_percentiles(temp_decks)
+    raw_corpus["_quality"] = [pop_quality[str(did)] for did in raw_corpus["deck_id"]]
+    # Retain volume-stabilized top decks (0.65 * EB-WR pct + 0.35 * log1p(matches) pct)
+    # so high-volume staples outrank tiny lucky streaks (e.g., 19-0).
     corpus = (
-        pd.DataFrame(records)
-        .sort_values(["smoothed_win_rate", "matches", "deck_id"], ascending=[False, False, True])
+        raw_corpus.sort_values(
+            ["_quality", "smoothed_win_rate", "matches", "deck_id"],
+            ascending=[False, False, False, True],
+        )
+        .drop(columns=["_quality"])
         .head(top_n)
         .reset_index(drop=True)
     )
@@ -215,7 +240,7 @@ def main(
     min_games: Annotated[
         int,
         typer.Option("--min-games", min=1, help="Minimum appearances for a deck to be kept."),
-    ] = 10,
+    ] = 25,
     top_n: Annotated[
         int,
         typer.Option("--top-n", min=1, help="Maximum number of decks to retain."),

@@ -18,6 +18,7 @@ from cr_agent.optimizer.solver import (
     GameFormat,
     OptimizationResult,
     OptimizerConfig,
+    disambiguate_deck_names,
     humanize_deck_name,
     load_seed_meta_decks,
     optimize_deck_sets,
@@ -73,7 +74,7 @@ def load_meta_decks(path: Path) -> list[MetaDeck]:
                 required_hero_card_ids=tuple(int(c) for c in row["required_hero_card_ids"]),
             )
         )
-    return decks
+    return disambiguate_deck_names(decks)
 
 
 def _resolve_synergy_scorer(

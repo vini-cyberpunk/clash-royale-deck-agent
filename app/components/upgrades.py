@@ -6,7 +6,7 @@ import html
 
 import streamlit as st
 
-from components.data import resolve_image_url
+from components.data import prefetch_image_urls, resolve_image_url
 from cr_agent.models.clash import CardRarity
 from cr_agent.optimizer.advisor import CardUpgradeROI, FormUnlockROI, UpgradeRoadmap
 
@@ -17,7 +17,14 @@ _RARITY_LABELS: dict[str, CardRarity] = {
     "Legendary": CardRarity.LEGENDARY,
     "Champion": CardRarity.CHAMPION,
 }
-_UPGRADE_FILTER_OPTIONS: tuple[str, ...] = ("All", "Ready Now", "Unlock Decks")
+_UPGRADE_FILTER_OPTIONS: tuple[str, ...] = (
+    "For My Decks",
+    "Best Value",
+    "My Playstyle",
+    "All",
+    "Ready Now",
+    "Unlock Decks",
+)
 
 
 def _format_unlock_summary(roi: CardUpgradeROI, playable_floor: int) -> str | None:
@@ -52,8 +59,9 @@ def render_roi_card_html(
     else:
         art_html = f'<div class="cr-card-fallback">{html.escape(roi.card_name[:2].upper())}</div>'
 
-    delta_cls = "cr-roi-delta" if roi.overall_score >= 60.0 else "cr-roi-delta neutral"
-    delta_label = f"{roi.overall_score:.0f}/100"
+    score_val = roi.focus_score if roi.focus_score > 0.0 else roi.overall_score
+    delta_cls = "cr-roi-delta" if score_val >= 60.0 else "cr-roi-delta neutral"
+    delta_label = f"{score_val:.0f}/100"
 
     progress_html = ""
     if roi.copies_needed_next > 0:
@@ -83,16 +91,28 @@ def render_roi_card_html(
 
     resolved_floor = playable_floor if playable_floor is not None else max(1, roi.target_level - 1)
     sub_parts: list[str] = []
-    if roi.tier_label:
+    if roi.reason_note:
+        sub_parts.append(roi.reason_note)
+    elif roi.tier_label:
         sub_parts.append(roi.tier_label)
-    sub_parts.append(f"{roi.meta_deck_usage_count} meta decks ({roi.archetype_count}/8 archetypes)")
+    if roi.meta_deck_usage_count > 0:
+        sub_parts.append(
+            f"{roi.meta_deck_usage_count} meta decks ({roi.archetype_count}/8 archetypes)"
+        )
     unlock_summary = _format_unlock_summary(roi, resolved_floor)
     if unlock_summary:
         sub_parts.append(unlock_summary)
+    if roi.redundancy_note:
+        sub_parts.append(f"⚠️ {roi.redundancy_note}")
     sub_html = f'<div class="cr-roi-sub">{html.escape(" · ".join(sub_parts))}</div>'
 
     bp_html = ""
-    if roi.breakpoints_rescued:
+    if roi.breakpoints_next_step:
+        bp_html = (
+            f'<div class="cr-roi-bp">Next Lv fixes: '
+            f"{html.escape(roi.breakpoints_next_step[0])}</div>"
+        )
+    elif roi.breakpoints_rescued:
         bp_html = (
             f'<div class="cr-roi-bp">Fixes: {html.escape(roi.breakpoints_rescued[0])}</div>'
         )
@@ -168,36 +188,60 @@ def render_upgrades_view(
         f"Computed in **{roadmap.elapsed_seconds:.2f}s**"
     )
 
-    st.markdown("#### 1. Best Overall Upgrades")
+    st.markdown("#### 1. Smart Upgrade Guide")
     st.caption(
-        "Ranked across all meta decks for versatility, archetype breadth, "
-        "near-ready deck unlocks, and key interactions — independent of Ladder, Seasonal, or War."
+        "Switch between upgrades for your active decks, best marginal Gold ROI (+1 level), "
+        "your playstyle & mastery, or global meta staples."
     )
     selected_filter = st.pills(
         "Upgrade focus",
         options=list(_UPGRADE_FILTER_OPTIONS),
-        default="All",
+        default="For My Decks" if roadmap.active_deck_upgrades else "All",
         selection_mode="single",
         label_visibility="collapsed",
         key="upgrade_focus_filter",
     )
     active_filter = str(selected_filter) if selected_filter in _UPGRADE_FILTER_OPTIONS else "All"
 
-    if active_filter == "Ready Now":
+    if active_filter == "For My Decks":
+        displayed = roadmap.active_deck_upgrades
+        empty_msg = (
+            "Your active/recommended deck cards are already at target level! "
+            "Try **Best Value** or **My Playstyle**."
+        )
+    elif active_filter == "Best Value":
+        displayed = roadmap.best_value_upgrades
+        empty_msg = "No upgradeable cards found for Gold ROI ranking."
+    elif active_filter == "My Playstyle":
+        displayed = roadmap.playstyle_upgrades
+        empty_msg = "No playstyle-aligned upgrade candidates found."
+    elif active_filter == "Ready Now":
         displayed = roadmap.ready_now_upgrades
         empty_msg = (
             "No tracked meta card has enough copies for its next level yet. "
-            "Switch to **All** to plan which cards to request or focus."
+            "Switch to **Best Value** or **All** to plan which cards to request or focus."
         )
     elif active_filter == "Unlock Decks":
         displayed = roadmap.deck_unlock_upgrades
         empty_msg = (
             f"No single card is blocking a Lv{roadmap.playable_floor}+ or "
-            f"Lv{roadmap.target_level:.0f} deck yet — invest in **All** top staples first."
+            f"Lv{roadmap.target_level:.0f} deck yet — invest in **For My Decks** or "
+            "**Best Value** first."
         )
     else:
         displayed = roadmap.card_upgrades
         empty_msg = f"All tracked meta cards are already at Lv{roadmap.target_level:.0f}."
+
+    # Prefetch all card & form artwork concurrently before rendering HTML.
+    probe_pairs: list[tuple[str | None, str | None]] = [
+        (icon_map.get(upg.card_id, {}).get("medium"), None) for upg in displayed
+    ]
+    for f_roi in (*roadmap.evo_unlocks[:3], *roadmap.hero_unlocks[:3]):
+        urls = icon_map.get(f_roi.card_id, {})
+        base = urls.get("medium") or None
+        prim = (urls.get("evo") if f_roi.form == "evo" else urls.get("hero")) or base
+        probe_pairs.append((prim, base))
+    prefetch_image_urls(probe_pairs)
 
     if displayed:
         for rank, upg in enumerate(displayed, start=1):

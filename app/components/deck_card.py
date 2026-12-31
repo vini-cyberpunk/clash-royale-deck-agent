@@ -6,7 +6,7 @@ import html
 
 import streamlit as st
 
-from components.data import resolve_image_url
+from components.data import prefetch_image_urls, resolve_image_url
 from cr_agent.domain.cards import TOWER_TROOP_NAMES, get_card_metadata
 from cr_agent.ml.matchups import MatchupReport
 from cr_agent.optimizer.scout import (
@@ -105,6 +105,24 @@ def render_deck_card_html(
 
     status_cls, status_text = _plain_status_line(deck, target_level)
 
+    probe_pairs: list[tuple[str | None, str | None]] = [
+        (icon_map.get(deck.tower_troop_id, {}).get("medium"), None)
+    ]
+    for slot_idx, cid in enumerate(ordered_ids):
+        urls = icon_map.get(cid, {})
+        base_url = urls.get("medium") or None
+        img_url = base_url
+        if slot_idx == 0 and cid in deck.active_evolutions:
+            img_url = urls.get("evo") or base_url
+        elif slot_idx == 1 and cid in deck.active_heroes:
+            img_url = urls.get("hero") or base_url
+        elif slot_idx == 2 and cid in deck.active_evolutions:
+            img_url = urls.get("evo") or base_url
+        elif slot_idx == 2 and cid in deck.active_heroes:
+            img_url = urls.get("hero") or base_url
+        probe_pairs.append((img_url, base_url))
+    prefetch_image_urls(probe_pairs)
+
     tiles_html: list[str] = []
     for slot_idx, cid in enumerate(ordered_ids):
         meta = get_card_metadata(cid)
@@ -117,31 +135,31 @@ def render_deck_card_html(
         tile_cls = "cr-card-tile"
         pill_html = ""
         base_url = urls.get("medium") or None
-        img_url: str | None = base_url
+        tile_img_url: str | None = base_url
         if slot_idx == 0 and is_evo:
             tile_cls += " evo"
             pill_html = '<span class="cr-form-pill evo">EVO</span>'
-            img_url = urls.get("evo") or base_url
+            tile_img_url = urls.get("evo") or base_url
         elif slot_idx == 1 and is_hero:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">HERO</span>'
-            img_url = urls.get("hero") or base_url
+            tile_img_url = urls.get("hero") or base_url
         elif slot_idx == 1 and is_champ:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">CHAMP</span>'
         elif slot_idx == 2 and is_evo:
             tile_cls += " evo"
             pill_html = '<span class="cr-form-pill evo">WILD</span>'
-            img_url = urls.get("evo") or base_url
+            tile_img_url = urls.get("evo") or base_url
         elif slot_idx == 2 and is_hero:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">WILD</span>'
-            img_url = urls.get("hero") or base_url
+            tile_img_url = urls.get("hero") or base_url
         elif slot_idx == 2 and is_champ:
             tile_cls += " hero"
             pill_html = '<span class="cr-form-pill hero">WILD</span>'
 
-        resolved_img = resolve_image_url(img_url, base_url)
+        resolved_img = resolve_image_url(tile_img_url, base_url)
         if resolved_img:
             media_html = (
                 f'<img class="cr-card-img" loading="lazy" '
@@ -176,13 +194,19 @@ def render_deck_card_html(
     slot_label_html = (
         f'<div class="cr-slot-label">{html.escape(slot_label)}</div>' if slot_label else ""
     )
+    if deck.source_label == "custom":
+        source_pill_html = '<span class="cr-src-pill custom">CUSTOM BUILT</span>'
+    elif deck.source_label == "1-swap":
+        source_pill_html = '<span class="cr-src-pill swap">1-SWAP</span>'
+    else:
+        source_pill_html = '<span class="cr-src-pill meta">META</span>'
 
     return (
         '<div class="cr-deck-box">'
         f"{slot_label_html}"
         '<div class="cr-deck-head">'
         f'<div class="cr-deck-name">{safe_name}'
-        f'<span class="cr-arch-pill">{safe_arch}</span></div>'
+        f'<span class="cr-arch-pill">{safe_arch}</span>{source_pill_html}</div>'
         f'<div class="cr-q-badge">{deck.total_score:.0f}/100</div>'
         "</div>"
         f'<div class="cr-deck-meta">'
