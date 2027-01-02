@@ -382,20 +382,22 @@ def test_legacy_meta_parquet_without_provenance_columns_loads_cleanly(tmp_path: 
     assert loaded_script[0].mode_breakdown == {}
     assert loaded_script[0].resolved_adoption_tier == "unknown"
 
-    from app.components.data import load_meta_corpus
-
-    loaded_app = load_meta_corpus(legacy_path)
-    assert len(loaded_app) == 2
-    assert loaded_app[0].resolved_adoption_tier == "unknown"
-
     # Legacy provenance-less percentiles stay valid and finite.
-    pcts = compute_corpus_percentiles(loaded_app)
+    pcts = compute_corpus_percentiles(loaded_script)
     assert set(pcts.keys()) == {"legacy_1", "legacy_2"}
     assert pcts["legacy_1"] > pcts["legacy_2"]
+
+    if importlib.util.find_spec("streamlit") is not None:
+        from app.components.data import load_meta_corpus
+
+        loaded_app = load_meta_corpus(legacy_path)
+        assert len(loaded_app) == 2
+        assert loaded_app[0].resolved_adoption_tier == "unknown"
 
 
 def test_streamlit_cold_start_defers_heavy_imports() -> None:
     """Importing app/streamlit_app.py and app/components/data.py must defer heavy ML/OR libs."""
+    pytest.importorskip("streamlit")
     probe = (
         "import sys\n"
         f"sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
@@ -586,9 +588,6 @@ def test_provenance_schema_gate_tower_boost_and_smoothed_wr() -> None:
     import sys
 
     sys.path.insert(0, str(_SCRIPTS_DIR))
-    sys.path.insert(0, str(_REPO_ROOT / "app"))
-    from components.deck_card import render_deck_card_html
-
     import refresh_artifacts as ra
     from cr_agent.models import PlayerProfile
     from cr_agent.profiler import profile_playstyle
@@ -614,16 +613,20 @@ def test_provenance_schema_gate_tower_boost_and_smoothed_wr() -> None:
     assert ra.validate_corpus_provenance_schema(tagged_matches, valid_corpus) == []
 
     # Tower Troop boost label shows Lv 15↑ when below boost_min_level.
-    bd = _breakdown("t1", tuple(_DECK_PROVEN), DeckArchetype.CYCLE, 72.0)
-    html_out = render_deck_card_html(
-        bd,
-        tuple(_DECK_PROVEN),
-        {cid: 13 for cid in _DECK_PROVEN},
-        {159000000: 13},
-        {},
-        boost_min_level=15,
-    )
-    assert "Tower Princess Lv 15↑" in html_out
+    if importlib.util.find_spec("streamlit") is not None:
+        sys.path.insert(0, str(_REPO_ROOT / "app"))
+        from components.deck_card import render_deck_card_html
+
+        bd = _breakdown("t1", tuple(_DECK_PROVEN), DeckArchetype.CYCLE, 72.0)
+        html_out = render_deck_card_html(
+            bd,
+            tuple(_DECK_PROVEN),
+            {cid: 13 for cid in _DECK_PROVEN},
+            {159000000: 13},
+            {},
+            boost_min_level=15,
+        )
+        assert "Tower Princess Lv 15↑" in html_out
 
     # evaluate_deck uses provenance-shrunk WR for smoothed_win_rate when provenance exists.
     profile = PlayerProfile.model_validate(
