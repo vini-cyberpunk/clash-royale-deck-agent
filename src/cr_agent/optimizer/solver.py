@@ -41,6 +41,9 @@ _WAR_FIRST_EVO_BONUS_PTS: Final[float] = 1.6
 _WAR_SECOND_EVO_BONUS_PTS: Final[float] = 1.1
 _WAR_HC_PRESENCE_BONUS_PTS: Final[float] = 1.4
 _WAR_FULL_THREE_SLOT_BONUS_PTS: Final[float] = 0.6
+_WAR_MISSING_SMALL_SPELL_PENALTY_PTS: Final[float] = 2.5
+_WAR_WEAK_AIR_PENALTY_PTS: Final[float] = 2.2
+_WAR_LOW_CHECKS_PENALTY_PTS: Final[float] = 2.0
 _WAR_FALLBACK_MIN_SCORE: Final[float] = 52.0
 _WAR_FALLBACK_LEVEL_FLOOR: Final[float] = 0.45
 _WAR_FALLBACK_IMPROVE_DELTA: Final[float] = 3.0
@@ -713,6 +716,14 @@ def _war_deck_adj_pts(
             evo_cnt + hc_cnt >= 3
         ):
             adj_pts += _WAR_FULL_THREE_SLOT_BONUS_PTS
+    syn = deck.synergy_report
+    if syn is not None:
+        if any(msg.lower().startswith("deck lacks a small spell") for msg in syn.anti_synergies):
+            adj_pts -= _WAR_MISSING_SMALL_SPELL_PENALTY_PTS
+        if any("weak air defense" in msg.lower() for msg in syn.anti_synergies):
+            adj_pts -= _WAR_WEAK_AIR_PENALTY_PTS
+        if len(syn.checks_passed) <= 4:
+            adj_pts -= _WAR_LOW_CHECKS_PENALTY_PTS
     return adj_pts
 
 

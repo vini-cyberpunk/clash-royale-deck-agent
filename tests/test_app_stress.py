@@ -90,7 +90,7 @@ def test_cold_boot_default_ladder_clean_surface(monkeypatch: pytest.MonkeyPatch)
     assert "Q_set" not in joined_md
     assert "#1 Recommended" in joined_md
     assert any("Details & Matchups" in ex.label for ex in at.expander)
-    assert any("Filters & Options" in ex.label for ex in at.expander)
+    assert any("More options" in ex.label for ex in at.expander)
 
 
 def test_multi_format_switching_and_arena2_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,12 +185,12 @@ def test_infeasible_constraints_and_auto_upgrades(monkeypatch: pytest.MonkeyPatc
     assert "cr-roi-card" in upg_md
     assert "onerror=" not in upg_md.lower()
     # Format bar and Filters drawer stay hidden on Upgrades.
-    assert not any("Filters & Options" in ex.label for ex in at.expander)
+    assert not any("More options" in ex.label for ex in at.expander)
     assert not any(sc.label == "Format" for sc in at.get("segmented_control"))
 
-    # Focus pills switch smoothly between All, Ready Now, and Unlock Decks.
+    # Focus pills switch smoothly between My Decks, Best Overall, and Ready Now.
     focus_pill = next(p for p in at.get("pills") if p.label == "Upgrade focus")
-    focus_pill.set_value("Unlock Decks").run()
+    focus_pill.set_value("Best Overall").run()
     assert not at.exception
     assert "cr-roi-card" in "\n".join(el.value for el in at.markdown)
     focus_pill = next(p for p in at.get("pills") if p.label == "Upgrade focus")
@@ -216,7 +216,7 @@ def test_infeasible_constraints_and_auto_upgrades(monkeypatch: pytest.MonkeyPatc
     arch_ms = next(m for m in at.multiselect if m.label == "Ban Archetypes")
     arch_ms.set_value([a.value for a in DeckArchetype]).run()
     assert not at.exception
-    assert any("No " in w.value for w in at.warning)
+    assert any("no " in w.value.lower() for w in at.warning)
 
     at.session_state["active_view"] = "Upgrades"
     at.run()
@@ -254,7 +254,8 @@ def test_compact_feedback_and_webhook_failure(
 
 def test_coach_and_scout_views(monkeypatch: pytest.MonkeyPatch) -> None:
     at = _make_app(monkeypatch)
-    at.session_state["active_view"] = "Coach & Scout"
+    at.session_state["active_view"] = "Scout & Coach"
+    at.session_state["coach_subview"] = "Ask Coach"
     at.run()
     assert not at.exception
 

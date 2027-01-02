@@ -68,32 +68,20 @@ _FORMAT_LABELS: dict[str, str] = {
     "clan_war": "🛡️ Clan War (4)",
 }
 _BUILD_MODE_LABELS: dict[str, str] = {
-    "smart_mix": "✨ Smart Mix",
-    "pure_meta": "📚 Pure Meta",
-    "my_collection": "🛠️ My Collection",
-}
-_DECK_POOL_LABELS: dict[str, str] = {
-    "proven": "Proven Meta (Recommended for War)",
-    "balanced": "Proven + Emerging",
-    "all": "Allow Experimental / Off-Meta",
-}
-_DECK_POOL_SHORT_LABELS: dict[str, str] = {
-    "proven": "Proven Meta",
-    "balanced": "Proven + Emerging",
-    "all": "Experimental Allowed",
+    "meta_swaps": "📚 Meta + Swaps",
+    "max_level": "🛠️ Max-Level Builder",
 }
 _GOAL_LABELS: dict[str, str] = {
-    "best_overall": "Best Overall (Meta + Levels)",
-    "pure_meta": "Pure Meta (Ignore Low Levels)",
-    "level_safe": "Level-Safe (Max Levels First)",
-    "tournament": "Tournament (Equal Levels)",
+    "balanced": "Balanced",
+    "max_levels": "Max Levels First",
+    "tournament": "Tournament (Lv11)",
 }
 _PERSONALIZATION_LABELS: dict[float, str] = {
     0.0: "Pure Meta",
     0.5: "Balanced w/ My Style",
     1.0: "My Comfort Cards",
 }
-_VIEW_OPTIONS: tuple[str, ...] = ("Decks", "Upgrades", "Coach & Scout")
+_VIEW_OPTIONS: tuple[str, ...] = ("Decks", "Upgrades", "Scout & Coach")
 _RATING_OPTIONS: dict[str, Literal["solid", "decent", "weak"]] = {
     "👍 Solid": "solid",
     "😐 Decent": "decent",
@@ -154,11 +142,11 @@ def _resolve_scoring_mode(
         return ScoringMode.LEVEL_CAPPED, ScoringMode.LEVEL_CAPPED
     if goal_key == "pure_meta":
         return ScoringMode.HIGH_LADDER, ScoringMode.HIGH_LADDER
-    if goal_key == "level_safe":
+    if goal_key in ("max_levels", "level_safe"):
         if game_format is _GameFormat.CLAN_WAR:
             return ScoringMode.LADDER_PUSH, WAR_LEVEL_SAFE_PRESET
         return ScoringMode.LADDER_PUSH, ScoringMode.LADDER_PUSH
-    # "best_overall"
+    # "balanced" (and legacy "best_overall")
     if game_format is _GameFormat.CLAN_WAR:
         return ScoringMode.GENERAL, WAR_BALANCED_PRESET
     return ScoringMode.GENERAL, ScoringMode.GENERAL
@@ -294,10 +282,10 @@ def main() -> None:
     st.session_state.setdefault("use_demo", not bool(get_secret_or_env("CR_API_TOKEN")))
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
     st.session_state.setdefault("_saved_format", "ladder")
-    st.session_state.setdefault("_saved_build_mode", "smart_mix")
-    st.session_state.setdefault("_saved_goal", "best_overall")
+    st.session_state.setdefault("_saved_build_mode", "meta_swaps")
+    st.session_state.setdefault("_saved_goal", "balanced")
     st.session_state.setdefault("_saved_pers", 0.0)
-    st.session_state.setdefault("_saved_expand", False)
+    st.session_state.setdefault("_saved_allow_exp", False)
     st.session_state.setdefault("_saved_seasonal_mode", "together")
     st.session_state.setdefault("_saved_seasonal_boost", 15)
     st.session_state.setdefault("_saved_war_separate", False)
@@ -305,21 +293,28 @@ def main() -> None:
     st.session_state.setdefault("selected_build_mode", st.session_state["_saved_build_mode"])
     st.session_state.setdefault("selected_goal", st.session_state["_saved_goal"])
     st.session_state.setdefault("personalization_strength", st.session_state["_saved_pers"])
-    st.session_state.setdefault("expand_variants", st.session_state["_saved_expand"])
+    st.session_state.setdefault("allow_experimental_decks", st.session_state["_saved_allow_exp"])
     st.session_state.setdefault("seasonal_mode", st.session_state["_saved_seasonal_mode"])
     st.session_state.setdefault("seasonal_level_boost", st.session_state["_saved_seasonal_boost"])
     st.session_state.setdefault(
         "war_keep_current_separate",
         st.session_state["_saved_war_separate"],
     )
-    st.session_state.setdefault("deck_pool_ladder", "balanced")
-    st.session_state.setdefault("deck_pool_seasonal_arena", "balanced")
-    st.session_state.setdefault("deck_pool_clan_war", "proven")
     st.session_state.setdefault("active_view", "Decks")
-    st.session_state.setdefault("coach_subview", "Ask Coach")
-    if st.session_state.pop("_pending_enable_swaps", False):
-        st.session_state["expand_variants"] = True
-        st.session_state["_saved_expand"] = True
+    st.session_state.setdefault("coach_subview", "Opponent Scout")
+    if st.session_state.get("active_view") == "Coach & Scout":
+        st.session_state["active_view"] = "Scout & Coach"
+    legacy_build = str(st.session_state.get("selected_build_mode", "meta_swaps"))
+    if legacy_build in ("smart_mix", "pure_meta"):
+        st.session_state["selected_build_mode"] = "meta_swaps"
+    elif legacy_build == "my_collection":
+        st.session_state["selected_build_mode"] = "max_level"
+    legacy_goal = str(st.session_state.get("selected_goal", "balanced"))
+    if legacy_goal in ("best_overall", "pure_meta"):
+        st.session_state["selected_goal"] = "balanced"
+    elif legacy_goal == "level_safe":
+        st.session_state["selected_goal"] = "max_levels"
+    st.session_state.setdefault("expand_variants", True)
     st.session_state.setdefault("arena1_default_names", [])
     st.session_state.setdefault("arena1_nonce", 0)
     st.session_state.setdefault("war_excl_default_names", [])
@@ -457,13 +452,13 @@ def main() -> None:
     name_to_id = {meta.name: meta.id for meta in CARD_REGISTRY.values()}
     all_card_names = sorted(name_to_id.keys())
 
-    # --- Format Bar & Filters (shown for Decks / Coach & Scout, hidden for overall Upgrades) ---
-    c_flt_hint: Any = None
+    # --- Format Bar & More options (hidden for overall Upgrades) ---
     must_include_names: list[str] = []
     excluded_names: list[str] = []
     excluded_arch_names: list[str] = []
     top_k = 3
-    min_owned_card_level: int | None = None
+    raw_min_owned_level: str | int | None = None
+    allow_experimental = bool(st.session_state["allow_experimental_decks"])
     seasonal_mode = str(
         st.session_state.get("seasonal_mode", st.session_state["_saved_seasonal_mode"])
     )
@@ -482,7 +477,7 @@ def main() -> None:
         st.session_state["_saved_build_mode"] = str(st.session_state["selected_build_mode"])
         st.session_state["_saved_goal"] = str(st.session_state["selected_goal"])
         st.session_state["_saved_pers"] = float(st.session_state["personalization_strength"])
-        st.session_state["_saved_expand"] = bool(st.session_state["expand_variants"])
+        st.session_state["_saved_allow_exp"] = allow_experimental
         st.session_state["_saved_seasonal_mode"] = seasonal_mode
         st.session_state["_saved_seasonal_boost"] = raw_saved_boost
         st.session_state["_saved_war_separate"] = war_keep_separate
@@ -490,12 +485,10 @@ def main() -> None:
         build_mode = str(st.session_state["_saved_build_mode"])
         goal_key = str(st.session_state["_saved_goal"])
         personalization_strength = float(st.session_state["_saved_pers"])
-        expand_variants = bool(st.session_state["_saved_expand"])
-        deck_pool_key = str(
-            st.session_state.get(
-                f"deck_pool_{game_format.value}",
-                "proven" if game_format is GameFormat.CLAN_WAR else "balanced",
-            )
+        deck_pool_key = (
+            "all"
+            if allow_experimental
+            else ("proven" if game_format is GameFormat.CLAN_WAR else "balanced")
         )
     else:
         format_options = list(_FORMAT_LABELS.keys())
@@ -503,8 +496,8 @@ def main() -> None:
             st.session_state["selected_format"] = GameFormat.LADDER.value
         build_options = list(_BUILD_MODE_LABELS.keys())
         if str(st.session_state["selected_build_mode"]) not in build_options:
-            st.session_state["selected_build_mode"] = "smart_mix"
-        c_fmt, c_bld, c_flt_hint = st.columns([2.2, 2.0, 1.4], vertical_alignment="center")
+            st.session_state["selected_build_mode"] = "meta_swaps"
+        c_fmt, c_bld, c_min = st.columns([2.1, 1.9, 1.2], vertical_alignment="center")
         with c_fmt:
             st.segmented_control(
                 "Format",
@@ -526,15 +519,37 @@ def main() -> None:
         if st.session_state["selected_format"] is None:
             st.session_state["selected_format"] = GameFormat.LADDER.value
         if st.session_state["selected_build_mode"] is None:
-            st.session_state["selected_build_mode"] = "smart_mix"
+            st.session_state["selected_build_mode"] = "meta_swaps"
         game_format = GameFormat(str(st.session_state["selected_format"]))
         build_mode = str(st.session_state["selected_build_mode"])
         st.session_state["_saved_format"] = game_format.value
         st.session_state["_saved_build_mode"] = build_mode
+        with c_min:
+            min_opts: list[str | int | None] = (
+                ["auto", None, 13, 14, 15, 16]
+                if game_format is GameFormat.CLAN_WAR
+                else [None, 13, 14, 15, 16]
+            )
+            min_key = f"min_owned_lvl_{game_format.value}"
+            if min_key not in st.session_state or st.session_state[min_key] not in min_opts:
+                st.session_state[min_key] = "auto" if game_format is GameFormat.CLAN_WAR else None
+            raw_min_owned_level = st.selectbox(
+                "Min Lv",
+                options=min_opts,
+                format_func=lambda v: (
+                    "Min Lv: Auto (15+)"
+                    if v == "auto"
+                    else ("Any level" if v is None else f"Min Lv {v}")
+                ),
+                label_visibility="collapsed",
+                key=min_key,
+            )
 
-        with st.expander("⚙️ Filters & Options", expanded=False):
-            g1, g2, g3 = st.columns([1.6, 1.3, 1.1])
-            with g1:
+        with st.expander("More options", expanded=False):
+            m1, m2, m3 = st.columns([1.2, 1.4, 1.4])
+            with m1:
+                if str(st.session_state["selected_goal"]) not in _GOAL_LABELS:
+                    st.session_state["selected_goal"] = "balanced"
                 goal_key = str(
                     st.selectbox(
                         "Goal",
@@ -543,91 +558,10 @@ def main() -> None:
                         key="selected_goal",
                     )
                 )
-            with g2:
-                pers_options = list(_PERSONALIZATION_LABELS.keys())
-                if float(st.session_state["personalization_strength"]) not in pers_options:
-                    st.session_state["personalization_strength"] = 0.0
-                personalization_strength = float(
-                    st.selectbox(
-                        "Playstyle Fit",
-                        options=pers_options,
-                        format_func=lambda v: _PERSONALIZATION_LABELS[v],
-                        key="personalization_strength",
-                    )
-                )
-            with g3:
-                top_k = st.slider(
-                    "Alternatives",
-                    min_value=1,
-                    max_value=5,
-                    value=3,
-                    key=f"top_k_{game_format.value}",
-                )
-
-            if build_mode == "pure_meta":
-                t1, t2, t3 = st.columns([1.4, 1.3, 1.1], vertical_alignment="bottom")
-                with t1:
-                    expand_variants = st.toggle(
-                        "Allow 1-Card Swaps (fills underleveled slots)",
-                        key="expand_variants",
-                    )
-                with t2:
-                    pool_key_name = f"deck_pool_{game_format.value}"
-                    if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
-                        st.session_state[pool_key_name] = (
-                            "proven" if game_format is GameFormat.CLAN_WAR else "balanced"
-                        )
-                    deck_pool_key = str(
-                        st.selectbox(
-                            "Deck Pool / Quality Guard",
-                            options=list(_DECK_POOL_LABELS.keys()),
-                            format_func=lambda k: _DECK_POOL_LABELS[k],
-                            key=pool_key_name,
-                        )
-                    )
-                with t3:
-                    min_owned_card_level = st.selectbox(
-                        "Minimum Card Level (strict)",
-                        options=[None, 13, 14, 15, 16],
-                        index=0,
-                        format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
-                        key=f"min_owned_lvl_{game_format.value}",
-                    )
-            else:
-                expand_variants = bool(st.session_state["expand_variants"])
-                t_pool, t_min = st.columns(2, vertical_alignment="bottom")
-                with t_pool:
-                    pool_key_name = f"deck_pool_{game_format.value}"
-                    if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
-                        st.session_state[pool_key_name] = (
-                            "proven" if game_format is GameFormat.CLAN_WAR else "balanced"
-                        )
-                    deck_pool_key = str(
-                        st.selectbox(
-                            "Deck Pool / Quality Guard",
-                            options=list(_DECK_POOL_LABELS.keys()),
-                            format_func=lambda k: _DECK_POOL_LABELS[k],
-                            key=pool_key_name,
-                        )
-                    )
-                with t_min:
-                    min_owned_card_level = st.selectbox(
-                        "Minimum Card Level (strict)",
-                        options=[None, 13, 14, 15, 16],
-                        index=0,
-                        format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
-                        key=f"min_owned_lvl_{game_format.value}",
-                    )
-                if build_mode == "smart_mix":
-                    st.caption(
-                        "Smart Mix: proven meta + safe 1-card swaps + collection-gap "
-                        "War builder when levels or Min Card Level require it."
-                    )
-                else:
-                    st.caption(
-                        "My Collection: custom disjoint builder prioritizing your "
-                        "highest-level and comfort cards."
-                    )
+            with m2:
+                must_include_names = st.multiselect("Must-Include Cards", options=all_card_names)
+            with m3:
+                excluded_names = st.multiselect("Ban Cards", options=all_card_names)
 
             if game_format is GameFormat.SEASONAL_ARENA:
                 sc1, sc2 = st.columns([2, 1])
@@ -655,30 +589,52 @@ def main() -> None:
                     seasonal_boost = int(raw_boost) if raw_boost is not None else None
                 st.session_state["_saved_seasonal_mode"] = seasonal_mode
                 st.session_state["_saved_seasonal_boost"] = raw_boost
-            elif game_format is GameFormat.CLAN_WAR:
-                war_keep_separate = st.toggle(
-                    "Keep my current in-game deck separate from War",
-                    key="war_keep_current_separate",
-                )
-                st.session_state["_saved_war_separate"] = war_keep_separate
 
-            f1, f2, f3 = st.columns(3)
-            with f1:
-                must_include_names = st.multiselect("Must-Include Cards", options=all_card_names)
-            with f2:
-                excluded_names = st.multiselect("Ban Cards", options=all_card_names)
-            with f3:
-                excluded_arch_names = st.multiselect(
-                    "Ban Archetypes",
-                    options=[arch.value for arch in DeckArchetype],
-                )
+            with st.expander("Advanced", expanded=False):
+                a1, a2 = st.columns(2)
+                with a1:
+                    pers_options = list(_PERSONALIZATION_LABELS.keys())
+                    if float(st.session_state["personalization_strength"]) not in pers_options:
+                        st.session_state["personalization_strength"] = 0.0
+                    personalization_strength = float(
+                        st.selectbox(
+                            "Playstyle Fit",
+                            options=pers_options,
+                            format_func=lambda v: _PERSONALIZATION_LABELS[v],
+                            key="personalization_strength",
+                        )
+                    )
+                with a2:
+                    excluded_arch_names = st.multiselect(
+                        "Ban Archetypes",
+                        options=[arch.value for arch in DeckArchetype],
+                    )
+                b1, b2 = st.columns(2)
+                with b1:
+                    allow_experimental = st.toggle(
+                        "Allow experimental decks",
+                        key="allow_experimental_decks",
+                    )
+                with b2:
+                    if game_format is GameFormat.CLAN_WAR:
+                        war_keep_separate = st.toggle(
+                            "Keep my current in-game deck separate from War",
+                            key="war_keep_current_separate",
+                        )
+                        st.session_state["_saved_war_separate"] = war_keep_separate
 
         goal_key = str(st.session_state["selected_goal"])
         personalization_strength = float(st.session_state["personalization_strength"])
-        expand_variants = bool(st.session_state["expand_variants"])
+        allow_experimental = bool(st.session_state["allow_experimental_decks"])
+        deck_pool_key = (
+            "all"
+            if allow_experimental
+            else ("proven" if game_format is GameFormat.CLAN_WAR else "balanced")
+        )
         st.session_state["_saved_goal"] = goal_key
         st.session_state["_saved_pers"] = personalization_strength
-        st.session_state["_saved_expand"] = expand_variants
+        st.session_state["_saved_allow_exp"] = allow_experimental
+    expand_variants = True
     is_arena2_only = game_format is GameFormat.SEASONAL_ARENA and seasonal_mode == "arena2_only"
     effective_min_card_level = seasonal_boost if is_arena2_only else None
     slot_min_card_levels = (
@@ -801,6 +757,22 @@ def main() -> None:
     }
     target_int = max(11, min(16, round(playstyle.target_level)))
     maxed_count = sum(1 for lv in player_levels.values() if lv >= target_int)
+    lv15_plus_count = sum(1 for lv in player_levels.values() if lv >= 15)
+    min_lv_auto_applied = False
+    if raw_min_owned_level == "auto":
+        if (
+            game_format is GameFormat.CLAN_WAR
+            and target_int >= 15
+            and lv15_plus_count >= 36
+        ):
+            min_owned_card_level: int | None = 15
+            min_lv_auto_applied = True
+        else:
+            min_owned_card_level = None
+    elif raw_min_owned_level is None:
+        min_owned_card_level = None
+    else:
+        min_owned_card_level = int(raw_min_owned_level)
     icon_map = build_player_icon_map(player)
 
     player_fingerprint = compute_player_fingerprint(player)
@@ -856,23 +828,19 @@ def main() -> None:
     deck_pool_mode = DeckPoolMode(deck_pool_key)
     synthesized_fallback_only = (
         game_format is GameFormat.CLAN_WAR
-        and build_mode == "smart_mix"
+        and build_mode == "meta_swaps"
         and min_owned_card_level is None
     )
 
     effective_pers = (
         max(0.35, personalization_strength)
-        if build_mode == "my_collection"
+        if build_mode == "max_level"
         else personalization_strength
     )
-    use_swaps = (
-        expand_variants
-        if build_mode == "pure_meta"
-        else True
-    )
-    use_custom_synth = build_mode in ("smart_mix", "my_collection")
-    use_disjoint_war_synth = use_custom_synth and effective_num_decks >= 2 and (
-        build_mode == "my_collection"
+    use_swaps = True
+    use_custom_synth = True
+    use_disjoint_war_synth = effective_num_decks >= 2 and (
+        build_mode == "max_level"
         or min_owned_card_level is not None
         or game_format is GameFormat.CLAN_WAR
     )
@@ -949,15 +917,15 @@ def main() -> None:
                                     DeckArchetype(a) for a in excluded_archs
                                 ),
                                 num_decks=effective_num_decks,
-                                max_chains=10 if build_mode == "my_collection" else 6,
-                                comfort_weight=0.28 if build_mode == "my_collection" else 0.16,
-                                max_pool_decks=48 if build_mode == "my_collection" else 32,
+                                max_chains=10 if build_mode == "max_level" else 6,
+                                comfort_weight=0.28 if build_mode == "max_level" else 0.16,
+                                max_pool_decks=48 if build_mode == "max_level" else 32,
                             ):
                                 cset = frozenset(cd.card_ids)
                                 if cset not in seen_custom_sets:
                                     seen_custom_sets.add(cset)
                                     custom_decks.append(cd)
-                    total_custom_cap = 36 if build_mode == "my_collection" else 20
+                    total_custom_cap = 36 if build_mode == "max_level" else 20
                     per_level_cap = max(
                         1, (total_custom_cap + len(expand_levels) - 1) // len(expand_levels)
                     )
@@ -976,9 +944,9 @@ def main() -> None:
                             excluded_archetypes=frozenset(
                                 DeckArchetype(a) for a in excluded_archs
                             ),
-                            max_swaps=3 if build_mode == "my_collection" else 2,
+                            max_swaps=3 if build_mode == "max_level" else 2,
                             max_custom_decks=per_level_cap,
-                            comfort_weight=0.28 if build_mode == "my_collection" else 0.16,
+                            comfort_weight=0.28 if build_mode == "max_level" else 0.16,
                         ):
                             cset = frozenset(cd.card_ids)
                             if (
@@ -1102,16 +1070,12 @@ def main() -> None:
     if top_sol is not None:
         st.session_state["last_active_decks"] = tuple(top_sol.decks)
     best_score_label = f"{top_sol.set_score.total_score:.0f}/100" if top_sol else "No match"
-    if c_flt_hint is not None:
-        with c_flt_hint:
-            active_filters_note = (
-                f"{_GOAL_LABELS[goal_key]} · {_DECK_POOL_SHORT_LABELS[deck_pool_key]}"
-            )
-            if build_mode == "pure_meta" and expand_variants:
-                active_filters_note += " · Swaps On"
-            if effective_excluded_ids or must_include_ids or excluded_archs:
-                active_filters_note += " · Custom Bans"
-            st.caption(active_filters_note)
+    min_lv_chip = (
+        f'<span class="cr-kpi-chip">Min Lv: <strong>{min_owned_card_level}+'
+        f'{" (Auto)" if min_lv_auto_applied else ""}</strong></span>'
+        if min_owned_card_level is not None
+        else ""
+    )
 
     score_lbl = "Deck Score" if effective_num_decks == 1 else "Lineup Score"
     st.markdown(
@@ -1119,6 +1083,7 @@ def main() -> None:
         f'<span class="cr-kpi-chip">👤 <strong>{safe_player}</strong></span>'
         f'<span class="cr-kpi-chip">🏆 <strong>{player.trophies:,}</strong></span>'
         f'<span class="cr-kpi-chip">Lv{target_int}: <strong>{maxed_count}</strong> maxed</span>'
+        f"{min_lv_chip}"
         f'<span class="cr-kpi-chip">{score_lbl}: <strong>{best_score_label}</strong></span>'
         "</div>",
         unsafe_allow_html=True,
@@ -1150,14 +1115,14 @@ def main() -> None:
                         f"**Lv{min_owned_card_level}+**"
                         + (" (after bans)" if excl_set else "")
                         + f", but {format_label} needs **{required_cards} unique cards** — "
-                        "lower **Minimum Card Level**, loosen bans, or switch format."
+                        "lower **Min Lv**, loosen bans, or switch format."
                     )
                 else:
                     st.warning(
                         f"You have **{eligible_at_min_lvl}** cards at "
                         f"**Lv{min_owned_card_level}+**, but no {format_label} met role & "
-                        "archetype constraints. Try **My Collection** mode, loosen bans, or "
-                        "lower **Minimum Card Level**."
+                        "archetype constraints. Try **Max-Level Builder** mode, loosen bans, or "
+                        "lower **Min Lv**."
                     )
             else:
                 _render_recovery_hint(
@@ -1331,18 +1296,18 @@ def main() -> None:
                 )
 
     else:
-        # --- Coach & Scout combined view ---
-        if str(st.session_state["coach_subview"]) not in ("Ask Coach", "Opponent Scout"):
-            st.session_state["coach_subview"] = "Ask Coach"
+        # --- Scout & Coach combined view ---
+        if str(st.session_state["coach_subview"]) not in ("Opponent Scout", "Ask Coach"):
+            st.session_state["coach_subview"] = "Opponent Scout"
         st.segmented_control(
             "Tool",
-            options=["Ask Coach", "Opponent Scout"],
+            options=["Opponent Scout", "Ask Coach"],
             selection_mode="single",
             label_visibility="collapsed",
             key="coach_subview",
         )
         if st.session_state["coach_subview"] is None:
-            st.session_state["coach_subview"] = "Ask Coach"
+            st.session_state["coach_subview"] = "Opponent Scout"
 
         if st.session_state["coach_subview"] == "Ask Coach":
             from cr_agent.profiler.loss_diagnosis import diagnose_recent_losses
@@ -1408,17 +1373,13 @@ def main() -> None:
 
                         coach_pool_by_format = {
                             GameFormat.LADDER: DeckPoolMode(
-                                str(st.session_state.get("deck_pool_ladder", "balanced"))
+                                "all" if allow_experimental else "balanced"
                             ),
                             GameFormat.SEASONAL_ARENA: DeckPoolMode(
-                                str(
-                                    st.session_state.get(
-                                        "deck_pool_seasonal_arena", "balanced"
-                                    )
-                                )
+                                "all" if allow_experimental else "balanced"
                             ),
                             GameFormat.CLAN_WAR: DeckPoolMode(
-                                str(st.session_state.get("deck_pool_clan_war", "proven"))
+                                "all" if allow_experimental else "proven"
                             ),
                         }
                         tools = CoachTools(
@@ -1465,7 +1426,7 @@ def main() -> None:
                 "Counter an opponent's **#TAG** pool or **one specific deck** "
                 "(paste link or pick 8 cards). Friendly mode removes all card & tower level bias."
             )
-            sc_c1, sc_c2 = st.columns(2)
+            sc_c1, sc_c2, sc_c3 = st.columns(3)
             with sc_c1:
                 scout_target_mode = st.radio(
                     "Target",
@@ -1486,7 +1447,6 @@ def main() -> None:
                     horizontal=True,
                     key="scout_format",
                 )
-            sc_c3, sc_c4 = st.columns(2)
             with sc_c3:
                 scout_level_rules = st.radio(
                     "Level Rules",
@@ -1499,18 +1459,8 @@ def main() -> None:
                     horizontal=True,
                     key="scout_level_rules",
                 )
-            with sc_c4:
-                scout_counter_focus = st.radio(
-                    "Counter Focus",
-                    options=["hard", "balanced"],
-                    format_func=lambda v: (
-                        "Hard Counter (Max Win %)" if v == "hard" else "Balanced (Win % + Meta)"
-                    ),
-                    horizontal=True,
-                    key="scout_counter_focus",
-                )
             friendly_lv11 = scout_level_rules == "friendly"
-            counter_weight = 0.85 if scout_counter_focus == "hard" else 0.65
+            counter_weight = 0.85
             id_to_name = {meta.id: meta.name for meta in CARD_REGISTRY.values()}
 
             active_dossier: OpponentDossier | None = None
@@ -1746,20 +1696,9 @@ def main() -> None:
 
             if active_dossier is not None:
                 scout_num_decks = 4 if scout_format == "duel" else 1
-                scout_top_k = 1
-                if scout_num_decks == 1:
-                    if not (1 <= int(st.session_state["scout_top_k"]) <= 5):
-                        st.session_state["scout_top_k"] = 3
-                    scout_top_k = int(
-                        st.slider(
-                            "Counter Options",
-                            min_value=1,
-                            max_value=5,
-                            key="scout_top_k",
-                        )
-                    )
+                scout_top_k = 3 if scout_num_decks == 1 else 1
                 scout_pool_mode = (
-                    DeckPoolMode(str(st.session_state.get("deck_pool_clan_war", "proven")))
+                    DeckPoolMode("all" if allow_experimental else "proven")
                     if scout_num_decks == 4
                     else deck_pool_mode
                 )

@@ -328,7 +328,16 @@ def _rank_form_unlocks(
         cur_lvl = owned.normalized_level or 0
         r_norm = math.sqrt(min(1.0, raw / max_raw)) if max_raw > 0.0 else 0.0
         b_norm = min(1.0, arch_count / 8.0)
-        score = round(100.0 * (0.75 * r_norm + 0.25 * b_norm), 1)
+        playable_floor = max(1, target_int - 1)
+        if cur_lvl >= target_int:
+            lvl_factor = 1.0
+        elif cur_lvl >= playable_floor:
+            lvl_factor = 0.95
+        elif cur_lvl == playable_floor - 1:
+            lvl_factor = 0.65
+        else:
+            lvl_factor = 0.35
+        score = round(100.0 * lvl_factor * (0.75 * r_norm + 0.25 * b_norm), 1)
         results.append(
             FormUnlockROI(
                 card_id=cid,
@@ -648,15 +657,33 @@ def compute_upgrade_roadmap(
 
     max_roi_100k = max((m[1] for m in raw_roi_metrics.values()), default=1.0) or 1.0
     max_ps_weight = max(card_playstyle_weight.values(), default=1.0) or 1.0
+    has_playable_step_cand = any(r.current_level + 1 >= playable_floor for r in all_rois)
 
     for roi in all_rois:
         cid = roi.card_id
         _, roi_100k = raw_roi_metrics[cid]
         val_norm = math.sqrt(min(1.0, roi_100k / max_roi_100k))
-        ready_boost = 0.15 if roi.next_step_ready else 0.0
-        bp_next_boost = min(0.15, 0.08 * len(roi.breakpoints_next_step))
+        ready_boost = 0.14 if roi.next_step_ready else 0.0
+        bp_next_boost = min(0.16, 0.08 * len(roi.breakpoints_next_step))
+        unlock_boost = min(0.16, 0.04 * roi.newly_playable_decks) + min(
+            0.20, 0.10 * roi.newly_playable_next_step
+        )
+        # On high-level accounts, don't let cheap Lv11->12/12->13 steps with 0 unlocks
+        # crowd out upgrades that actually bring cards into playable range.
+        play_factor = (
+            0.25
+            if (has_playable_step_cand and roi.current_level + 1 < playable_floor)
+            else 1.0
+        )
+        val_red_factor = 0.65 if roi.redundancy_note is not None else 1.0
         val_score = round(
-            min(100.0, 100.0 * (0.72 * val_norm + ready_boost + bp_next_boost)),
+            min(
+                100.0,
+                100.0
+                * play_factor
+                * val_red_factor
+                * (0.64 * val_norm + ready_boost + bp_next_boost + unlock_boost),
+            ),
             1,
         )
         bp_fix_note = (
@@ -728,12 +755,25 @@ def compute_upgrade_roadmap(
             owned.rarity, cur_lvl, target_int, owned_copies=owned.count or 0
         )
         next_ready = cost.copies_needed_next > 0 and cost.copies_short_next == 0
+        n_play_cid = hard_playable.get(cid, 0)
+        red_note_cid = _card_redundancy_note(cid, cards_by_id, playable_floor)
+        shortage_factor = (
+            1.0
+            if (n_play_cid > 0 or bp_next or next_ready)
+            else (1.0 / (1.0 + 0.0012 * cost.copies_short_next))
+        )
+        act_red_factor = 0.60 if red_note_cid is not None else 1.0
         urgency = (
-            (deficit**1.3) * card_sens * (1.0 + 0.30 * (cnt - 1))
-            + 2.4 * len(bp_next)
-            + 1.0 * len(bp_all)
-            + (1.5 if get_card_metadata(cid).is_win_condition and deficit >= 2.0 else 0.0)
-            + (0.8 if next_ready else 0.0)
+            (
+                (deficit**1.3) * card_sens * (1.0 + 0.30 * (cnt - 1))
+                + 2.4 * len(bp_next)
+                + 1.0 * len(bp_all)
+                + 1.6 * math.sqrt(n_play_cid)
+                + (1.5 if get_card_metadata(cid).is_win_condition and deficit >= 2.0 else 0.0)
+                + (1.4 if next_ready else 0.0)
+            )
+            * shortage_factor
+            * act_red_factor
         ) / max(0.35, (cost.gold_next / 100_000.0) ** 0.35)
         active_raw_map[cid] = urgency
 
@@ -796,9 +836,26 @@ def compute_upgrade_roadmap(
         )
 
     all_rois.sort(key=_card_overall_sort_key, reverse=True)
+    has_non_redundant_ready = any(
+        (r.redundancy_note is None or r.newly_playable_decks > 0)
+        for r in all_rois
+        if r.next_step_ready
+    )
     ready_now = sorted(
         (r for r in all_rois if r.next_step_ready),
-        key=_card_overall_sort_key,
+        key=lambda r: (
+            0
+            if (
+                not has_non_redundant_ready
+                or r.redundancy_note is None
+                or r.newly_playable_decks > 0
+            )
+            else -1,
+            1 if (r.current_level + 1 >= playable_floor) else 0,
+            r.newly_playable_next_step,
+            r.newly_playable_decks,
+            *_card_overall_sort_key(r),
+        ),
         reverse=True,
     )
     deck_unlocks = sorted(

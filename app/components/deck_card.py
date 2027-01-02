@@ -153,7 +153,13 @@ def render_deck_card_html(
     )
 
     wr_html = ""
-    if est_meta_wr is not None:
+    show_wr_pill = est_meta_wr is not None and not (
+        deck.level_score >= 0.90
+        and deck.meta_score >= 0.70
+        and deck.source_label == "meta"
+        and est_meta_wr < 0.47
+    )
+    if show_wr_pill and est_meta_wr is not None:
         wr_pct = round(est_meta_wr * 100)
         wr_cls = "ok" if wr_pct >= 50 else ("warn" if wr_pct >= 42 else "bad")
         wr_html = f'<span class="cr-wr-pill {wr_cls}">Est. {wr_pct}% vs meta</span>'

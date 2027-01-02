@@ -1146,10 +1146,11 @@ def _build_residual_deck(
 
     # Reserve scarce roles AND Evolutions/Heroes so Deck 1 never starves Decks 2..4.
     total_wc = len(pools["wc"])
-    total_spells = len({*pools["small_spell"], *pools["big_spell"]})
+    total_small_spells = len(pools["small_spell"])
     total_air = len(pools["air_def"])
     wc_cap = 1 if (rem_decks > 1 and total_wc <= rem_decks) else 2
-    spell_cap = 2 if (rem_decks > 1 and total_spells <= 2 * rem_decks) else 3
+    small_spell_cap = 1 if (rem_decks > 1 and total_small_spells <= rem_decks + 1) else 2
+    spell_cap = 2 if strict_pass <= 1 else 3
     air_cap = 2 if (rem_decks > 1 and total_air <= 2 * rem_decks) else 4
 
     rem_evos_avail = len(residual_set & evo_ids)
@@ -1169,6 +1170,12 @@ def _build_residual_deck(
             return False
         flags = _deck_role_bucket_flags(cards)
         if flags["wc"] < 1 or (flags["small_spell"] + flags["big_spell"]) < 1:
+            return False
+        if strict_pass <= 1 and total_small_spells >= 1 and flags["small_spell"] < 1:
+            return False
+        if strict_pass <= 1 and (flags["small_spell"] + flags["big_spell"]) > spell_cap:
+            return False
+        if strict_pass == 0 and rem_decks > 1 and flags["small_spell"] > small_spell_cap:
             return False
         if flags["air_def"] < min_air_req:
             return False
@@ -1393,6 +1400,13 @@ def _build_residual_deck(
                         meta.is_spell
                         and (flags["small_spell"] + flags["big_spell"]) >= spell_cap
                         and strict_pass < 2
+                    ):
+                        continue
+                    if (
+                        cid in _DAMAGING_SMALL_SPELLS
+                        and flags["small_spell"] >= small_spell_cap
+                        and rem_decks > 1
+                        and strict_pass == 0
                     ):
                         continue
                     if meta.is_air_defense and flags["air_def"] >= air_cap and strict_pass < 2:

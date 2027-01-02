@@ -1083,3 +1083,138 @@ def test_path_a_residual_repair_never_swaps_cycle_for_heavy_card() -> None:
             assert heavy not in chosen_cards, (
                 f"Path A leaked {get_card_metadata(heavy).name} into cycle slot"
             )
+
+
+def test_advisor_demotes_low_level_hero_and_redundant_ready_now() -> None:
+    """Hero unlocks favor playable cards over Lv13; Best Value/Ready Now skip dead low levels."""
+    from cr_agent.models import PlayerProfile
+    from cr_agent.optimizer.advisor import compute_upgrade_roadmap
+    from cr_agent.profiler import profile_playstyle
+
+    base_a = (26000021, 26000014, 27000000, 26000001, 26000030, 26000010, 28000000, 28000015)
+    base_b = (26000021, 26000023, 27000000, 26000001, 26000030, 26000061, 28000000, 28000011)
+    decks = [
+        MetaDeck(
+            deck_id="da",
+            name="A",
+            card_ids=base_a,
+            wins=150,
+            matches=250,
+            required_hero_card_ids=(28000015,),
+        ),
+        MetaDeck(
+            deck_id="db",
+            name="B",
+            card_ids=base_b,
+            wins=180,
+            matches=300,
+            required_hero_card_ids=(26000023,),
+        ),
+    ]
+    offsets = {"common": 0, "rare": 2, "epic": 5, "legendary": 8, "champion": 10}
+    rarity_map = {
+        26000021: "rare",
+        26000014: "rare",
+        27000000: "common",
+        26000001: "common",
+        26000030: "common",
+        26000010: "common",
+        28000000: "rare",
+        28000015: "epic",
+        26000023: "legendary",
+        26000061: "legendary",
+        28000011: "legendary",
+    }
+    lvl_map = {
+        26000021: 16,
+        26000014: 16,
+        27000000: 16,
+        26000001: 16,
+        26000030: 16,
+        26000010: 14,
+        28000000: 16,
+        28000015: 16,
+        26000023: 13,
+        26000061: 11,
+        28000011: 16,
+    }
+    cards = [
+        {
+            "id": cid,
+            "name": f"C{cid}",
+            "level": max(1, lvl - offsets[rarity_map[cid]]),
+            "maxLevel": 16 - offsets[rarity_map[cid]],
+            "rarity": rarity_map[cid],
+            "count": 10000,
+        }
+        for cid, lvl in lvl_map.items()
+    ]
+    player = PlayerProfile.model_validate(
+        {
+            "tag": "#ADVTEST",
+            "name": "AdvTester",
+            "expLevel": 60,
+            "kingTowerLevel": 16,
+            "trophies": 12000,
+            "bestTrophies": 12000,
+            "wins": 100,
+            "losses": 100,
+            "battleCount": 200,
+            "cards": cards,
+            "supportCards": [
+                {
+                    "id": 159000000,
+                    "name": "Tower Princess",
+                    "level": 16,
+                    "maxLevel": 16,
+                    "rarity": "common",
+                }
+            ],
+        }
+    )
+    rm = compute_upgrade_roadmap(decks, player, profile_playstyle(player, []), top_n=5)
+    assert rm.hero_unlocks[0].card_id == 28000015
+    assert rm.best_value_upgrades[0].card_id == 26000010
+    assert rm.ready_now_upgrades[0].card_id == 26000010
+
+
+def test_deck_card_hides_skewed_wr_pill_only_for_maxed_proven_meta() -> None:
+    """Hide misleading <47% Est. pill on maxed proven meta decks; keep on underleveled decks."""
+    pytest.importorskip("streamlit")
+    import sys
+
+    if str(_REPO_ROOT / "app") not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT / "app"))
+    from components.deck_card import render_deck_card_html
+
+    from cr_agent.domain.cards import DeckArchetype
+    from cr_agent.scoring.evaluator import DeckScoreBreakdown
+
+    card_ids = (26000021, 26000014, 27000000, 26000001, 26000030, 26000010, 28000000, 28000011)
+    maxed_bd = DeckScoreBreakdown(
+        deck_id="d_meta",
+        name="Meta Test",
+        card_ids=card_ids,
+        tower_troop_id=159000000,
+        archetype=DeckArchetype.CYCLE,
+        avg_elixir=2.6,
+        smoothed_win_rate=0.55,
+        weighted_deficit=0.0,
+        meta_score=0.90,
+        level_score=1.0,
+        evo_tower_score=1.0,
+        affinity_score=0.0,
+        synergy_score=0.60,
+        total_score=88.0,
+        source_label="meta",
+        adoption_tier="proven",
+        matches=500,
+    )
+    low_bd = maxed_bd.model_copy(update={"level_score": 0.60})
+    plv = dict.fromkeys(card_ids, 16)
+    tlv = {159000000: 16}
+
+    html_maxed = render_deck_card_html(maxed_bd, card_ids, plv, tlv, {}, est_meta_wr=0.45)
+    html_low = render_deck_card_html(low_bd, card_ids, plv, tlv, {}, est_meta_wr=0.31)
+    assert "Est. 45% vs meta" not in html_maxed
+    assert "Est. 31% vs meta" in html_low

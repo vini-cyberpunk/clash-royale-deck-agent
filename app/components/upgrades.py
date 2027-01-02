@@ -12,12 +12,9 @@ from components.data import prefetch_image_urls, resolve_image_url
 if TYPE_CHECKING:
     from cr_agent.optimizer.advisor import CardUpgradeROI, FormUnlockROI, UpgradeRoadmap
 _UPGRADE_FILTER_OPTIONS: tuple[str, ...] = (
-    "For My Decks",
-    "Best Value",
-    "My Playstyle",
-    "All",
+    "My Decks",
+    "Best Overall",
     "Ready Now",
-    "Unlock Decks",
 )
 
 
@@ -184,43 +181,35 @@ def render_upgrades_view(
 
     st.markdown("#### 1. Smart Upgrade Guide")
     st.caption(
-        "Switch between upgrades for your active decks, best marginal Gold ROI (+1 level), "
-        "your playstyle & mastery, or global meta staples."
+        "Prioritizes high-impact upgrades for your active decks, overall account versatility, "
+        "and non-redundant cards ready to upgrade now."
     )
+    if st.session_state.get("upgrade_focus_filter") not in _UPGRADE_FILTER_OPTIONS:
+        st.session_state["upgrade_focus_filter"] = (
+            "My Decks" if roadmap.active_deck_upgrades else "Best Overall"
+        )
     selected_filter = st.pills(
         "Upgrade focus",
         options=list(_UPGRADE_FILTER_OPTIONS),
-        default="For My Decks" if roadmap.active_deck_upgrades else "All",
         selection_mode="single",
         label_visibility="collapsed",
         key="upgrade_focus_filter",
     )
-    active_filter = str(selected_filter) if selected_filter in _UPGRADE_FILTER_OPTIONS else "All"
+    active_filter = (
+        str(selected_filter) if selected_filter in _UPGRADE_FILTER_OPTIONS else "Best Overall"
+    )
 
-    if active_filter == "For My Decks":
+    if active_filter == "My Decks":
         displayed = roadmap.active_deck_upgrades
         empty_msg = (
             "Your active/recommended deck cards are already at target level! "
-            "Try **Best Value** or **My Playstyle**."
+            "Check **Best Overall** or **Ready Now**."
         )
-    elif active_filter == "Best Value":
-        displayed = roadmap.best_value_upgrades
-        empty_msg = "No upgradeable cards found for Gold ROI ranking."
-    elif active_filter == "My Playstyle":
-        displayed = roadmap.playstyle_upgrades
-        empty_msg = "No playstyle-aligned upgrade candidates found."
     elif active_filter == "Ready Now":
         displayed = roadmap.ready_now_upgrades
         empty_msg = (
             "No tracked meta card has enough copies for its next level yet. "
-            "Switch to **Best Value** or **All** to plan which cards to request or focus."
-        )
-    elif active_filter == "Unlock Decks":
-        displayed = roadmap.deck_unlock_upgrades
-        empty_msg = (
-            f"No single card is blocking a Lv{roadmap.playable_floor}+ or "
-            f"Lv{roadmap.target_level:.0f} deck yet — invest in **For My Decks** or "
-            "**Best Value** first."
+            "Switch to **Best Overall** to plan which cards to request or focus."
         )
     else:
         displayed = roadmap.card_upgrades

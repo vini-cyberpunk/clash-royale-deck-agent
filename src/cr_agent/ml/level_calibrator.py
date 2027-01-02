@@ -189,7 +189,7 @@ class LevelCalibratorModel:
         *,
         target_level: int = 16,
         min_card_level: int | None = None,
-        max_opponents: int = 16,
+        max_opponents: int = 80,
     ) -> float | None:
         """Estimate real-level expected win rate vs. top meta decks by match volume."""
         if not meta_decks:
