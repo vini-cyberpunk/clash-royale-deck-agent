@@ -112,6 +112,36 @@ _CHAT_STARTER_PROMPTS: tuple[str, ...] = (
 )
 
 
+def _filter_meta_by_pool_mode(
+    decks: list[Any],
+    pool_mode: Any,
+    *,
+    min_required: int = 1,
+) -> list[Any]:
+    """Filter meta decks by quality guard tier with graceful fallback."""
+    mode_val = str(getattr(pool_mode, "value", pool_mode))
+    if mode_val == "all" or not decks:
+        return list(decks)
+    if mode_val == "proven":
+        proven = [
+            d
+            for d in decks
+            if d.resolved_adoption_tier == "proven"
+            or (d.resolved_adoption_tier == "unknown" and d.matches >= 40)
+        ]
+        if len(proven) >= min_required:
+            return proven
+    non_exp = [
+        d
+        for d in decks
+        if d.resolved_adoption_tier in ("proven", "emerging")
+        or (d.resolved_adoption_tier == "unknown" and d.matches >= 25)
+    ]
+    if len(non_exp) >= min_required:
+        return non_exp
+    return list(decks)
+
+
 def _resolve_scoring_mode(
     game_format: GameFormat,
     goal_key: str,
@@ -535,10 +565,19 @@ def main() -> None:
 
             t1, t2, t3 = st.columns([1.4, 1.3, 1.1], vertical_alignment="bottom")
             with t1:
-                expand_variants = st.toggle(
-                    "Allow 1-Card Swaps (fills underleveled slots)",
-                    key="expand_variants",
-                )
+                if build_mode == "pure_meta":
+                    expand_variants = st.toggle(
+                        "Allow 1-Card Swaps (fills underleveled slots)",
+                        key="expand_variants",
+                    )
+                else:
+                    st.toggle(
+                        "Allow 1-Card Swaps (always on in Smart Mix / My Collection)",
+                        value=True,
+                        disabled=True,
+                        key="expand_variants_forced",
+                    )
+                    expand_variants = bool(st.session_state["expand_variants"])
             with t2:
                 pool_key_name = f"deck_pool_{game_format.value}"
                 if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
@@ -799,11 +838,18 @@ def main() -> None:
     use_swaps = expand_variants or build_mode in ("smart_mix", "my_collection")
     use_custom_synth = build_mode in ("smart_mix", "my_collection")
     scorer_key = "ml" if scorer is not None else "rules"
+    expand_levels: tuple[int | None, ...] = (
+        tuple(dict.fromkeys(slot_min_card_levels))
+        if slot_min_card_levels is not None
+        else (effective_min_card_level,)
+    )
     synth_cache_key = (
         player_fingerprint,
         selected_corpus,
         build_mode,
+        deck_pool_mode.value,
         effective_min_card_level,
+        slot_min_card_levels,
         must_include_ids,
         effective_excluded_ids,
         excluded_archs,
@@ -817,28 +863,61 @@ def main() -> None:
                 synthesize_custom_decks,
             )
 
+            expansion_base = _filter_meta_by_pool_mode(
+                meta_decks,
+                deck_pool_mode,
+                min_required=effective_num_decks * 2,
+            )
             with st.spinner("Building decks tailored to your collection..."):
-                pool = expand_corpus_with_safe_variants(
-                    meta_decks,
-                    player,
-                    target_level=playstyle.target_level,
-                    min_card_level=effective_min_card_level,
-                )
-                if use_custom_synth:
-                    custom_decks = synthesize_custom_decks(
-                        meta_decks,
+                pool: list[Any] = list(meta_decks)
+                seen_keys: set[tuple[frozenset[int], int]] = {
+                    (frozenset(d.card_ids), d.tower_troop_id) for d in pool
+                }
+                for lvl in expand_levels:
+                    expanded = expand_corpus_with_safe_variants(
+                        expansion_base,
                         player,
-                        playstyle,
-                        synergy_scorer=scorer,
                         target_level=playstyle.target_level,
-                        min_card_level=effective_min_card_level,
-                        must_include_cards=frozenset(must_include_ids),
-                        excluded_cards=frozenset(effective_excluded_ids),
-                        excluded_archetypes=frozenset(DeckArchetype(a) for a in excluded_archs),
-                        max_swaps=3 if build_mode == "my_collection" else 2,
-                        max_custom_decks=36 if build_mode == "my_collection" else 20,
-                        comfort_weight=0.28 if build_mode == "my_collection" else 0.16,
+                        min_card_level=lvl,
                     )
+                    for item in expanded:
+                        if not item.is_substituted:
+                            continue
+                        key = (frozenset(item.card_ids), item.tower_troop_id)
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            pool.append(item)
+                if use_custom_synth:
+                    total_custom_cap = 36 if build_mode == "my_collection" else 20
+                    per_level_cap = max(
+                        1, (total_custom_cap + len(expand_levels) - 1) // len(expand_levels)
+                    )
+                    seen_custom_sets: set[frozenset[int]] = set()
+                    custom_decks: list[Any] = []
+                    for lvl in expand_levels:
+                        for cd in synthesize_custom_decks(
+                            expansion_base,
+                            player,
+                            playstyle,
+                            synergy_scorer=scorer,
+                            target_level=playstyle.target_level,
+                            min_card_level=lvl,
+                            must_include_cards=frozenset(must_include_ids),
+                            excluded_cards=frozenset(effective_excluded_ids),
+                            excluded_archetypes=frozenset(
+                                DeckArchetype(a) for a in excluded_archs
+                            ),
+                            max_swaps=3 if build_mode == "my_collection" else 2,
+                            max_custom_decks=per_level_cap,
+                            comfort_weight=0.28 if build_mode == "my_collection" else 0.16,
+                        ):
+                            cset = frozenset(cd.card_ids)
+                            if (
+                                cset not in seen_custom_sets
+                                and len(custom_decks) < total_custom_cap
+                            ):
+                                seen_custom_sets.add(cset)
+                                custom_decks.append(cd)
                     pool = [*pool, *custom_decks]
                 cache_set(synth_cache, synth_cache_key, pool)
         candidates = synth_cache[synth_cache_key]
@@ -1234,6 +1313,21 @@ def main() -> None:
                     with st.spinner("Thinking through constraints..."):
                         from cr_agent.agent.coach import CoachTools, DeckCoachAgent
 
+                        coach_pool_by_format = {
+                            GameFormat.LADDER: DeckPoolMode(
+                                str(st.session_state.get("deck_pool_ladder", "balanced"))
+                            ),
+                            GameFormat.SEASONAL_ARENA: DeckPoolMode(
+                                str(
+                                    st.session_state.get(
+                                        "deck_pool_seasonal_arena", "balanced"
+                                    )
+                                )
+                            ),
+                            GameFormat.CLAN_WAR: DeckPoolMode(
+                                str(st.session_state.get("deck_pool_clan_war", "proven"))
+                            ),
+                        }
                         tools = CoachTools(
                             player,
                             playstyle,
@@ -1255,7 +1349,7 @@ def main() -> None:
                                 DeckArchetype(a) for a in excluded_archs
                             ),
                             default_expand_variants=expand_variants,
-                            deck_pool_mode=deck_pool_mode,
+                            deck_pool_mode_by_format=coach_pool_by_format,
                         )
                         response = DeckCoachAgent(tools).chat(
                             cleaned,
@@ -1571,18 +1665,28 @@ def main() -> None:
                             key="scout_top_k",
                         )
                     )
+                scout_pool_mode = (
+                    DeckPoolMode(str(st.session_state.get("deck_pool_clan_war", "proven")))
+                    if scout_num_decks == 4
+                    else deck_pool_mode
+                )
+                scout_base_meta = _filter_meta_by_pool_mode(
+                    meta_decks,
+                    scout_pool_mode,
+                    min_required=scout_num_decks * 2,
+                )
                 use_scout_swaps = bool(expand_variants and not friendly_lv11)
                 if use_scout_swaps:
                     from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 
                     scout_pool = expand_corpus_with_safe_variants(
-                        meta_decks,
+                        scout_base_meta,
                         player,
                         target_level=playstyle.target_level,
                         min_card_level=effective_min_card_level,
                     )
                 else:
-                    scout_pool = meta_decks
+                    scout_pool = scout_base_meta
 
                 scout_cache: dict[tuple[Any, ...], CounterLineupResult] = st.session_state[
                     "scout_cache"
@@ -1604,6 +1708,7 @@ def main() -> None:
                     active_dossier.tag,
                     dossier_sig,
                     scout_num_decks,
+                    scout_pool_mode.value,
                     friendly_lv11,
                     counter_weight,
                     target_deck_idx,

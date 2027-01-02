@@ -416,3 +416,230 @@ def test_streamlit_cold_start_defers_heavy_imports() -> None:
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "OK" in proc.stdout
+
+
+def test_war_objective_ranking_preserved_through_top_k_and_coverage_rerank() -> None:
+    """Bug #1: sorting by set_score must not discard War objective_score."""
+    from cr_agent.ml.matchups import ArchetypeMatchup, MatchupReport, rerank_lineups_by_coverage
+
+    # Set A: balanced proven + Evos (72 each, 1 Evo each).
+    #   set_score = 0.70*72 + 0.20*72 + 0.10*100 = 74.80
+    #   War obj (min_w=0.35 + 1.85*4 Evo) = 0.55*72 + 0.35*72 + 10 + 7.4 = 82.20
+    set_a = [
+        _breakdown("a1", tuple(range(1, 9)), DeckArchetype.CYCLE, 72.0, active_evolutions=(1,)),
+        _breakdown("a2", tuple(range(9, 17)), DeckArchetype.BEATDOWN, 72.0, active_evolutions=(9,)),
+        _breakdown("a3", tuple(range(17, 25)), DeckArchetype.BAIT, 72.0, active_evolutions=(17,)),
+        _breakdown("a4", tuple(range(25, 33)), DeckArchetype.SIEGE, 72.0, active_evolutions=(25,)),
+    ]
+    # Set B: disjoint, higher raw set_score (79,79,79,66 -> mean 75.75, min 66, div 1.0
+    #   -> set_score = 76.225 > 74.80!), BUT 0 Evos and weak Deck 4!
+    #   War obj = 0.55*75.75 + 0.35*66 + 10 = 74.7625 << 82.20.
+    set_b = [
+        _breakdown("b1", tuple(range(101, 109)), DeckArchetype.CYCLE, 79.0),
+        _breakdown("b2", tuple(range(109, 117)), DeckArchetype.BEATDOWN, 79.0),
+        _breakdown("b3", tuple(range(117, 125)), DeckArchetype.BAIT, 79.0),
+        _breakdown("b4", tuple(range(125, 133)), DeckArchetype.SIEGE, 66.0),
+    ]
+    sols, status = solve_from_breakdowns(
+        [*set_a, *set_b],
+        OptimizerConfig(
+            game_format=GameFormat.CLAN_WAR,
+            deck_pool_mode=DeckPoolMode.PROVEN,
+            top_k=2,
+        ),
+    )
+    assert status == "OPTIMAL"
+    assert len(sols) == 2
+    assert sols[0].objective_score is not None
+    assert sols[1].objective_score is not None
+    assert sols[0].objective_score > sols[1].objective_score
+    assert {d.deck_id for d in sols[0].decks} == {"a1", "a2", "a3", "a4"}
+    assert sols[0].set_score.total_score < sols[1].set_score.total_score
+
+    # Coverage reranking with equal warnings must still preserve objective_score order.
+    even_rep = MatchupReport(
+        deck_id="even",
+        archetype_matchups=(
+            ArchetypeMatchup(
+                archetype=DeckArchetype.CYCLE,
+                win_probability=0.52,
+                sample_count=2,
+                representative_deck_name="Hog",
+            ),
+        ),
+    )
+    reranked = rerank_lineups_by_coverage(
+        sols,
+        {1: [even_rep] * 4, 2: [even_rep] * 4},
+    )
+    assert {d.deck_id for d in reranked[0].decks} == {"a1", "a2", "a3", "a4"}
+
+
+def test_prune_candidates_protects_pure_meta_against_swap_clones() -> None:
+    """Bug #2: 1-swap clones must not crowd out pure meta cores inside max_candidates."""
+    from cr_agent.optimizer.solver import _prune_candidates_stratified
+
+    pure_meta = [
+        _breakdown(
+            f"meta_{i}",
+            tuple(range(1 + i, 9 + i)),
+            DeckArchetype.CYCLE,
+            80.0 - i * 0.5,
+        )
+        for i in range(6)
+    ]
+    swaps = [
+        _breakdown(
+            f"swap_{i}",
+            tuple(range(101 + i, 109 + i)),
+            DeckArchetype.CYCLE,
+            85.0 - i * 0.1,
+            is_substituted=True,
+            source_label="1-swap",
+        )
+        for i in range(12)
+    ]
+    pruned = _prune_candidates_stratified([*pure_meta, *swaps], max_candidates=10)
+    assert len(pruned) == 10
+    pure_kept = [d for d in pruned if not d.is_substituted]
+    assert len(pure_kept) == 6  # >= 60% reserved -> all 6 pure meta cores survive
+
+
+def test_slot_assigned_respects_min_weight_and_card_overlap_diversity() -> None:
+    """Bug #3: slot-assigned solver honors min_deck_weight and avoids 14/16 clones."""
+    from cr_agent.optimizer.solver import solve_slot_assigned_from_breakdowns
+
+    base_a = tuple(range(1, 9))
+    base_b = tuple(range(9, 17))
+    # 1-card swap clone of base_b (shares 7/8 cards with base_b -> 15/16 total overlap!).
+    clone_b = (9, 10, 11, 12, 13, 14, 15, 99)
+    # Fully distinct pair.
+    alt_a = tuple(range(201, 209))
+    alt_b = tuple(range(209, 217))
+
+    slot0 = [
+        _breakdown("s0_a", base_a, DeckArchetype.CYCLE, 80.0),
+        _breakdown("s0_alt", alt_a, DeckArchetype.BAIT, 72.0),
+    ]
+    slot1 = [
+        _breakdown("s1_b", base_b, DeckArchetype.BEATDOWN, 79.0),
+        _breakdown("s1_clone", clone_b, DeckArchetype.BEATDOWN, 78.5, is_substituted=True),
+        _breakdown("s1_alt", alt_b, DeckArchetype.SIEGE, 71.0),
+    ]
+    sols, status = solve_slot_assigned_from_breakdowns(
+        [slot0, slot1],
+        OptimizerConfig(
+            game_format=GameFormat.SEASONAL_ARENA,
+            num_decks=2,
+            top_k=2,
+            diverse_alternatives=True,
+        ),
+    )
+    assert status == "OPTIMAL"
+    assert len(sols) == 2
+    assert {d.deck_id for d in sols[0].decks} == {"s0_a", "s1_b"}
+    # Card-overlap cap (<= 12/16) blocks the 15/16 clone pair {"s0_a", "s1_clone"}.
+    sol0_cards = {cid for d in sols[0].decks for cid in d.card_ids}
+    sol1_cards = {cid for d in sols[1].decks for cid in d.card_ids}
+    assert len(sol0_cards & sol1_cards) <= 12
+    assert {d.deck_id for d in sols[1].decks} != {"s0_a", "s1_clone"}
+    assert "s0_alt" in {d.deck_id for d in sols[1].decks}
+    assert sols[0].objective_score is not None
+
+    # Honor effective_min_deck_weight: skew_0 blocks bal_1 via card 9, skew_1 blocks bal_0 via
+    # card 1, forcing (bal_0, bal_1)=(70, 70) vs (skew_0, skew_1)=(80, 64).
+    # min_w=0.20 picks (80, 64): 0.70*72 + 0.20*64 = 63.2 > 63.0.
+    # min_w=0.35 picks (70, 70): 0.55*72 + 0.35*64 = 62.0 < 63.0.
+    bal_slots = [
+        [
+            _breakdown("bal_0", tuple(range(1, 9)), DeckArchetype.CYCLE, 70.0),
+            _breakdown("skew_0", (9, 22, 23, 24, 25, 26, 27, 28), DeckArchetype.CYCLE, 80.0),
+        ],
+        [
+            _breakdown("bal_1", tuple(range(9, 17)), DeckArchetype.BEATDOWN, 70.0),
+            _breakdown("skew_1", (1, 30, 31, 32, 33, 34, 35, 36), DeckArchetype.BEATDOWN, 64.0),
+        ],
+    ]
+    old_bal_sols, _ = solve_slot_assigned_from_breakdowns(
+        bal_slots,
+        OptimizerConfig(
+            game_format=GameFormat.SEASONAL_ARENA,
+            num_decks=2,
+            min_deck_weight=0.20,
+        ),
+    )
+    assert {d.deck_id for d in old_bal_sols[0].decks} == {"skew_0", "skew_1"}
+
+    bal_sols, _ = solve_slot_assigned_from_breakdowns(
+        bal_slots,
+        OptimizerConfig(
+            game_format=GameFormat.SEASONAL_ARENA,
+            num_decks=2,
+            min_deck_weight=0.35,
+        ),
+    )
+    assert {d.deck_id for d in bal_sols[0].decks} == {"bal_0", "bal_1"}
+
+
+def test_provenance_schema_gate_tower_boost_and_smoothed_wr() -> None:
+    """Bug #5: refresh gate blocks missing provenance; Tower boost & shrunk WR displayed."""
+    import sys
+
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+    sys.path.insert(0, str(_REPO_ROOT / "app"))
+    from components.deck_card import render_deck_card_html
+
+    import refresh_artifacts as ra
+    from cr_agent.models import PlayerProfile
+    from cr_agent.profiler import profile_playstyle
+    from cr_agent.scoring import evaluate_deck
+
+    tagged_matches = pd.DataFrame(
+        [{"match_id": "m1", "pool": "equal_level", "tag_a": "#A", "tag_b": "#B"}]
+    )
+    missing_cols = pd.DataFrame([{"deck_id": "d1", "matches": 50}])
+    assert any(
+        "missing_provenance_columns" in f
+        for f in ra.validate_corpus_provenance_schema(tagged_matches, missing_cols)
+    )
+    all_unknown = pd.DataFrame(
+        [{"deck_id": "d1", "unique_players": None, "adoption_tier": "unknown"}]
+    )
+    assert "unique_players_all_null" in ra.validate_corpus_provenance_schema(
+        tagged_matches, all_unknown
+    )
+    valid_corpus = pd.DataFrame(
+        [{"deck_id": "d1", "unique_players": 12, "adoption_tier": "proven"}]
+    )
+    assert ra.validate_corpus_provenance_schema(tagged_matches, valid_corpus) == []
+
+    # Tower Troop boost label shows Lv 15↑ when below boost_min_level.
+    bd = _breakdown("t1", tuple(_DECK_PROVEN), DeckArchetype.CYCLE, 72.0)
+    html_out = render_deck_card_html(
+        bd,
+        tuple(_DECK_PROVEN),
+        {cid: 13 for cid in _DECK_PROVEN},
+        {159000000: 13},
+        {},
+        boost_min_level=15,
+    )
+    assert "Tower Princess Lv 15↑" in html_out
+
+    # evaluate_deck uses provenance-shrunk WR for smoothed_win_rate when provenance exists.
+    profile = PlayerProfile.model_validate(
+        json.loads((_REPO_ROOT / "tests" / "fixtures" / "player.json").read_text(encoding="utf-8"))
+    )
+    ps = profile_playstyle(profile, [])
+    one_trick = MetaDeck(
+        deck_id="ot",
+        name="OT",
+        card_ids=tuple(_DECK_PROVEN),
+        wins=24,
+        matches=30,
+        unique_players=1,
+        top_player_share=1.0,
+        adoption_tier="experimental",
+    )
+    res = evaluate_deck(one_trick, profile, ps, meta_percentile=0.2)
+    # Effective N=1, raw WR=0.80 -> (0.80 + 150) / 301 = 0.5010 (far below un-adjusted m=150).
+    assert res.smoothed_win_rate == pytest.approx((0.80 + 150.0) / 301.0, abs=1e-6)

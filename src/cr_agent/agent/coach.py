@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 import httpx
@@ -388,6 +388,7 @@ class CoachTools:
         base_excluded_archetypes: frozenset[DeckArchetype] = frozenset(),
         default_expand_variants: bool = False,
         deck_pool_mode: DeckPoolMode | None = None,
+        deck_pool_mode_by_format: Mapping[GameFormat, DeckPoolMode] | None = None,
     ) -> None:
         self.profile = profile
         self.playstyle = playstyle
@@ -404,6 +405,9 @@ class CoachTools:
         self.base_excluded_archetypes = base_excluded_archetypes
         self.default_expand_variants = default_expand_variants
         self.deck_pool_mode = deck_pool_mode
+        self.deck_pool_mode_by_format = (
+            dict(deck_pool_mode_by_format) if deck_pool_mode_by_format is not None else None
+        )
 
     def fetch_and_profile_player(self, tag: str) -> tuple[PlayerProfile, PlayerPlaystyle]:
         """Fetch live player profile and battlelog via Clash Royale API and re-profile."""
@@ -470,15 +474,16 @@ class CoachTools:
         all_excluded = self.base_excluded_cards | frozenset(int(c) for c in excluded_cards)
         all_must = self.base_must_include_cards | frozenset(int(c) for c in must_include)
         all_excl_arch = self.base_excluded_archetypes | frozenset(excluded_archetypes)
-        resolved_pool_mode = (
-            self.deck_pool_mode
-            if self.deck_pool_mode is not None
-            else (
+        if self.deck_pool_mode_by_format and game_format in self.deck_pool_mode_by_format:
+            resolved_pool_mode = self.deck_pool_mode_by_format[game_format]
+        elif self.deck_pool_mode is not None:
+            resolved_pool_mode = self.deck_pool_mode
+        else:
+            resolved_pool_mode = (
                 DeckPoolMode.PROVEN
                 if game_format is GameFormat.CLAN_WAR
                 else DeckPoolMode.BALANCED
             )
-        )
         return optimize_deck_sets(
             candidates,
             self.profile,

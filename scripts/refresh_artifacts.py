@@ -92,6 +92,28 @@ def _as_finite_float(value: object) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
+def validate_corpus_provenance_schema(
+    matches_df: pd.DataFrame,
+    corpus_df: pd.DataFrame,
+) -> list[str]:
+    """Ensure player-breadth provenance columns exist when raw matches carry player tags."""
+    if matches_df.empty or not {"tag_a", "tag_b"}.issubset(matches_df.columns):
+        return []
+    failures: list[str] = []
+    required_cols = ("unique_players", "adoption_tier")
+    missing = [col for col in required_cols if col not in corpus_df.columns]
+    if missing:
+        failures.append(f"missing_provenance_columns={missing}")
+        return failures
+    if not corpus_df.empty:
+        if corpus_df["unique_players"].isna().all():
+            failures.append("unique_players_all_null")
+        tiers = {str(t).strip().lower() for t in corpus_df["adoption_tier"].dropna().tolist()}
+        if not tiers or tiers == {"unknown"}:
+            failures.append("adoption_tier_all_unknown")
+    return failures
+
+
 def evaluate_quality_gates(
     meta_deck_count: int,
     report: dict[str, Any],
@@ -309,11 +331,14 @@ def refresh_artifacts(
     report = active_train(matches_df, meta_decks, models_dir=models_dir)
 
     meta_deck_count = len(corpus_df)
-    failures = evaluate_quality_gates(
-        meta_deck_count,
-        report,
-        thresholds=thresholds,
-    )
+    failures = [
+        *validate_corpus_provenance_schema(matches_df, corpus_df),
+        *evaluate_quality_gates(
+            meta_deck_count,
+            report,
+            thresholds=thresholds,
+        ),
+    ]
     if failures:
         return RefreshResult(promoted=False, gate_failures=tuple(failures), metadata=None)
 

@@ -872,7 +872,11 @@ def evaluate_deck(
         if deck.substitutions_count > 0
         else (1 if deck.is_substituted else 0)
     )
-    smoothed_wr = empirical_bayes_win_rate(deck.wins, deck.matches)
+    smoothed_wr = (
+        _provenance_shrunk_win_rate(deck)
+        if (deck.unique_players is not None or deck.top_player_share is not None)
+        else empirical_bayes_win_rate(deck.wins, deck.matches)
+    )
     if deck.is_synthesized:
         if _precomputed_synth_meta is not None:
             meta_score = max(0.0, min(1.0, _precomputed_synth_meta))

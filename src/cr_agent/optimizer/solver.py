@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -302,6 +303,7 @@ class OptimizedDeckSet(BaseModel):
     set_score: DeckSetScore
     copy_urls: dict[str, str]
     unique_card_count: int = Field(ge=0)
+    objective_score: float | None = None
 
 
 class OptimizationResult(BaseModel):
@@ -520,16 +522,58 @@ def _filter_candidates(
 def _prune_candidates_stratified(
     candidates: list[DeckScoreBreakdown],
     max_candidates: int,
+    *,
+    score_key: Callable[[DeckScoreBreakdown], float] | None = None,
+    min_pure_meta_frac: float = 0.60,
 ) -> list[DeckScoreBreakdown]:
-    """Keep top-scoring candidates stratified across archetypes for fast CP-SAT solves."""
+    """Keep top-scoring candidates stratified across archetypes while protecting pure meta.
+
+    Reserves at least ``min_pure_meta_frac`` of each archetype quota (and overflow budget)
+    for unmodified meta decks so 1-card swap clones never crowd out genuine meta cores.
+    """
     if len(candidates) <= max_candidates:
         return candidates
+
+    rank_fn: Callable[[DeckScoreBreakdown], float] = (
+        score_key if score_key is not None else lambda b: b.total_score
+    )
+
+    def _is_pure_meta(deck: DeckScoreBreakdown) -> bool:
+        return not deck.is_substituted and not deck.is_synthesized
+
+    def _select_with_pure_reserve(
+        group: Sequence[DeckScoreBreakdown],
+        limit: int,
+    ) -> list[DeckScoreBreakdown]:
+        if limit <= 0 or not group:
+            return []
+        pure = sorted(
+            (d for d in group if _is_pure_meta(d)),
+            key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
+            reverse=True,
+        )
+        variants = sorted(
+            (d for d in group if not _is_pure_meta(d)),
+            key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
+            reverse=True,
+        )
+        if not variants:
+            return pure[:limit]
+        pure_reserve = min(len(pure), math.ceil(limit * min_pure_meta_frac))
+        picked = pure[:pure_reserve]
+        leftover_slots = limit - len(picked)
+        if leftover_slots > 0:
+            rest = sorted(
+                (*pure[pure_reserve:], *variants),
+                key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
+                reverse=True,
+            )
+            picked.extend(rest[:leftover_slots])
+        return picked
 
     by_archetype: dict[DeckArchetype, list[DeckScoreBreakdown]] = defaultdict(list)
     for deck in candidates:
         by_archetype[deck.archetype].append(deck)
-    for group in by_archetype.values():
-        group.sort(key=lambda b: (b.total_score, b.deck_id), reverse=True)
 
     n_groups = max(1, len(by_archetype))
     per_arch_quota = max(1, max_candidates // n_groups)
@@ -537,21 +581,16 @@ def _prune_candidates_stratified(
     selected: list[DeckScoreBreakdown] = []
     selected_ids: set[str] = set()
     for archetype in sorted(by_archetype.keys(), key=lambda a: a.value):
-        for deck in by_archetype[archetype][:per_arch_quota]:
+        for deck in _select_with_pure_reserve(by_archetype[archetype], per_arch_quota):
             if len(selected) >= max_candidates:
                 return selected
             selected.append(deck)
             selected_ids.add(deck.deck_id)
 
-    remaining = sorted(
-        (d for d in candidates if d.deck_id not in selected_ids),
-        key=lambda b: (b.total_score, b.deck_id),
-        reverse=True,
-    )
-    for deck in remaining:
-        if len(selected) >= max_candidates:
-            break
-        selected.append(deck)
+    remaining_budget = max_candidates - len(selected)
+    if remaining_budget > 0:
+        remaining = [d for d in candidates if d.deck_id not in selected_ids]
+        selected.extend(_select_with_pure_reserve(remaining, remaining_budget))
     return selected
 
 
@@ -619,6 +658,21 @@ def _strict_max_shared_decks(n_decks: int) -> int:
     return max(0, n_decks - 2)
 
 
+def _war_deck_adj_pts(
+    deck: DeckScoreBreakdown,
+    cfg: OptimizerConfig,
+    *,
+    pool_has_evos: bool,
+) -> float:
+    adj_pts = _war_provenance_adj_pts(deck)
+    if cfg.balance_evos and pool_has_evos:
+        evo_cnt = min(2, len(deck.active_evolutions))
+        if evo_cnt >= 1:
+            adj_pts += _WAR_EVO_PRESENCE_BONUS_PTS
+        adj_pts += _WAR_EVO_SLOT_BONUS_PTS * evo_cnt
+    return adj_pts
+
+
 def _solve_cp_sat_pool(
     candidates_in: Sequence[DeckScoreBreakdown],
     cfg: OptimizerConfig,
@@ -626,9 +680,20 @@ def _solve_cp_sat_pool(
     from ortools.sat.python import cp_model
 
     n_decks = cfg.effective_num_decks
+    is_war = cfg.game_format is GameFormat.CLAN_WAR and n_decks >= 2
+    in_has_evos = any(bool(d.active_evolutions) for d in candidates_in)
+    prune_score_key: Callable[[DeckScoreBreakdown], float] | None = (
+        (
+            lambda d: d.total_score
+            + 4.0 * _war_deck_adj_pts(d, cfg, pool_has_evos=in_has_evos)
+        )
+        if is_war
+        else None
+    )
     candidates = _prune_candidates_stratified(
         list(candidates_in),
         max(n_decks, cfg.max_candidates),
+        score_key=prune_score_key,
     )
     if len(candidates) < n_decks:
         return [], "INFEASIBLE"
@@ -680,17 +745,11 @@ def _solve_cp_sat_pool(
     mean_units = max(0, 20 - min_units - div_units)
     one_set_pt = 20 * n_decks * _SCORE_SCALE
 
-    is_war = cfg.game_format is GameFormat.CLAN_WAR and n_decks >= 2
     pool_has_evos = any(bool(d.active_evolutions) for d in candidates)
     deck_bonus_ints: list[int] = [0] * len(candidates)
     if is_war:
         for idx, deck in enumerate(candidates):
-            adj_pts = _war_provenance_adj_pts(deck)
-            if cfg.balance_evos and pool_has_evos:
-                evo_cnt = min(2, len(deck.active_evolutions))
-                if evo_cnt >= 1:
-                    adj_pts += _WAR_EVO_PRESENCE_BONUS_PTS
-                adj_pts += _WAR_EVO_SLOT_BONUS_PTS * evo_cnt
+            adj_pts = _war_deck_adj_pts(deck, cfg, pool_has_evos=pool_has_evos)
             deck_bonus_ints[idx] = round(adj_pts * one_set_pt)
 
     objective_terms = (
@@ -797,6 +856,7 @@ def _solve_cp_sat_pool(
             )
             for deck in chosen_decks
         }
+        obj_score = round(float(solver.objective_value) / float(one_set_pt), 4)
         solutions.append(
             OptimizedDeckSet(
                 rank=rank,
@@ -804,6 +864,7 @@ def _solve_cp_sat_pool(
                 set_score=score_deck_set(chosen_decks),
                 copy_urls=copy_urls,
                 unique_card_count=len(unique_cards),
+                objective_score=obj_score,
             )
         )
         previous_sets.append(chosen_indices)
@@ -812,7 +873,13 @@ def _solve_cp_sat_pool(
         if rank < cfg.top_k:
             model.add(sum(x_vars[idx] for idx in chosen_indices) <= n_decks - 1)
 
-    solutions.sort(key=lambda s: s.set_score.total_score, reverse=True)
+    solutions.sort(
+        key=lambda s: (
+            s.objective_score if s.objective_score is not None else s.set_score.total_score,
+            s.set_score.total_score,
+        ),
+        reverse=True,
+    )
     re_ranked = [
         sol.model_copy(update={"rank": rank})
         for rank, sol in enumerate(solutions, start=1)
@@ -1028,10 +1095,14 @@ def solve_slot_assigned_from_breakdowns(
         model.add(sum(var_list) <= effective_max_per_arch * y_var)
         y_vars.append(y_var)
 
+    min_units = round(20.0 * cfg.effective_min_deck_weight)
+    div_units = 2  # 20 * 0.10
+    mean_units = max(0, 20 - min_units - div_units)
+    one_set_pt = 20 * n_slots * _SCORE_SCALE
     objective_terms = (
-        7 * cp_model.LinearExpr.sum(all_q_terms)
-        + (2 * n_slots) * z_var
-        + (100 * _SCORE_SCALE) * sum(y_vars)
+        mean_units * cp_model.LinearExpr.sum(all_q_terms)
+        + (min_units * n_slots) * z_var
+        + (div_units * 100 * _SCORE_SCALE) * sum(y_vars)
     )
     model.maximize(objective_terms)
 
@@ -1049,6 +1120,7 @@ def solve_slot_assigned_from_breakdowns(
         status = cp_model.INFEASIBLE
         status_name = "INFEASIBLE"
         if cfg.diverse_alternatives and seen_any:
+            max_shared_cards = (8 * n_slots) - (8 if n_slots >= 3 else 4)
             rank_lits = []
             for prev_idx, prev_sol in enumerate(solutions):
                 lit = model.new_bool_var(f"strict_slot_div_{rank}_{prev_idx}")
@@ -1057,6 +1129,17 @@ def solve_slot_assigned_from_breakdowns(
                     var for did in prev_deck_ids for var in deck_id_to_vars.get(did, ())
                 ]
                 model.add(sum(overlap_vars) <= strict_overlap).only_enforce_if(lit)
+                prev_cards = {cid for d in prev_sol.decks for cid in d.card_ids}
+                card_overlap_terms = [
+                    len(set(deck.card_ids) & prev_cards) * x_vars[s_idx][d_idx]
+                    for s_idx, pool in enumerate(pruned_slots)
+                    for d_idx, deck in enumerate(pool)
+                    if set(deck.card_ids) & prev_cards
+                ]
+                if card_overlap_terms:
+                    model.add(
+                        cp_model.LinearExpr.sum(card_overlap_terms) <= max_shared_cards
+                    ).only_enforce_if(lit)
                 rank_lits.append(lit)
             model.clear_assumptions()
             for lit in (*active_strict_lits, *rank_lits):
@@ -1116,6 +1199,7 @@ def solve_slot_assigned_from_breakdowns(
             )
             for deck in chosen_decks
         }
+        obj_score = round(float(solver.objective_value) / float(one_set_pt), 4)
         solutions.append(
             OptimizedDeckSet(
                 rank=rank,
@@ -1123,13 +1207,20 @@ def solve_slot_assigned_from_breakdowns(
                 set_score=score_deck_set(chosen_decks),
                 copy_urls=copy_urls,
                 unique_card_count=len(unique_cards),
+                objective_score=obj_score,
             )
         )
 
         if rank < cfg.top_k:
             model.add(sum(chosen_vars) <= n_slots - 1)
 
-    solutions.sort(key=lambda s: s.set_score.total_score, reverse=True)
+    solutions.sort(
+        key=lambda s: (
+            s.objective_score if s.objective_score is not None else s.set_score.total_score,
+            s.set_score.total_score,
+        ),
+        reverse=True,
+    )
     re_ranked = [
         sol.model_copy(update={"rank": rank})
         for rank, sol in enumerate(solutions, start=1)

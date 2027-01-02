@@ -201,7 +201,8 @@ def rerank_lineups_by_coverage(
     for sol in solutions:
         reports = matchup_reports_by_rank.get(sol.rank, ())
         warnings = analyze_lineup_coverage(reports, counter_threshold=counter_threshold)
-        raw_q = float(sol.set_score.total_score)
+        obj_q = getattr(sol, "objective_score", None)
+        raw_q = float(obj_q) if obj_q is not None else float(sol.set_score.total_score)
         effective_q = raw_q - blind_spot_penalty * len(warnings)
         scored.append((effective_q, raw_q, sol))
 

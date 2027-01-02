@@ -139,7 +139,11 @@ def render_deck_card_html(
     if display_fixed_level is not None:
         tower_name = f"{tower_name} Lv{display_fixed_level}"
     elif deck.tower_troop_id in tower_levels:
-        tower_name = f"{tower_name} Lv{tower_levels[deck.tower_troop_id]}"
+        real_tt_lv = tower_levels[deck.tower_troop_id]
+        if boost_min_level is not None and real_tt_lv < boost_min_level:
+            tower_name = f"{tower_name} Lv {boost_min_level}↑"
+        else:
+            tower_name = f"{tower_name} Lv{real_tt_lv}"
     safe_tower = html.escape(tower_name)
     tower_url = resolve_image_url(icon_map.get(deck.tower_troop_id, {}).get("medium"), None)
     tower_img = (
