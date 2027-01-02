@@ -30,6 +30,7 @@ from cr_agent.scoring.evaluator import (
     MetaDeck,
     ScoringMode,
     SynergyScorer,
+    meta_deck_from_record,
 )
 
 app = typer.Typer(
@@ -50,30 +51,10 @@ def load_meta_decks(path: Path) -> list[MetaDeck]:
         return load_seed_meta_decks(path)
 
     df = pd.read_parquet(path)
-    decks: list[MetaDeck] = []
-    for row in df.to_dict(orient="records"):
-        deck_id = str(row["deck_id"])
-        archetype = str(row.get("archetype") or "hybrid")
-        raw_name = row.get("name")
-        card_ids = tuple(int(c) for c in row["card_ids"])
-        name = (
-            str(raw_name)
-            if raw_name
-            else humanize_deck_name(card_ids, archetype, deck_id)
-        )
-        decks.append(
-            MetaDeck(
-                deck_id=deck_id,
-                name=name,
-                card_ids=card_ids,
-                tower_troop_id=int(row["tower_troop_id"]),
-                wins=int(row["wins"]),
-                matches=int(row["matches"]),
-                archetype=None,
-                required_evo_card_ids=tuple(int(c) for c in row["required_evo_card_ids"]),
-                required_hero_card_ids=tuple(int(c) for c in row["required_hero_card_ids"]),
-            )
-        )
+    decks = [
+        meta_deck_from_record(row, name_fn=humanize_deck_name)
+        for row in df.to_dict(orient="records")
+    ]
     return disambiguate_deck_names(decks)
 
 

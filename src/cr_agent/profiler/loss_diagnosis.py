@@ -8,7 +8,6 @@ from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from cr_agent.api.client import normalize_player_tag
 from cr_agent.domain.cards import (
     CardRole,
     DeckArchetype,
@@ -72,6 +71,8 @@ class LossDiagnosisReport(BaseModel):
 
 
 def _safe_normalize_tag(tag: str) -> str:
+    from cr_agent.api.client import normalize_player_tag
+
     try:
         return normalize_player_tag(tag)
     except ValueError:

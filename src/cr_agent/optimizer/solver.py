@@ -8,15 +8,15 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from ortools.sat.python import cp_model
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cr_agent.domain.cards import DeckArchetype, get_card_metadata
 from cr_agent.models.clash import PlayerProfile
 from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
 from cr_agent.scoring.evaluator import (
+    PROVEN_MIN_MATCHES,
     DeckScoreBreakdown,
     DeckSetScore,
     FeasibilityResult,
@@ -28,9 +28,20 @@ from cr_agent.scoring.evaluator import (
     score_deck_set,
 )
 
+if TYPE_CHECKING:
+    from ortools.sat.python import cp_model
+
 _SCORE_SCALE: Final[int] = 1000
 _BIG_M: Final[int] = 100 * _SCORE_SCALE
 _MAX_DECKS: Final[int] = 4
+_WAR_MIN_DECK_WEIGHT: Final[float] = 0.35
+_DEFAULT_MIN_DECK_WEIGHT: Final[float] = 0.20
+_WAR_EVO_PRESENCE_BONUS_PTS: Final[float] = 1.5
+_WAR_EVO_SLOT_BONUS_PTS: Final[float] = 0.35
+_WAR_FALLBACK_MIN_SCORE: Final[float] = 52.0
+_WAR_FALLBACK_LEVEL_FLOOR: Final[float] = 0.45
+_WAR_FALLBACK_IMPROVE_DELTA: Final[float] = 3.0
+_LEGACY_BALANCED_MIN_MATCHES: Final[int] = 25
 _DEFAULT_COPY_URL_BASE: Final[str] = "https://link.clashroyale.com/en?clashroyale://copyDeck"
 _SIGNATURE_ANCHOR_IDS: Final[frozenset[int]] = frozenset(
     {
@@ -205,6 +216,14 @@ FORMAT_DEFAULT_NUM_DECKS: Final[dict[GameFormat, int]] = {
 }
 
 
+class DeckPoolMode(StrEnum):
+    """Quality guard controlling which meta adoption tiers enter optimization."""
+
+    PROVEN = "proven"
+    BALANCED = "balanced"
+    ALL = "all"
+
+
 class OptimizerConfig(BaseModel):
     """Constraints and search parameters for multi-format CP-SAT optimization."""
 
@@ -217,6 +236,10 @@ class OptimizerConfig(BaseModel):
     excluded_cards: frozenset[int] = frozenset()
     excluded_archetypes: frozenset[DeckArchetype] = frozenset()
     mode: ScoringMode | WeightPreset = ScoringMode.BALANCED
+    deck_pool_mode: DeckPoolMode = DeckPoolMode.BALANCED
+    synthesized_fallback_only: bool | None = None
+    min_deck_weight: float | None = Field(default=None, ge=0.0, le=0.5)
+    balance_evos: bool = True
     personalization_strength: float = Field(default=0.0, ge=0.0, le=1.0)
     min_card_level: int | None = Field(default=None, ge=1, le=16)
     min_owned_card_level: int | None = Field(default=None, ge=1, le=16)
@@ -251,6 +274,22 @@ class OptimizerConfig(BaseModel):
         if self.num_decks is not None:
             return self.num_decks
         return FORMAT_DEFAULT_NUM_DECKS[self.game_format]
+
+    @property
+    def effective_synthesized_fallback_only(self) -> bool:
+        """Treat synthesized decks strictly as collection-gap fallbacks in 4-deck War."""
+        if self.synthesized_fallback_only is not None:
+            return self.synthesized_fallback_only
+        return self.game_format is GameFormat.CLAN_WAR and self.effective_num_decks == 4
+
+    @property
+    def effective_min_deck_weight(self) -> float:
+        """Worst-deck floor weight used inside the CP-SAT objective."""
+        if self.min_deck_weight is not None:
+            return self.min_deck_weight
+        if self.game_format is GameFormat.CLAN_WAR and self.effective_num_decks >= 2:
+            return _WAR_MIN_DECK_WEIGHT
+        return _DEFAULT_MIN_DECK_WEIGHT
 
 
 class OptimizedDeckSet(BaseModel):
@@ -390,11 +429,77 @@ def _is_incomplete_deck(breakdown: DeckScoreBreakdown) -> bool:
     )
 
 
+def _is_proven_tier_deck(breakdown: DeckScoreBreakdown) -> bool:
+    if breakdown.is_synthesized:
+        return False
+    tier = breakdown.adoption_tier
+    if tier == "proven":
+        return True
+    if tier in ("emerging", "experimental"):
+        return False
+    # Legacy corpora without player counts fall back to match volume;
+    # pure synthetic fixtures (matches=0, tier=None) stay eligible.
+    return breakdown.matches >= PROVEN_MIN_MATCHES or breakdown.matches == 0
+
+
+def _is_non_experimental_deck(breakdown: DeckScoreBreakdown) -> bool:
+    if breakdown.adoption_tier == "experimental":
+        return False
+    if breakdown.adoption_tier in ("proven", "emerging"):
+        return True
+    return breakdown.matches >= _LEGACY_BALANCED_MIN_MATCHES or breakdown.matches == 0
+
+
+def _apply_deck_pool_guard(
+    candidates: list[DeckScoreBreakdown],
+    pool_mode: DeckPoolMode,
+    *,
+    min_required: int = 1,
+) -> list[DeckScoreBreakdown]:
+    if pool_mode is DeckPoolMode.ALL or not candidates:
+        return candidates
+    if pool_mode is DeckPoolMode.PROVEN:
+        proven = [b for b in candidates if _is_proven_tier_deck(b)]
+        if len(proven) >= min_required:
+            return proven
+        non_exp = [b for b in candidates if _is_non_experimental_deck(b)]
+        if len(non_exp) >= min_required:
+            return non_exp
+        return candidates
+    # BALANCED: keep proven + emerging (plus synthesized if caller allowed them).
+    non_exp = [b for b in candidates if _is_non_experimental_deck(b)]
+    if len(non_exp) >= min_required:
+        return non_exp
+    return candidates
+
+
+def _war_provenance_adj_pts(breakdown: DeckScoreBreakdown) -> float:
+    """Return objective adjustment (in Q_set-equivalent points) for 4-deck War cohesion."""
+    if breakdown.is_synthesized:
+        return -2.0
+    tier = breakdown.adoption_tier
+    sub_pen = -0.35 if breakdown.is_substituted else 0.0
+    if tier == "proven":
+        return sub_pen
+    if tier == "emerging":
+        return -1.2 + sub_pen
+    if tier == "experimental":
+        return -4.5 + sub_pen
+    if breakdown.matches > 0:
+        if breakdown.matches >= PROVEN_MIN_MATCHES:
+            return sub_pen
+        if breakdown.matches >= _LEGACY_BALANCED_MIN_MATCHES:
+            return -1.5 + sub_pen
+        return -3.5 + sub_pen
+    return sub_pen
+
+
 def _filter_candidates(
     breakdowns: Sequence[DeckScoreBreakdown],
     config: OptimizerConfig,
     *,
     min_required: int = 1,
+    apply_pool_guard: bool = True,
 ) -> list[DeckScoreBreakdown]:
     base = [
         b
@@ -402,12 +507,13 @@ def _filter_candidates(
         if b.archetype not in config.excluded_archetypes
         and not (set(b.card_ids) & config.excluded_cards)
     ]
-    if not config.require_complete_deck:
-        return base
-    complete = [b for b in base if not _is_incomplete_deck(b)]
-    # Gracefully fall back if a tiny collection or heavy bans cannot meet the format count.
-    if len(complete) >= min_required:
-        return complete
+    if config.require_complete_deck:
+        complete = [b for b in base if not _is_incomplete_deck(b)]
+        # Gracefully fall back if a tiny collection or heavy bans cannot meet the format count.
+        if len(complete) >= min_required:
+            base = complete
+    if apply_pool_guard:
+        base = _apply_deck_pool_guard(base, config.deck_pool_mode, min_required=min_required)
     return base
 
 
@@ -513,56 +619,15 @@ def _strict_max_shared_decks(n_decks: int) -> int:
     return max(0, n_decks - 2)
 
 
-def solve_from_breakdowns(
-    breakdowns: Sequence[DeckScoreBreakdown],
-    config: OptimizerConfig | None = None,
+def _solve_cp_sat_pool(
+    candidates_in: Sequence[DeckScoreBreakdown],
+    cfg: OptimizerConfig,
 ) -> tuple[list[OptimizedDeckSet], str]:
-    """Solve for Top-K disjoint ``num_decks`` sets directly from pre-scored breakdowns."""
-    cfg = config if config is not None else OptimizerConfig()
+    from ortools.sat.python import cp_model
+
     n_decks = cfg.effective_num_decks
-    filtered = _filter_candidates(breakdowns, cfg, min_required=n_decks)
-
-    if n_decks == 1:
-        single_candidates = [
-            b
-            for b in filtered
-            if cfg.must_include_cards.issubset(b.card_ids)
-        ]
-        if not single_candidates:
-            return [], "INFEASIBLE"
-        selected_singles = (
-            _select_diverse_single_decks(single_candidates, cfg.top_k)
-            if cfg.diverse_alternatives
-            else sorted(
-                single_candidates, key=lambda b: (b.total_score, b.deck_id), reverse=True
-            )[: cfg.top_k]
-        )
-        solutions: list[OptimizedDeckSet] = []
-        for rank, deck in enumerate(selected_singles, start=1):
-            copy_url = build_deck_copy_url(
-                deck.card_ids,
-                deck.tower_troop_id,
-                active_evolutions=deck.active_evolutions,
-                active_heroes=deck.active_heroes,
-            )
-            solutions.append(
-                OptimizedDeckSet(
-                    rank=rank,
-                    decks=(deck,),
-                    set_score=DeckSetScore(
-                        mean_score=deck.total_score,
-                        min_score=deck.total_score,
-                        archetype_diversity=1.0,
-                        total_score=deck.total_score,
-                    ),
-                    copy_urls={deck.deck_id: copy_url},
-                    unique_card_count=len(set(deck.card_ids)),
-                )
-            )
-        return solutions, "OPTIMAL"
-
     candidates = _prune_candidates_stratified(
-        filtered,
+        list(candidates_in),
         max(n_decks, cfg.max_candidates),
     )
     if len(candidates) < n_decks:
@@ -606,13 +671,35 @@ def solve_from_breakdowns(
     for idx, q_val in enumerate(q_ints):
         model.add(z_var <= q_val + _BIG_M * (1 - x_vars[idx]))
 
-    # Exact integer linearization of (10 * n_decks * SCALE) * Q_set(D | P):
-    #   Q_set = 0.70 * (sum q_i x_i)/n + 0.20 * z + 0.10 * 100 * (sum y_a)/n
-    #   10 * n * SCALE * Q_set = 7 * sum(q_int[i] * x_i) + (2 * n) * z + 100 * SCALE * sum(y_a)
+    # Exact integer linearization on denominator (20 * n_decks * _SCORE_SCALE):
+    #   Q_obj = mean_w * (sum q_i x_i)/n + min_w * z + 0.10 * 100 * (sum y_a)/n
+    # Default (min_w=0.20): 14*sum(q*x) + 4*n*z + 200*S*sum(y)
+    # War     (min_w=0.35): 11*sum(q*x) + 7*n*z + 200*S*sum(y)
+    min_units = round(20.0 * cfg.effective_min_deck_weight)
+    div_units = 2  # 20 * 0.10
+    mean_units = max(0, 20 - min_units - div_units)
+    one_set_pt = 20 * n_decks * _SCORE_SCALE
+
+    is_war = cfg.game_format is GameFormat.CLAN_WAR and n_decks >= 2
+    pool_has_evos = any(bool(d.active_evolutions) for d in candidates)
+    deck_bonus_ints: list[int] = [0] * len(candidates)
+    if is_war:
+        for idx, deck in enumerate(candidates):
+            adj_pts = _war_provenance_adj_pts(deck)
+            if cfg.balance_evos and pool_has_evos:
+                evo_cnt = min(2, len(deck.active_evolutions))
+                if evo_cnt >= 1:
+                    adj_pts += _WAR_EVO_PRESENCE_BONUS_PTS
+                adj_pts += _WAR_EVO_SLOT_BONUS_PTS * evo_cnt
+            deck_bonus_ints[idx] = round(adj_pts * one_set_pt)
+
     objective_terms = (
-        7 * sum(q_ints[i] * x_vars[i] for i in range(len(candidates)))
-        + (2 * n_decks) * z_var
-        + (100 * _SCORE_SCALE) * sum(y_vars)
+        sum(
+            (mean_units * q_ints[i] + deck_bonus_ints[i]) * x_vars[i]
+            for i in range(len(candidates))
+        )
+        + (min_units * n_decks) * z_var
+        + (div_units * 100 * _SCORE_SCALE) * sum(y_vars)
     )
     model.maximize(objective_terms)
 
@@ -620,7 +707,7 @@ def solve_from_breakdowns(
     solver.parameters.max_time_in_seconds = cfg.max_time_seconds
     solver.parameters.num_search_workers = min(4, os.cpu_count() or 2)
 
-    solutions = []
+    solutions: list[OptimizedDeckSet] = []
     final_status = "UNKNOWN"
     strict_overlap = _strict_max_shared_decks(n_decks)
     active_strict_lits: list[cp_model.IntVar] = []
@@ -733,6 +820,143 @@ def solve_from_breakdowns(
     return re_ranked, final_status
 
 
+def _war_solution_needs_fallback(solutions: Sequence[OptimizedDeckSet]) -> bool:
+    if not solutions:
+        return True
+    best = solutions[0]
+    if best.set_score.min_score < _WAR_FALLBACK_MIN_SCORE:
+        return True
+    return any(d.level_score < _WAR_FALLBACK_LEVEL_FLOOR for d in best.decks)
+
+
+def solve_from_breakdowns(
+    breakdowns: Sequence[DeckScoreBreakdown],
+    config: OptimizerConfig | None = None,
+) -> tuple[list[OptimizedDeckSet], str]:
+    """Solve for Top-K disjoint ``num_decks`` sets directly from pre-scored breakdowns."""
+    cfg = config if config is not None else OptimizerConfig()
+    n_decks = cfg.effective_num_decks
+    base_all = _filter_candidates(
+        breakdowns, cfg, min_required=n_decks, apply_pool_guard=False
+    )
+
+    if n_decks == 1:
+        filtered = _apply_deck_pool_guard(base_all, cfg.deck_pool_mode, min_required=1)
+        single_candidates = [
+            b
+            for b in filtered
+            if cfg.must_include_cards.issubset(b.card_ids)
+        ]
+        if not single_candidates:
+            # Loosen pool guard once if must_include card only appears in emerging/experimental.
+            single_candidates = [
+                b
+                for b in base_all
+                if cfg.must_include_cards.issubset(b.card_ids)
+            ]
+        if not single_candidates:
+            return [], "INFEASIBLE"
+        selected_singles = (
+            _select_diverse_single_decks(single_candidates, cfg.top_k)
+            if cfg.diverse_alternatives
+            else sorted(
+                single_candidates, key=lambda b: (b.total_score, b.deck_id), reverse=True
+            )[: cfg.top_k]
+        )
+        solutions: list[OptimizedDeckSet] = []
+        for rank, deck in enumerate(selected_singles, start=1):
+            copy_url = build_deck_copy_url(
+                deck.card_ids,
+                deck.tower_troop_id,
+                active_evolutions=deck.active_evolutions,
+                active_heroes=deck.active_heroes,
+            )
+            solutions.append(
+                OptimizedDeckSet(
+                    rank=rank,
+                    decks=(deck,),
+                    set_score=DeckSetScore(
+                        mean_score=deck.total_score,
+                        min_score=deck.total_score,
+                        archetype_diversity=1.0,
+                        total_score=deck.total_score,
+                    ),
+                    copy_urls={deck.deck_id: copy_url},
+                    unique_card_count=len(set(deck.card_ids)),
+                )
+            )
+        return solutions, "OPTIMAL"
+
+    # In 4-deck War with synthesized_fallback_only=True, first solve strictly from
+    # real meta + safe 1-swap decks so noisy Model A variance never displaces proven staples.
+    has_synth = any(b.is_synthesized for b in base_all)
+    if cfg.effective_synthesized_fallback_only and has_synth:
+        non_synth = [b for b in base_all if not b.is_synthesized]
+        primary_pool = _apply_deck_pool_guard(
+            non_synth, cfg.deck_pool_mode, min_required=n_decks
+        )
+        best_sols, best_status = _solve_cp_sat_pool(primary_pool, cfg)
+        # If PROVEN guard yielded an unplayable Deck 3/4, try BALANCED (proven + emerging).
+        if (
+            cfg.deck_pool_mode is DeckPoolMode.PROVEN
+            and _war_solution_needs_fallback(best_sols)
+        ):
+            bal_pool = _apply_deck_pool_guard(
+                non_synth, DeckPoolMode.BALANCED, min_required=n_decks
+            )
+            if len(bal_pool) > len(primary_pool):
+                bal_sols, bal_status = _solve_cp_sat_pool(bal_pool, cfg)
+                if bal_sols and (
+                    not best_sols
+                    or bal_sols[0].set_score.min_score
+                    > best_sols[0].set_score.min_score + _WAR_FALLBACK_IMPROVE_DELTA
+                ):
+                    best_sols, best_status = bal_sols, bal_status
+        # Only invoke synthesized custom decks as a true collection-gap fallback.
+        if _war_solution_needs_fallback(best_sols):
+            fallback_pool = _apply_deck_pool_guard(
+                base_all, cfg.deck_pool_mode, min_required=n_decks
+            )
+            fallback_ids = {b.deck_id for b in fallback_pool}
+            synth_pool = [
+                b for b in base_all if b.is_synthesized or b.deck_id in fallback_ids
+            ]
+            fb_sols, fb_status = _solve_cp_sat_pool(synth_pool, cfg)
+            if fb_sols and (
+                not best_sols
+                or fb_sols[0].set_score.min_score
+                > best_sols[0].set_score.min_score + _WAR_FALLBACK_IMPROVE_DELTA
+            ):
+                return fb_sols, fb_status
+        return best_sols, best_status
+
+    filtered = _apply_deck_pool_guard(base_all, cfg.deck_pool_mode, min_required=n_decks)
+    best_sols, best_status = _solve_cp_sat_pool(filtered, cfg)
+    if (
+        not best_sols
+        and cfg.deck_pool_mode is not DeckPoolMode.ALL
+        and len(base_all) > len(filtered)
+    ):
+        return _solve_cp_sat_pool(base_all, cfg)
+    if (
+        cfg.game_format is GameFormat.CLAN_WAR
+        and cfg.deck_pool_mode is DeckPoolMode.PROVEN
+        and _war_solution_needs_fallback(best_sols)
+    ):
+        bal_pool = _apply_deck_pool_guard(
+            base_all, DeckPoolMode.BALANCED, min_required=n_decks
+        )
+        if len(bal_pool) > len(filtered):
+            bal_sols, bal_status = _solve_cp_sat_pool(bal_pool, cfg)
+            if bal_sols and (
+                not best_sols
+                or bal_sols[0].set_score.min_score
+                > best_sols[0].set_score.min_score + _WAR_FALLBACK_IMPROVE_DELTA
+            ):
+                return bal_sols, bal_status
+    return best_sols, best_status
+
+
 def solve_slot_assigned_from_breakdowns(
     slot_breakdowns: Sequence[Sequence[DeckScoreBreakdown]],
     config: OptimizerConfig | None = None,
@@ -759,6 +983,8 @@ def solve_slot_assigned_from_breakdowns(
     ]
     if any(not pool for pool in pruned_slots):
         return [], "INFEASIBLE"
+
+    from ortools.sat.python import cp_model
 
     model = cp_model.CpModel()
     x_vars: list[list[cp_model.IntVar]] = []
@@ -998,6 +1224,7 @@ def optimize_deck_sets(
 __all__ = [
     "DEFAULT_SEED_CORPUS_PATH",
     "FORMAT_DEFAULT_NUM_DECKS",
+    "DeckPoolMode",
     "GameFormat",
     "OptimizationResult",
     "OptimizedDeckSet",

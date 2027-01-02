@@ -3,20 +3,14 @@
 from __future__ import annotations
 
 import html
+from typing import TYPE_CHECKING
 
 import streamlit as st
 
 from components.data import prefetch_image_urls, resolve_image_url
-from cr_agent.models.clash import CardRarity
-from cr_agent.optimizer.advisor import CardUpgradeROI, FormUnlockROI, UpgradeRoadmap
 
-_RARITY_LABELS: dict[str, CardRarity] = {
-    "Common": CardRarity.COMMON,
-    "Rare": CardRarity.RARE,
-    "Epic": CardRarity.EPIC,
-    "Legendary": CardRarity.LEGENDARY,
-    "Champion": CardRarity.CHAMPION,
-}
+if TYPE_CHECKING:
+    from cr_agent.optimizer.advisor import CardUpgradeROI, FormUnlockROI, UpgradeRoadmap
 _UPGRADE_FILTER_OPTIONS: tuple[str, ...] = (
     "For My Decks",
     "Best Value",
@@ -282,12 +276,21 @@ def render_upgrades_view(
             st.caption("No unowned Heroes needed.")
 
     with st.expander("Browse by Rarity", expanded=False):
+        from cr_agent.models.clash import CardRarity
+
+        rarity_labels: dict[str, CardRarity] = {
+            "Common": CardRarity.COMMON,
+            "Rare": CardRarity.RARE,
+            "Epic": CardRarity.EPIC,
+            "Legendary": CardRarity.LEGENDARY,
+            "Champion": CardRarity.CHAMPION,
+        }
         rarity_label = st.selectbox(
             "Card Rarity",
-            options=list(_RARITY_LABELS.keys()),
+            options=list(rarity_labels.keys()),
             key="roi_browse_rarity",
         )
-        picks = roadmap.by_rarity.get(_RARITY_LABELS[str(rarity_label)], [])
+        picks = roadmap.by_rarity.get(rarity_labels[str(rarity_label)], [])
         if picks:
             for rank, upg in enumerate(picks, start=1):
                 st.markdown(

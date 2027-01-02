@@ -238,6 +238,11 @@ def generate_safe_one_card_variants(
                 continue
             req_evos = tuple(cid for cid in deck.required_evo_card_ids if cid != old_id)
             req_heroes = tuple(cid for cid in deck.required_hero_card_ids if cid != old_id)
+            parent_tier = (
+                deck.resolved_adoption_tier
+                if (deck.adoption_tier is not None or deck.unique_players is not None)
+                else None
+            )
             variant = MetaDeck(
                 deck_id=f"{deck.deck_id}__swap_{old_id}_{new_id}",
                 name=f"{deck.name} ({new_meta.name} for {old_meta.name})",
@@ -250,6 +255,11 @@ def generate_safe_one_card_variants(
                 substitutions_count=deck.substitutions_count + 1,
                 required_evo_card_ids=req_evos,
                 required_hero_card_ids=req_heroes,
+                unique_players=deck.unique_players,
+                top_player_share=deck.top_player_share,
+                war_matches=deck.war_matches,
+                mode_breakdown=dict(deck.mode_breakdown),
+                adoption_tier=parent_tier,
             )
             if not check_deck_feasibility(
                 variant, profile, elixir_overrides=elixir_overrides

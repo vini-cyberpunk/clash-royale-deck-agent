@@ -6,7 +6,7 @@ from __future__ import annotations
 import html
 import sys
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import streamlit as st
 
@@ -40,64 +40,46 @@ from components.deck_card import (  # noqa: E402
 from components.theme import DARK_ROYAL_CSS  # noqa: E402
 from components.upgrades import render_upgrades_view  # noqa: E402
 
-from cr_agent.agent.coach import CoachTools, DeckCoachAgent  # noqa: E402
-from cr_agent.api.client import ClashRoyaleAPIError, InvalidTagError, normalize_player_tag  # noqa: E402
 from cr_agent.domain.cards import (  # noqa: E402
     CARD_REGISTRY,
     TOWER_TROOP_NAMES,
     DeckArchetype,
     get_card_metadata,
 )
-from cr_agent.feedback.store import DeckFeedback, hash_player_tag, submit_feedback  # noqa: E402
-from cr_agent.ml.matchups import (  # noqa: E402
-    MatchupReport,
-    analyze_lineup_coverage,
-    compute_archetype_matchups,
-    rerank_lineups_by_coverage,
-)
-from cr_agent.ml.validity_gate import HybridSynergyScorer  # noqa: E402
-from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap  # noqa: E402
-from cr_agent.optimizer.candidates import (  # noqa: E402
-    expand_corpus_with_safe_variants,
-    synthesize_custom_decks,
-)
-from cr_agent.optimizer.scout import (  # noqa: E402
-    CounterLineupResult,
-    OpponentDossier,
-    build_single_deck_dossier,
-    format_scouted_deck_label,
-    parse_deck_copy_url,
-    scout_opponent,
-    solve_counter_lineup,
-)
-from cr_agent.optimizer.solver import (  # noqa: E402
-    FORMAT_DEFAULT_NUM_DECKS,
-    GameFormat,
-    OptimizationResult,
-    OptimizedDeckSet,
-    OptimizerConfig,
-    optimize_deck_sets,
-    order_deck_slots,
-)
-from cr_agent.profiler.loss_diagnosis import diagnose_recent_losses  # noqa: E402
 from cr_agent.scoring.evaluator import (  # noqa: E402
     WAR_BALANCED_PRESET,
     ScoringMode,
     WeightPreset,
 )
 
+if TYPE_CHECKING:
+    from cr_agent.ml.matchups import MatchupReport
+    from cr_agent.optimizer.advisor import UpgradeRoadmap
+    from cr_agent.optimizer.scout import CounterLineupResult, OpponentDossier
+    from cr_agent.optimizer.solver import GameFormat, OptimizationResult, OptimizedDeckSet
+
 _MAX_TAG_INPUT_LEN = 32
 _MAX_COMMENT_LEN = 280
 
 _FORMAT_LABELS: dict[str, str] = {
-    GameFormat.LADDER.value: "🏆 Ladder (1)",
-    GameFormat.SEASONAL_ARENA.value: "⚔️ Seasonal (2)",
-    GameFormat.CLAN_WAR.value: "🛡️ Clan War (4)",
+    "ladder": "🏆 Ladder (1)",
+    "seasonal_arena": "⚔️ Seasonal (2)",
+    "clan_war": "🛡️ Clan War (4)",
 }
 _BUILD_MODE_LABELS: dict[str, str] = {
     "smart_mix": "✨ Smart Mix",
     "pure_meta": "📚 Pure Meta",
     "my_collection": "🛠️ My Collection",
+}
+_DECK_POOL_LABELS: dict[str, str] = {
+    "proven": "Proven Meta (Recommended for War)",
+    "balanced": "Proven + Emerging",
+    "all": "Allow Experimental / Off-Meta",
+}
+_DECK_POOL_SHORT_LABELS: dict[str, str] = {
+    "proven": "Proven Meta",
+    "balanced": "Proven + Emerging",
+    "all": "Experimental Allowed",
 }
 _GOAL_LABELS: dict[str, str] = {
     "best_overall": "Best Overall (Meta + Levels)",
@@ -135,16 +117,18 @@ def _resolve_scoring_mode(
     goal_key: str,
 ) -> tuple[ScoringMode, ScoringMode | WeightPreset]:
     """Map one honest user-facing Goal selector to ``(base_mode, effective_mode)``."""
+    from cr_agent.optimizer.solver import GameFormat as _GameFormat
+
     if goal_key == "tournament":
         return ScoringMode.LEVEL_CAPPED, ScoringMode.LEVEL_CAPPED
     if goal_key == "pure_meta":
         return ScoringMode.HIGH_LADDER, ScoringMode.HIGH_LADDER
     if goal_key == "level_safe":
-        if game_format is GameFormat.CLAN_WAR:
+        if game_format is _GameFormat.CLAN_WAR:
             return ScoringMode.LADDER_PUSH, WAR_BALANCED_PRESET
         return ScoringMode.LADDER_PUSH, ScoringMode.LADDER_PUSH
     # "best_overall"
-    if game_format is GameFormat.CLAN_WAR:
+    if game_format is _GameFormat.CLAN_WAR:
         return ScoringMode.GENERAL, WAR_BALANCED_PRESET
     return ScoringMode.GENERAL, ScoringMode.GENERAL
 
@@ -213,6 +197,8 @@ def _render_compact_feedback(
         key=f"fb_comment_{nonce}",
     )
     if st.button("Send Feedback", key=f"fb_submit_{nonce}"):
+        from cr_agent.feedback.store import DeckFeedback, hash_player_tag, submit_feedback
+
         n_decks = len(best_sol.decks)
         pillar_summary = {
             "M": round(sum(d.meta_score for d in best_sol.decks) / n_decks, 4),
@@ -262,9 +248,21 @@ def main() -> None:
     st.markdown(DARK_ROYAL_CSS, unsafe_allow_html=True)
     hydrate_env_from_secrets()
 
+    freshness = load_meta_freshness_label()
+    freshness_html = (
+        f'<span class="cr-freshness-pill">{html.escape(freshness)}</span>' if freshness else ""
+    )
+    st.markdown(
+        '<div class="cr-hero">'
+        '<h1 class="cr-hero-title">⚔️ Clash Royale <span>Deck Optimizer</span></h1>'
+        f"{freshness_html}"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
     st.session_state.setdefault("use_demo", not bool(get_secret_or_env("CR_API_TOKEN")))
     st.session_state.setdefault("active_tag", "DEMO" if st.session_state["use_demo"] else "")
-    st.session_state.setdefault("_saved_format", GameFormat.LADDER.value)
+    st.session_state.setdefault("_saved_format", "ladder")
     st.session_state.setdefault("_saved_build_mode", "smart_mix")
     st.session_state.setdefault("_saved_goal", "best_overall")
     st.session_state.setdefault("_saved_pers", 0.0)
@@ -283,6 +281,9 @@ def main() -> None:
         "war_keep_current_separate",
         st.session_state["_saved_war_separate"],
     )
+    st.session_state.setdefault("deck_pool_ladder", "balanced")
+    st.session_state.setdefault("deck_pool_seasonal_arena", "balanced")
+    st.session_state.setdefault("deck_pool_clan_war", "proven")
     st.session_state.setdefault("active_view", "Decks")
     st.session_state.setdefault("coach_subview", "Ask Coach")
     if st.session_state.pop("_pending_enable_swaps", False):
@@ -317,26 +318,8 @@ def main() -> None:
     if st.session_state.pop("refresh_toast", False):
         st.toast("Refreshing live player data...", icon="🔄")
 
-    scorer = load_scorer()
-    scorer_error = get_scorer_load_error()
-    if scorer_error:
-        st.caption(
-            f"⚠️ ML matchup model unavailable ({scorer_error}); using rule-based synergy fallback."
-        )
-    level_calibrator = load_level_calibrator()
-    freshness = load_meta_freshness_label()
-    freshness_html = (
-        f'<span class="cr-freshness-pill">{html.escape(freshness)}</span>' if freshness else ""
-    )
-    st.markdown(
-        '<div class="cr-hero">'
-        '<h1 class="cr-hero-title">⚔️ Clash Royale <span>Deck Optimizer</span></h1>'
-        f"{freshness_html}"
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
     # --- Compact Hero Bar: #TAG + Optimize + Demo (+ Refresh when live) ---
+    # Drawn before loading heavy ML/Parquet modules so the shell renders immediately.
     with st.form("hero_tag_form"):
         has_live = not st.session_state["use_demo"] and bool(st.session_state["active_tag"])
         if has_live:
@@ -371,6 +354,8 @@ def main() -> None:
 
         if submitted_tag:
             if tag_draft.strip():
+                from cr_agent.api.client import InvalidTagError, normalize_player_tag
+
                 try:
                     clean_tag = normalize_player_tag(tag_draft)
                     if (
@@ -423,6 +408,15 @@ def main() -> None:
     active_view = str(st.session_state["active_view"])
     is_upgrades_view = active_view == "Upgrades"
 
+    from cr_agent.optimizer.solver import (
+        FORMAT_DEFAULT_NUM_DECKS,
+        DeckPoolMode,
+        GameFormat,
+        OptimizerConfig,
+        optimize_deck_sets,
+        order_deck_slots,
+    )
+
     corpus_options = [str(p) for p in discover_meta_corpus_options()]
     if not corpus_options:
         st.error("No meta deck data found.")
@@ -466,6 +460,12 @@ def main() -> None:
         goal_key = str(st.session_state["_saved_goal"])
         personalization_strength = float(st.session_state["_saved_pers"])
         expand_variants = bool(st.session_state["_saved_expand"])
+        deck_pool_key = str(
+            st.session_state.get(
+                f"deck_pool_{game_format.value}",
+                "proven" if game_format is GameFormat.CLAN_WAR else "balanced",
+            )
+        )
     else:
         format_options = list(_FORMAT_LABELS.keys())
         if str(st.session_state["selected_format"]) not in format_options:
@@ -533,13 +533,27 @@ def main() -> None:
                     key=f"top_k_{game_format.value}",
                 )
 
-            t1, t2 = st.columns(2, vertical_alignment="bottom")
+            t1, t2, t3 = st.columns([1.4, 1.3, 1.1], vertical_alignment="bottom")
             with t1:
                 expand_variants = st.toggle(
                     "Allow 1-Card Swaps (fills underleveled slots)",
                     key="expand_variants",
                 )
             with t2:
+                pool_key_name = f"deck_pool_{game_format.value}"
+                if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
+                    st.session_state[pool_key_name] = (
+                        "proven" if game_format is GameFormat.CLAN_WAR else "balanced"
+                    )
+                deck_pool_key = str(
+                    st.selectbox(
+                        "Deck Pool / Quality Guard",
+                        options=list(_DECK_POOL_LABELS.keys()),
+                        format_func=lambda k: _DECK_POOL_LABELS[k],
+                        key=pool_key_name,
+                    )
+                )
+            with t3:
                 min_owned_card_level = st.selectbox(
                     "Minimum Card Level (strict)",
                     options=[None, 13, 14, 15, 16],
@@ -628,6 +642,8 @@ def main() -> None:
     except Exception as exc:
         st.error(f"Could not load meta deck data: {exc}")
         st.stop()
+
+    from cr_agent.api.client import ClashRoyaleAPIError, InvalidTagError
 
     try:
         with st.spinner("Loading player profile..."):
@@ -724,6 +740,8 @@ def main() -> None:
     safe_player = html.escape(f"{player.name} ({player.tag})")
 
     if is_upgrades_view:
+        from cr_agent.optimizer.advisor import compute_upgrade_roadmap
+
         active_focus_decks = tuple(st.session_state.get("last_active_decks") or ())
         focus_sig = tuple(tuple(d.card_ids) for d in active_focus_decks)
         roadmap_key = (active_tag, player_fingerprint, selected_corpus, focus_sig)
@@ -755,6 +773,24 @@ def main() -> None:
         render_upgrades_view(roadmap, icon_map)
         return
 
+    with st.spinner("Loading recommendation engine..."):
+        scorer = load_scorer()
+    scorer_error = get_scorer_load_error()
+    if scorer_error:
+        st.caption(
+            f"⚠️ ML matchup model unavailable ({scorer_error}); using rule-based synergy fallback."
+        )
+    level_calibrator = (
+        load_level_calibrator()
+        if (base_mode is not ScoringMode.LEVEL_CAPPED or active_view != "Decks")
+        else None
+    )
+
+    deck_pool_mode = DeckPoolMode(deck_pool_key)
+    synthesized_fallback_only = (
+        build_mode != "my_collection" if game_format is GameFormat.CLAN_WAR else False
+    )
+
     effective_pers = (
         max(0.35, personalization_strength)
         if build_mode == "my_collection"
@@ -776,6 +812,11 @@ def main() -> None:
     synth_cache: dict[tuple[Any, ...], list[Any]] = st.session_state.setdefault("synth_cache", {})
     if use_swaps:
         if synth_cache_key not in synth_cache:
+            from cr_agent.optimizer.candidates import (
+                expand_corpus_with_safe_variants,
+                synthesize_custom_decks,
+            )
+
             with st.spinner("Building decks tailored to your collection..."):
                 pool = expand_corpus_with_safe_variants(
                     meta_decks,
@@ -818,6 +859,8 @@ def main() -> None:
         effective_num_decks,
         scoring_mode_key,
         build_mode,
+        deck_pool_mode.value,
+        synthesized_fallback_only,
         effective_pers,
         effective_min_card_level,
         min_owned_card_level,
@@ -842,6 +885,8 @@ def main() -> None:
                         game_format=game_format,
                         num_decks=effective_num_decks,
                         mode=effective_scoring_mode,
+                        deck_pool_mode=deck_pool_mode,
+                        synthesized_fallback_only=synthesized_fallback_only,
                         personalization_strength=effective_pers,
                         min_card_level=effective_min_card_level,
                         min_owned_card_level=min_owned_card_level,
@@ -859,25 +904,35 @@ def main() -> None:
 
     matchup_cache: dict[tuple[Any, ...], MatchupReport] = st.session_state["matchup_cache"]
     all_matchup_reports: dict[int, dict[str, MatchupReport]] = {}
-    if isinstance(scorer, HybridSynergyScorer) and result.solutions:
-        for sol in result.solutions:
-            per_sol: dict[str, MatchupReport] = {}
-            for d_item in sol.decks:
-                m_key = (
-                    selected_corpus,
-                    d_item.deck_id,
-                    d_item.active_evolutions,
-                    d_item.active_heroes,
-                    d_item.tower_troop_id,
-                )
-                if m_key not in matchup_cache:
-                    cache_set(
-                        matchup_cache,
-                        m_key,
-                        compute_archetype_matchups(d_item, meta_decks, scorer),
+    HybridSynergyScorer: Any = None
+    if scorer is not None and result.solutions:
+        from cr_agent.ml.matchups import (
+            analyze_lineup_coverage,
+            compute_archetype_matchups,
+            rerank_lineups_by_coverage,
+        )
+        from cr_agent.ml.validity_gate import HybridSynergyScorer as _HybridSynergyScorer
+
+        HybridSynergyScorer = _HybridSynergyScorer
+        if isinstance(scorer, HybridSynergyScorer):
+            for sol in result.solutions:
+                per_sol: dict[str, MatchupReport] = {}
+                for d_item in sol.decks:
+                    m_key = (
+                        selected_corpus,
+                        d_item.deck_id,
+                        d_item.active_evolutions,
+                        d_item.active_heroes,
+                        d_item.tower_troop_id,
                     )
-                per_sol[d_item.deck_id] = matchup_cache[m_key]
-            all_matchup_reports[sol.rank] = per_sol
+                    if m_key not in matchup_cache:
+                        cache_set(
+                            matchup_cache,
+                            m_key,
+                            compute_archetype_matchups(d_item, meta_decks, scorer),
+                        )
+                    per_sol[d_item.deck_id] = matchup_cache[m_key]
+                all_matchup_reports[sol.rank] = per_sol
 
     ordered_solutions = list(result.solutions)
     if effective_num_decks >= 2 and len(ordered_solutions) >= 2 and all_matchup_reports:
@@ -901,7 +956,9 @@ def main() -> None:
     best_score_label = f"{top_sol.set_score.total_score:.0f}/100" if top_sol else "No match"
     if c_flt_hint is not None:
         with c_flt_hint:
-            active_filters_note = _GOAL_LABELS[goal_key]
+            active_filters_note = (
+                f"{_GOAL_LABELS[goal_key]} · {_DECK_POOL_SHORT_LABELS[deck_pool_key]}"
+            )
             if build_mode == "pure_meta" and expand_variants:
                 active_filters_note += " · Swaps On"
             if effective_excluded_ids or must_include_ids or excluded_archs:
@@ -939,6 +996,16 @@ def main() -> None:
             )
         else:
             if (
+                game_format is GameFormat.CLAN_WAR
+                and top_sol is not None
+                and deck_pool_mode is DeckPoolMode.PROVEN
+                and any(d.is_synthesized for d in top_sol.decks)
+            ):
+                st.caption(
+                    "Note: Collection-gap fallback active — one or more custom decks were used "
+                    "because proven meta decks alone could not fill 4 leveled War decks."
+                )
+            elif (
                 game_format is GameFormat.CLAN_WAR
                 and not use_swaps
                 and top_sol is not None
@@ -1059,6 +1126,7 @@ def main() -> None:
                                         11 if base_mode is ScoringMode.LEVEL_CAPPED else None
                                     ),
                                     est_meta_wr=est_wr,
+                                    is_war_context=(game_format is GameFormat.CLAN_WAR),
                                 )
 
                 if is_primary:
@@ -1105,6 +1173,8 @@ def main() -> None:
             st.session_state["coach_subview"] = "Ask Coach"
 
         if st.session_state["coach_subview"] == "Ask Coach":
+            from cr_agent.profiler.loss_diagnosis import diagnose_recent_losses
+
             diagnosis = diagnose_recent_losses(player, player_battles)
             nemesis_prompt: str | None = None
             with st.expander("Recent 1v1 Form & Loss Diagnosis", expanded=True):
@@ -1162,6 +1232,8 @@ def main() -> None:
                 if cleaned:
                     st.session_state["chat_history"].append(("user", cleaned))
                     with st.spinner("Thinking through constraints..."):
+                        from cr_agent.agent.coach import CoachTools, DeckCoachAgent
+
                         tools = CoachTools(
                             player,
                             playstyle,
@@ -1183,6 +1255,7 @@ def main() -> None:
                                 DeckArchetype(a) for a in excluded_archs
                             ),
                             default_expand_variants=expand_variants,
+                            deck_pool_mode=deck_pool_mode,
                         )
                         response = DeckCoachAgent(tools).chat(
                             cleaned,
@@ -1193,6 +1266,14 @@ def main() -> None:
                     st.rerun()
 
         else:
+            from cr_agent.optimizer.scout import (
+                build_single_deck_dossier,
+                format_scouted_deck_label,
+                parse_deck_copy_url,
+                scout_opponent,
+                solve_counter_lineup,
+            )
+
             st.caption(
                 "Counter an opponent's **#TAG** pool or **one specific deck** "
                 "(paste link or pick 8 cards). Friendly mode removes all card & tower level bias."
@@ -1491,16 +1572,17 @@ def main() -> None:
                         )
                     )
                 use_scout_swaps = bool(expand_variants and not friendly_lv11)
-                scout_pool = (
-                    expand_corpus_with_safe_variants(
+                if use_scout_swaps:
+                    from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
+
+                    scout_pool = expand_corpus_with_safe_variants(
                         meta_decks,
                         player,
                         target_level=playstyle.target_level,
                         min_card_level=effective_min_card_level,
                     )
-                    if use_scout_swaps
-                    else meta_decks
-                )
+                else:
+                    scout_pool = meta_decks
 
                 scout_cache: dict[tuple[Any, ...], CounterLineupResult] = st.session_state[
                     "scout_cache"
@@ -1535,7 +1617,11 @@ def main() -> None:
                     use_scout_swaps,
                 )
                 if scout_key not in scout_cache:
-                    matchup_model = scorer if isinstance(scorer, HybridSynergyScorer) else None
+                    from cr_agent.ml.validity_gate import (
+                        HybridSynergyScorer as _HybridSynergyScorer,
+                    )
+
+                    matchup_model = scorer if isinstance(scorer, _HybridSynergyScorer) else None
                     with st.spinner("Solving optimal counter..."):
                         cache_set(
                             scout_cache,

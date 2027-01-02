@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import bisect
+import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -40,7 +41,16 @@ DEFAULT_TOWER_TROOP_ID: Final[int] = 159000000  # Tower Princess
 DEFAULT_EMPIRICAL_BAYES_PRIOR_MATCHES: Final[float] = 150.0
 DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE: Final[float] = 0.50
 DEFAULT_LEVEL_DECAY_LAMBDA: Final[float] = 0.35
+PROVENANCE_BAYES_PRIOR_MATCHES: Final[float] = 300.0
+PROVEN_MIN_MATCHES: Final[int] = 40
+PROVEN_MIN_UNIQUE_PLAYERS: Final[int] = 8
+PROVEN_MAX_TOP_PLAYER_SHARE: Final[float] = 0.35
+EXPERIMENTAL_MAX_UNIQUE_PLAYERS: Final[int] = 2
+EXPERIMENTAL_MIN_TOP_PLAYER_SHARE: Final[float] = 0.65
+_SYNTH_META_CAP: Final[float] = 0.62
 _SWAP_META_SHRINK_FACTOR: Final[float] = 0.80
+
+AdoptionTier = Literal["proven", "emerging", "experimental", "unknown"]
 _SWAP_SYNERGY_PENALTY: Final[float] = 0.10
 _FATAL_SMALL_SPELL_EXTRA_DECAY: Final[float] = 0.16
 _FATAL_SMALL_SPELL_TARGET_RE: Final[re.Pattern[str]] = re.compile(
@@ -146,6 +156,11 @@ class MetaDeck(BaseModel):
     substitutions_count: int = Field(default=0, ge=0)
     required_evo_card_ids: tuple[int, ...] = ()
     required_hero_card_ids: tuple[int, ...] = ()
+    unique_players: int | None = Field(default=None, ge=0)
+    top_player_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    war_matches: int | None = Field(default=None, ge=0)
+    mode_breakdown: dict[str, int] = Field(default_factory=dict)
+    adoption_tier: AdoptionTier | None = None
 
     @property
     def resolved_archetype(self) -> DeckArchetype:
@@ -153,6 +168,160 @@ class MetaDeck(BaseModel):
         if self.archetype is not None:
             return self.archetype
         return classify_deck_archetype(self.card_ids)
+
+    @property
+    def resolved_adoption_tier(self) -> AdoptionTier:
+        """Return explicit adoption tier or classify from provenance metrics."""
+        if self.adoption_tier is not None:
+            return self.adoption_tier
+        return classify_adoption_tier(
+            matches=self.matches,
+            unique_players=self.unique_players,
+            top_player_share=self.top_player_share,
+        )
+
+
+def classify_adoption_tier(
+    *,
+    matches: int,
+    unique_players: int | None,
+    top_player_share: float | None,
+) -> AdoptionTier:
+    """Classify a deck core into ``proven``, ``emerging``, ``experimental``, or ``unknown``."""
+    if unique_players is None or top_player_share is None:
+        return "unknown"
+    if (
+        unique_players <= EXPERIMENTAL_MAX_UNIQUE_PLAYERS
+        or top_player_share >= EXPERIMENTAL_MIN_TOP_PLAYER_SHARE
+        or (unique_players <= 3 and matches < PROVEN_MIN_MATCHES)
+    ):
+        return "experimental"
+    if (
+        unique_players >= PROVEN_MIN_UNIQUE_PLAYERS
+        and top_player_share <= PROVEN_MAX_TOP_PLAYER_SHARE
+        and matches >= PROVEN_MIN_MATCHES
+    ):
+        return "proven"
+    return "emerging"
+
+
+def _optional_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0, parsed)
+
+
+def _optional_unit_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(parsed) or math.isinf(parsed):
+        return None
+    return max(0.0, min(1.0, parsed))
+
+
+def _parse_mode_breakdown(value: Any) -> dict[str, int]:
+    if value is None:
+        return {}
+    if isinstance(value, float) and math.isnan(value):
+        return {}
+    raw: Any = value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return {}
+        try:
+            raw = json.loads(stripped)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    parsed: dict[str, int] = {}
+    for key, count in raw.items():
+        clean_count = _optional_nonneg_int(count)
+        if clean_count is not None:
+            parsed[str(key)] = clean_count
+    return parsed
+
+
+def _parse_adoption_tier(value: Any) -> AdoptionTier | None:
+    if value is None:
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    text = str(value).strip().lower()
+    if text == "proven":
+        return "proven"
+    if text == "emerging":
+        return "emerging"
+    if text == "experimental":
+        return "experimental"
+    if text == "unknown":
+        return "unknown"
+    return None
+
+
+def meta_deck_from_record(
+    row: Mapping[str, Any],
+    *,
+    name_fn: Callable[[Sequence[int], str, str], str] | None = None,
+) -> MetaDeck:
+    """Build a ``MetaDeck`` from a Parquet row dict with backwards-compatible defaults."""
+    deck_id = str(row["deck_id"])
+    archetype = str(row.get("archetype") or "hybrid")
+    card_ids = tuple(int(c) for c in row["card_ids"])
+    raw_name = row.get("name")
+    if raw_name is not None and not (isinstance(raw_name, float) and math.isnan(raw_name)):
+        name = str(raw_name)
+    elif name_fn is not None:
+        name = name_fn(card_ids, archetype, deck_id)
+    else:
+        name = f"{archetype.replace('_', ' ').title()} ({deck_id[-6:]})"
+
+    matches = int(row["matches"])
+    unique_players = _optional_nonneg_int(row.get("unique_players"))
+    top_player_share = _optional_unit_float(row.get("top_player_share"))
+    war_matches = _optional_nonneg_int(row.get("war_matches"))
+    mode_breakdown = _parse_mode_breakdown(row.get("mode_breakdown"))
+    raw_tier = _parse_adoption_tier(row.get("adoption_tier"))
+    adoption_tier = (
+        raw_tier
+        if raw_tier is not None
+        else (
+            classify_adoption_tier(
+                matches=matches,
+                unique_players=unique_players,
+                top_player_share=top_player_share,
+            )
+            if (unique_players is not None or top_player_share is not None)
+            else None
+        )
+    )
+    return MetaDeck(
+        deck_id=deck_id,
+        name=name,
+        card_ids=card_ids,
+        tower_troop_id=int(row["tower_troop_id"]),
+        wins=int(row["wins"]),
+        matches=matches,
+        archetype=None,
+        required_evo_card_ids=tuple(int(c) for c in row.get("required_evo_card_ids", ())),
+        required_hero_card_ids=tuple(int(c) for c in row.get("required_hero_card_ids", ())),
+        unique_players=unique_players,
+        top_player_share=top_player_share,
+        war_matches=war_matches,
+        mode_breakdown=mode_breakdown,
+        adoption_tier=adoption_tier,
+    )
 
 
 class SynergyScorer(Protocol):
@@ -222,6 +391,11 @@ class DeckScoreBreakdown(BaseModel):
     is_substituted: bool = False
     is_synthesized: bool = False
     source_label: str = "meta"
+    matches: int = Field(default=0, ge=0)
+    unique_players: int | None = Field(default=None, ge=0)
+    top_player_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    war_matches: int | None = Field(default=None, ge=0)
+    adoption_tier: AdoptionTier | None = None
     breakpoint_report: BreakpointReport | None = None
     synergy_report: SynergyReport | None = None
 
@@ -266,15 +440,40 @@ def _rank_against_sorted_ref(
     return max(0.0, min(1.0, (below + 0.5 * equal) / float(n_ref)))
 
 
+def _effective_meta_matches(deck: MetaDeck) -> float:
+    """Discount sample count by single-player concentration to stop one-trick inflation."""
+    if deck.matches <= 0:
+        return 0.0
+    if deck.unique_players is not None and deck.unique_players <= 1:
+        return min(float(deck.matches), 1.0)
+    if deck.top_player_share is not None:
+        return float(deck.matches) * max(0.05, 1.0 - float(deck.top_player_share))
+    return float(deck.matches)
+
+
+def _provenance_shrunk_win_rate(deck: MetaDeck) -> float:
+    if deck.matches <= 0:
+        return DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE
+    eff_n = _effective_meta_matches(deck)
+    raw_wr = deck.wins / deck.matches
+    prior_wins = PROVENANCE_BAYES_PRIOR_MATCHES * DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE
+    return (eff_n * raw_wr + prior_wins) / (eff_n + PROVENANCE_BAYES_PRIOR_MATCHES)
+
+
 def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
-    """Map each ``deck_id`` to a popularity-stabilized smoothed win-rate percentile.
+    """Map each ``deck_id`` to a popularity- and breadth-stabilized meta score.
 
-    Blends ``0.65 * pct_rank(eb_win_rate_m150) + 0.35 * pct_rank(log1p(matches))``
-    so high-volume proven decks outrank low-sample win-streak noise.
+    When provenance metrics (``unique_players`` / ``top_player_share``) are present:
+    - Anchors reference distributions strictly to non-experimental real decks.
+    - Discounts single-player concentration via effective sample size and applies
+      stronger Empirical Bayes shrinkage (``m = 300``).
+    - Blends rank percentiles with an absolute shrunk win-rate term and player-breadth
+      score to prevent tail-of-corpus rank-percentile flattening.
+    - Caps ``emerging`` and ``experimental`` tiers so low-adoption brews cannot
+      masquerade as proven top meta decks.
 
-    When synthetic substituted variants are present alongside real meta decks,
-    ranks are anchored strictly to the real unsubstituted corpus so variant
-    expansion never drifts real-deck ``M`` percentiles.
+    When provenance columns are absent (legacy corpora), preserves the exact
+    ``0.65 * pct_rank(eb_win_rate_m150) + 0.35 * pct_rank(log1p(matches))`` formula.
     """
     if not decks:
         return {}
@@ -286,21 +485,64 @@ def compute_corpus_percentiles(decks: Sequence[MetaDeck]) -> dict[str, float]:
         for d in decks
         if not d.is_substituted and not d.is_synthesized and d.substitutions_count == 0
     ]
-    ref_decks = base_decks if len(base_decks) >= 2 else list(decks)
+    real_pool = base_decks if len(base_decks) >= 2 else list(decks)
+    has_provenance = any(d.unique_players is not None for d in real_pool)
+
+    if not has_provenance:
+        ref_ids = {d.deck_id for d in real_pool}
+        sorted_ref_rates = sorted(
+            empirical_bayes_win_rate(d.wins, d.matches) for d in real_pool
+        )
+        sorted_ref_log_matches = sorted(math.log1p(d.matches) for d in real_pool)
+
+        percentiles: dict[str, float] = {}
+        for deck in decks:
+            rate = empirical_bayes_win_rate(deck.wins, deck.matches)
+            log_m = math.log1p(deck.matches)
+            is_member = deck.deck_id in ref_ids
+            rate_pct = _rank_against_sorted_ref(rate, sorted_ref_rates, is_member=is_member)
+            pop_pct = _rank_against_sorted_ref(log_m, sorted_ref_log_matches, is_member=is_member)
+            percentiles[deck.deck_id] = 0.65 * rate_pct + 0.35 * pop_pct
+        return percentiles
+
+    # Provenance-aware ranking: anchor reference strictly to non-experimental real decks.
+    non_exp_ref = [d for d in real_pool if d.resolved_adoption_tier != "experimental"]
+    ref_decks = non_exp_ref if len(non_exp_ref) >= 2 else real_pool
     ref_ids = {d.deck_id for d in ref_decks}
 
-    sorted_ref_rates = sorted(empirical_bayes_win_rate(d.wins, d.matches) for d in ref_decks)
-    sorted_ref_log_matches = sorted(math.log1p(d.matches) for d in ref_decks)
+    sorted_ref_rates = sorted(_provenance_shrunk_win_rate(d) for d in ref_decks)
+    sorted_ref_logs = sorted(math.log1p(_effective_meta_matches(d)) for d in ref_decks)
 
-    percentiles: dict[str, float] = {}
+    log_player_scale = math.log1p(40.0)
+    scores: dict[str, float] = {}
     for deck in decks:
-        rate = empirical_bayes_win_rate(deck.wins, deck.matches)
-        log_m = math.log1p(deck.matches)
+        shrunk_wr = _provenance_shrunk_win_rate(deck)
+        eff_n = _effective_meta_matches(deck)
         is_member = deck.deck_id in ref_ids
-        rate_pct = _rank_against_sorted_ref(rate, sorted_ref_rates, is_member=is_member)
-        pop_pct = _rank_against_sorted_ref(log_m, sorted_ref_log_matches, is_member=is_member)
-        percentiles[deck.deck_id] = 0.65 * rate_pct + 0.35 * pop_pct
-    return percentiles
+        rate_pct = _rank_against_sorted_ref(shrunk_wr, sorted_ref_rates, is_member=is_member)
+        # Absolute shrunk WR signal prevents tail-of-corpus rank stretching on tiny diffs.
+        rate_abs = max(0.0, min(1.0, 0.50 + (shrunk_wr - 0.50) * 10.0))
+        pop_pct = _rank_against_sorted_ref(math.log1p(eff_n), sorted_ref_logs, is_member=is_member)
+        if deck.unique_players is not None:
+            top_share = deck.top_player_share if deck.top_player_share is not None else 0.5
+            breadth = min(1.0, math.log1p(deck.unique_players) / log_player_scale) * (
+                1.0 - 0.5 * top_share
+            )
+        else:
+            breadth = 0.5 * pop_pct
+
+        base_m = 0.30 * rate_pct + 0.20 * rate_abs + 0.25 * pop_pct + 0.25 * breadth
+        tier = deck.resolved_adoption_tier
+        if tier == "proven":
+            final_m = base_m
+        elif tier == "emerging":
+            final_m = min(0.78, base_m * 0.92)
+        elif tier == "experimental":
+            final_m = min(0.45, base_m * 0.55)
+        else:
+            final_m = min(0.65, base_m * 0.85)
+        scores[deck.deck_id] = max(0.0, min(1.0, final_m))
+    return scores
 
 
 def _card_map(profile: PlayerProfile) -> dict[int, PlayerCard]:
@@ -904,6 +1146,11 @@ def evaluate_deck(
         is_substituted=deck.is_substituted,
         is_synthesized=deck.is_synthesized,
         source_label=source_label,
+        matches=deck.matches,
+        unique_players=deck.unique_players,
+        top_player_share=deck.top_player_share,
+        war_matches=deck.war_matches,
+        adoption_tier=deck.resolved_adoption_tier if not deck.is_synthesized else None,
         breakpoint_report=breakpoint_report,
         synergy_report=synergy_report,
     )
@@ -976,9 +1223,9 @@ def evaluate_corpus(
                 v_prob = synth_v[idx_pos]
                 # Full Model A percentile when validity >= 0.70; smoothly damped below 0.70.
                 v_gate = min(1.0, v_prob / 0.70) if v_prob < 0.70 else 1.0
-                # Cap gently at 0.85 so unproven synthesized decks earn top spots through real
-                # level/evo/playstyle/synergy superiority rather than extrapolating past meta #1.
-                synth_meta_scores[feat_i] = min(0.85, m_pct * v_gate)
+                # Cap conservatively at 0.62 so unproven synthesized decks never outscore
+                # proven, well-leveled War/meta staples purely from noisy Model A variance.
+                synth_meta_scores[feat_i] = min(_SYNTH_META_CAP, m_pct * v_gate)
         else:
             for feat_i in synth_indices:
                 synth_meta_scores[feat_i] = 0.50
@@ -1028,8 +1275,15 @@ __all__ = [
     "DEFAULT_EMPIRICAL_BAYES_PRIOR_WINRATE",
     "DEFAULT_LEVEL_DECAY_LAMBDA",
     "DEFAULT_TOWER_TROOP_ID",
+    "EXPERIMENTAL_MAX_UNIQUE_PLAYERS",
+    "EXPERIMENTAL_MIN_TOP_PLAYER_SHARE",
+    "PROVENANCE_BAYES_PRIOR_MATCHES",
+    "PROVEN_MAX_TOP_PLAYER_SHARE",
+    "PROVEN_MIN_MATCHES",
+    "PROVEN_MIN_UNIQUE_PLAYERS",
     "WAR_BALANCED_PRESET",
     "WEIGHT_PRESETS",
+    "AdoptionTier",
     "DeckScoreBreakdown",
     "DeckSetScore",
     "DefaultSynergyScorer",
@@ -1039,10 +1293,12 @@ __all__ = [
     "SynergyScorer",
     "WeightPreset",
     "check_deck_feasibility",
+    "classify_adoption_tier",
     "compute_corpus_percentiles",
     "empirical_bayes_win_rate",
     "evaluate_corpus",
     "evaluate_deck",
     "get_form_slot_limits",
+    "meta_deck_from_record",
     "score_deck_set",
 ]

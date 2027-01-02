@@ -8,7 +8,7 @@ on:
 jobs:
   keep-alive:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -19,7 +19,7 @@ jobs:
           python -m pip install --upgrade pip playwright
           python -m playwright install --with-deps chromium
 
-      - name: Wake Streamlit app if sleeping
+      - name: Wake and verify Streamlit app hydration
         env:
           APP_URL: "https://clash-royale-deck-agent.streamlit.app/"
         run: |
@@ -30,40 +30,79 @@ jobs:
           from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
           url = os.environ["APP_URL"]
-          with sync_playwright() as p:
-              browser = p.chromium.launch(headless=True)
-              page = browser.new_page()
-              try:
-                  response = page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                  if response is None or response.status >= 400:
-                      status = response.status if response is not None else "no response"
-                      print(f"ERROR: {url} returned HTTP {status}", file=sys.stderr)
-                      sys.exit(1)
-                  print(f"Loaded {url} (HTTP {response.status})")
+          APP_READY_SELECTORS = (
+              '[data-testid="stAppViewContainer"] [data-testid="stForm"]',
+              '[data-testid="stAppViewContainer"] h1',
+          )
+          SKELETON_SELECTOR = '[data-testid="stAppSkeleton"]'
+          APP_TEXT_MARKER = "Clash Royale"
 
-                  # Give the page a moment to render either the wake prompt or the app iframe.
-                  page.wait_for_timeout(5_000)
-
+          def wait_for_hydration(page, timeout_ms: int = 90_000) -> bool:
+              deadline = time.monotonic() + (timeout_ms / 1000.0)
+              while time.monotonic() < deadline:
                   wake_button = page.get_by_role("button", name="Yes, get this app back up!")
                   if wake_button.count() > 0 and wake_button.first.is_visible():
                       print("App is sleeping; clicking wake button...")
                       wake_button.first.click()
-                      page.wait_for_timeout(15_000)
+                      page.wait_for_timeout(10_000)
+                      continue
 
-                  # Wait for the Streamlit app iframe to attach and connect its WebSocket.
-                  try:
-                      iframe_el = page.wait_for_selector("iframe", timeout=45_000)
-                      if iframe_el is not None:
-                          frame = iframe_el.content_frame()
-                          if frame is not None:
-                              frame.wait_for_load_state("domcontentloaded", timeout=30_000)
-                      print("Streamlit iframe connected.")
-                  except PlaywrightTimeoutError:
-                      print("No iframe selector detected within timeout; checking main page.")
+                  targets = [page]
+                  iframe_el = page.query_selector("iframe")
+                  if iframe_el is not None:
+                      frame = iframe_el.content_frame()
+                      if frame is not None:
+                          targets.insert(0, frame)
 
-                  # Keep session open so Streamlit registers an active WebSocket connection.
-                  time.sleep(10)
-                  print(f"Keep-alive complete. Final URL: {page.url}")
+                  for target in targets:
+                      try:
+                          has_skeleton = target.locator(SKELETON_SELECTOR).count() > 0
+                          has_marker = target.get_by_text(APP_TEXT_MARKER, exact=False).count() > 0
+                          has_ready = any(
+                              target.locator(sel).count() > 0 for sel in APP_READY_SELECTORS
+                          )
+                          if has_ready and has_marker and not has_skeleton:
+                              return True
+                      except Exception:
+                          continue
+                  page.wait_for_timeout(2_500)
+              return False
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              try:
+                  hydrated = False
+                  for attempt in (1, 2):
+                      try:
+                          response = page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                      except PlaywrightTimeoutError as exc:
+                          print(f"Attempt {attempt} navigation timeout: {exc}", file=sys.stderr)
+                          continue
+                      if response is None or response.status >= 400:
+                          status = response.status if response is not None else "no response"
+                          print(f"ERROR: {url} returned HTTP {status}", file=sys.stderr)
+                          sys.exit(1)
+                      print(f"Attempt {attempt}: loaded {url} (HTTP {response.status})")
+                      if wait_for_hydration(page, timeout_ms=90_000):
+                          hydrated = True
+                          break
+                      print(
+                          f"Attempt {attempt}: app stayed on skeleton/unhydrated; retrying...",
+                          file=sys.stderr,
+                      )
+
+                  if not hydrated:
+                      print(
+                          f"ERROR: {url} did not finish hydrating within timeout "
+                          "(stuck on loading skeleton or wake screen).",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+                  # Keep the hydrated session briefly open so the active WebSocket registers.
+                  time.sleep(5)
+                  print(f"Keep-alive verified hydrated UI. Final URL: {page.url}")
               finally:
                   browser.close()
           EOF

@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import html
+from typing import TYPE_CHECKING
 
 import streamlit as st
 
 from components.data import prefetch_image_urls, resolve_image_url
 from cr_agent.domain.cards import TOWER_TROOP_NAMES, get_card_metadata
-from cr_agent.ml.matchups import MatchupReport
-from cr_agent.optimizer.scout import (
-    CounterLineupResult,
-    OpponentDossier,
-    ScoutedDeck,
-    format_scouted_deck_label,
-)
-from cr_agent.optimizer.solver import order_deck_slots
 from cr_agent.scoring.evaluator import DeckScoreBreakdown, ScoringMode
+
+if TYPE_CHECKING:
+    from cr_agent.ml.matchups import MatchupReport
+    from cr_agent.optimizer.scout import CounterLineupResult, OpponentDossier, ScoutedDeck
 
 
 def _plain_status_line(
@@ -69,6 +66,59 @@ def _synergy_label(score: float) -> str:
     return "Risky"
 
 
+def _format_provenance_signal(
+    deck: DeckScoreBreakdown,
+    *,
+    is_war_context: bool = False,
+) -> tuple[str, str, str | None]:
+    """Return ``(pill_css_cls, pill_label, detail_line_or_none)`` for trust signals."""
+    war_suffix = (
+        f" · {deck.war_matches} war"
+        if deck.war_matches is not None and deck.war_matches > 0
+        else ""
+    )
+    if deck.source_label == "custom":
+        label = "Custom Fallback" if is_war_context else "Custom Built"
+        return "custom", label, "Synthesized collection-gap deck (no direct match history)"
+
+    if deck.source_label == "1-swap":
+        if deck.unique_players is not None and deck.matches > 0:
+            detail = (
+                f"Safe 1-Swap from {deck.unique_players} players · "
+                f"{deck.matches:,} matches{war_suffix}"
+            )
+        elif deck.matches > 0:
+            detail = f"Safe 1-Swap · {deck.matches:,} matches{war_suffix}"
+        else:
+            detail = None
+        return "swap", "Safe 1-Swap", detail
+
+    tier = deck.adoption_tier
+    if tier == "proven" and deck.unique_players is not None:
+        return (
+            "proven",
+            f"Proven Meta · {deck.unique_players} players · {deck.matches:,} matches{war_suffix}",
+            None,
+        )
+    if tier == "emerging" and deck.unique_players is not None:
+        return (
+            "emerging",
+            f"Emerging · {deck.unique_players} players · {deck.matches:,} matches{war_suffix}",
+            None,
+        )
+    if tier == "experimental" and deck.unique_players is not None:
+        return (
+            "experimental",
+            f"Experimental · {deck.unique_players} players · {deck.matches:,} matches{war_suffix}",
+            None,
+        )
+    if deck.matches > 0:
+        if deck.matches >= 40:
+            return "proven", f"Proven Meta · {deck.matches:,} matches{war_suffix}", None
+        return "emerging", f"Low Sample · {deck.matches:,} matches{war_suffix}", None
+    return "meta", "Meta", None
+
+
 def render_deck_card_html(
     deck: DeckScoreBreakdown,
     ordered_ids: tuple[int, ...],
@@ -81,6 +131,7 @@ def render_deck_card_html(
     boost_min_level: int | None = None,
     display_fixed_level: int | None = None,
     est_meta_wr: float | None = None,
+    is_war_context: bool = False,
 ) -> str:
     safe_name = html.escape(deck.name)
     safe_arch = html.escape(deck.archetype.value.replace("_", " "))
@@ -194,12 +245,18 @@ def render_deck_card_html(
     slot_label_html = (
         f'<div class="cr-slot-label">{html.escape(slot_label)}</div>' if slot_label else ""
     )
-    if deck.source_label == "custom":
-        source_pill_html = '<span class="cr-src-pill custom">CUSTOM BUILT</span>'
-    elif deck.source_label == "1-swap":
-        source_pill_html = '<span class="cr-src-pill swap">1-SWAP</span>'
-    else:
-        source_pill_html = '<span class="cr-src-pill meta">META</span>'
+    src_cls, src_label, prov_detail = _format_provenance_signal(
+        deck,
+        is_war_context=is_war_context,
+    )
+    source_pill_html = (
+        f'<span class="cr-src-pill {src_cls}">{html.escape(src_label)}</span>'
+    )
+    prov_line_html = (
+        f'<div class="cr-prov-line">{html.escape(prov_detail)}</div>'
+        if prov_detail
+        else ""
+    )
 
     return (
         '<div class="cr-deck-box">'
@@ -214,6 +271,7 @@ def render_deck_card_html(
         f"<span>{tower_img}{safe_tower}</span>"
         f"{wr_html}"
         "</div>"
+        f"{prov_line_html}"
         f'<div class="cr-status-line {status_cls}">{html.escape(status_text)}</div>'
         f'<div class="cr-card-grid">{"".join(tiles_html)}</div>'
         "</div>"
@@ -238,6 +296,18 @@ def render_deck_details_expander(
             or personalization_strength > 0.0
         ):
             st.caption(f"Playstyle fit: **{round(deck.affinity_score * 100)}%**")
+
+        if deck.matches > 0 or deck.unique_players is not None:
+            prov_bits = [f"Matches: **{deck.matches:,}**"]
+            if deck.unique_players is not None:
+                prov_bits.append(f"Players: **{deck.unique_players}**")
+            if deck.top_player_share is not None:
+                prov_bits.append(f"Top player share: **{deck.top_player_share:.0%}**")
+            if deck.war_matches is not None and deck.war_matches > 0:
+                prov_bits.append(f"War matches: **{deck.war_matches}**")
+            if deck.adoption_tier is not None and deck.adoption_tier != "unknown":
+                prov_bits.append(f"Tier: **{deck.adoption_tier.title()}**")
+            st.caption(" · ".join(prov_bits))
 
         bp = deck.breakpoint_report
         if bp is not None and bp.alerts:
@@ -286,7 +356,10 @@ def render_single_deck_tile(
     boost_min_level: int | None = None,
     display_fixed_level: int | None = None,
     est_meta_wr: float | None = None,
+    is_war_context: bool = False,
 ) -> None:
+    from cr_agent.optimizer.solver import order_deck_slots
+
     ordered_ids = order_deck_slots(
         deck.card_ids,
         active_evolutions=deck.active_evolutions,
@@ -305,6 +378,7 @@ def render_single_deck_tile(
             boost_min_level=boost_min_level,
             display_fixed_level=display_fixed_level,
             est_meta_wr=est_meta_wr,
+            is_war_context=is_war_context,
         ),
         unsafe_allow_html=True,
     )
@@ -328,6 +402,8 @@ def render_opponent_dossier_html(
     *,
     highlight_index: int | None = None,
 ) -> str:
+    from cr_agent.optimizer.scout import format_scouted_deck_label
+
     safe_name = html.escape(dossier.name)
     safe_tag = html.escape(dossier.tag)
     tower_label = (
@@ -386,6 +462,9 @@ def render_target_deck_html(
     display_level: int | None = None,
 ) -> str:
     """Render a compact visual preview of an opponent's single target deck."""
+    from cr_agent.optimizer.scout import format_scouted_deck_label
+    from cr_agent.optimizer.solver import order_deck_slots
+
     ordered_ids = order_deck_slots(
         deck.card_ids,
         active_evolutions=deck.active_evolutions,
@@ -459,6 +538,8 @@ def render_target_deck_html(
 
 def render_duel_assignment_html(counter_result: CounterLineupResult) -> str:
     """Render optimal 1-to-1 Duel pairing plan plus a color-coded matchup matrix."""
+    from cr_agent.optimizer.scout import format_scouted_deck_label
+
     if not counter_result.assignments:
         return ""
     opp_labels = [

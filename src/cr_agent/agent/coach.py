@@ -18,6 +18,7 @@ from cr_agent.models.clash import BattleLogEntry, PlayerProfile
 from cr_agent.optimizer.advisor import UpgradeRoadmap, compute_upgrade_roadmap
 from cr_agent.optimizer.candidates import expand_corpus_with_safe_variants
 from cr_agent.optimizer.solver import (
+    DeckPoolMode,
     GameFormat,
     OptimizationResult,
     OptimizerConfig,
@@ -386,6 +387,7 @@ class CoachTools:
         base_must_include_cards: frozenset[int] = frozenset(),
         base_excluded_archetypes: frozenset[DeckArchetype] = frozenset(),
         default_expand_variants: bool = False,
+        deck_pool_mode: DeckPoolMode | None = None,
     ) -> None:
         self.profile = profile
         self.playstyle = playstyle
@@ -401,6 +403,7 @@ class CoachTools:
         self.base_must_include_cards = base_must_include_cards
         self.base_excluded_archetypes = base_excluded_archetypes
         self.default_expand_variants = default_expand_variants
+        self.deck_pool_mode = deck_pool_mode
 
     def fetch_and_profile_player(self, tag: str) -> tuple[PlayerProfile, PlayerPlaystyle]:
         """Fetch live player profile and battlelog via Clash Royale API and re-profile."""
@@ -467,6 +470,15 @@ class CoachTools:
         all_excluded = self.base_excluded_cards | frozenset(int(c) for c in excluded_cards)
         all_must = self.base_must_include_cards | frozenset(int(c) for c in must_include)
         all_excl_arch = self.base_excluded_archetypes | frozenset(excluded_archetypes)
+        resolved_pool_mode = (
+            self.deck_pool_mode
+            if self.deck_pool_mode is not None
+            else (
+                DeckPoolMode.PROVEN
+                if game_format is GameFormat.CLAN_WAR
+                else DeckPoolMode.BALANCED
+            )
+        )
         return optimize_deck_sets(
             candidates,
             self.profile,
@@ -475,6 +487,7 @@ class CoachTools:
                 game_format=game_format,
                 num_decks=num_decks,
                 mode=effective_mode,
+                deck_pool_mode=resolved_pool_mode,
                 personalization_strength=self.personalization_strength,
                 min_card_level=self.min_card_level,
                 min_owned_card_level=self.min_owned_card_level,

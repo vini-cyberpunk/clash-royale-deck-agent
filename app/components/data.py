@@ -9,31 +9,25 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
-import pandas as pd
 import streamlit as st
-from pydantic import SecretStr
 
-from cr_agent.api.client import (
-    DEFAULT_BASE_URL,
-    ClashRoyaleClient,
-    ClashRoyaleSettings,
-    normalize_player_tag,
-)
 from cr_agent.domain.cards import TOWER_TROOP_NAMES, DeckArchetype, get_card_metadata
-from cr_agent.ml.level_calibrator import LevelCalibratorModel
-from cr_agent.ml.validity_gate import HybridSynergyScorer
-from cr_agent.models.clash import BattleLogEntry, CardCatalogResponse, PlayerProfile
-from cr_agent.optimizer.scout import OpponentDossier, scout_opponent
-from cr_agent.optimizer.solver import (
-    disambiguate_deck_names,
-    humanize_deck_name,
-    load_seed_meta_decks,
+from cr_agent.scoring.evaluator import (
+    MetaDeck,
+    SynergyScorer,
+    get_form_slot_limits,
+    meta_deck_from_record,
 )
-from cr_agent.profiler.playstyle import PlayerPlaystyle, profile_playstyle
-from cr_agent.scoring.evaluator import MetaDeck, SynergyScorer, get_form_slot_limits
+
+if TYPE_CHECKING:
+    import httpx
+
+    from cr_agent.ml.level_calibrator import LevelCalibratorModel
+    from cr_agent.models.clash import BattleLogEntry, PlayerProfile
+    from cr_agent.optimizer.scout import OpponentDossier
+    from cr_agent.profiler.playstyle import PlayerPlaystyle
 
 FIXTURE_PLAYER = Path("tests/fixtures/player.json")
 FIXTURE_BATTLELOG = Path("tests/fixtures/battlelog.json")
@@ -45,8 +39,18 @@ MODELS_DIR = Path("models")
 MAX_CACHE_ENTRIES = 16
 
 
-_IMAGE_PROBE_CLIENT = httpx.Client(timeout=1.5, follow_redirects=True)
+_IMAGE_PROBE_CLIENT: httpx.Client | None = None
 _LAST_SCORER_ERROR: str | None = None
+
+
+def _get_image_probe_client() -> httpx.Client:
+    """Lazily initialize the shared HTTP client so module import stays instant."""
+    global _IMAGE_PROBE_CLIENT
+    if _IMAGE_PROBE_CLIENT is None:
+        import httpx
+
+        _IMAGE_PROBE_CLIENT = httpx.Client(timeout=1.5, follow_redirects=True)
+    return _IMAGE_PROBE_CLIENT
 
 
 def get_scorer_load_error() -> str | None:
@@ -90,7 +94,7 @@ def hydrate_env_from_secrets() -> None:
 @st.cache_data(ttl=86400, show_spinner=False)
 def _head_url_ok(url: str) -> bool:
     try:
-        response = _IMAGE_PROBE_CLIENT.head(url)
+        response = _get_image_probe_client().head(url)
         return response.status_code < 400
     except Exception:
         return False
@@ -155,33 +159,23 @@ def _discover_ml_artifact_pair() -> tuple[Path, Path] | None:
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_meta_corpus_cached(path_str: str, mtime_ns: int) -> list[MetaDeck]:
     _ = mtime_ns
+    from cr_agent.optimizer.solver import (
+        disambiguate_deck_names,
+        humanize_deck_name,
+        load_seed_meta_decks,
+    )
+
     path = Path(path_str)
     if path.suffix.lower() == ".json":
         return load_seed_meta_decks(path)
+
+    import pandas as pd
+
     df = pd.read_parquet(path)
-    decks: list[MetaDeck] = []
-    for row in df.to_dict(orient="records"):
-        deck_id = str(row["deck_id"])
-        archetype = str(row.get("archetype") or "hybrid")
-        card_ids = tuple(int(c) for c in row["card_ids"])
-        raw_name = row.get("name")
-        name = (
-            str(raw_name)
-            if raw_name
-            else humanize_deck_name(card_ids, archetype, deck_id)
-        )
-        decks.append(
-            MetaDeck(
-                deck_id=deck_id,
-                name=name,
-                card_ids=card_ids,
-                tower_troop_id=int(row["tower_troop_id"]),
-                wins=int(row["wins"]),
-                matches=int(row["matches"]),
-                required_evo_card_ids=tuple(int(c) for c in row["required_evo_card_ids"]),
-                required_hero_card_ids=tuple(int(c) for c in row["required_hero_card_ids"]),
-            )
-        )
+    decks = [
+        meta_deck_from_record(row, name_fn=humanize_deck_name)
+        for row in df.to_dict(orient="records")
+    ]
     return disambiguate_deck_names(decks)
 
 
@@ -194,6 +188,8 @@ def load_meta_corpus(path: Path) -> list[MetaDeck]:
 
 @st.cache_resource
 def load_catalog_icon_map() -> dict[int, dict[str, str]]:
+    from cr_agent.models.clash import CardCatalogResponse
+
     icon_map: dict[int, dict[str, str]] = {}
     if not FIXTURE_CARDS.exists():
         return icon_map
@@ -240,6 +236,8 @@ def load_scorer() -> SynergyScorer | None:
         _LAST_SCORER_ERROR = None
         return None
     try:
+        from cr_agent.ml.validity_gate import HybridSynergyScorer
+
         scorer = HybridSynergyScorer.from_paths(*pair)
         _LAST_SCORER_ERROR = None
         return scorer
@@ -254,6 +252,8 @@ def load_level_calibrator() -> LevelCalibratorModel | None:
         cal_path = base_dir / "level_calibrator.joblib"
         if cal_path.exists():
             try:
+                from cr_agent.ml.level_calibrator import LevelCalibratorModel
+
                 return LevelCalibratorModel.load(cal_path)
             except Exception:
                 return None
@@ -267,6 +267,14 @@ def fetch_live_player_raw(
     base_url: str,
     refresh_nonce: int = 0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    from pydantic import SecretStr
+
+    from cr_agent.api.client import (
+        DEFAULT_BASE_URL,
+        ClashRoyaleClient,
+        ClashRoyaleSettings,
+    )
+
     _ = refresh_nonce
 
     async def _fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -304,6 +312,10 @@ def load_player_bundle(
     *,
     refresh_nonce: int = 0,
 ) -> tuple[PlayerProfile, PlayerPlaystyle, list[BattleLogEntry]]:
+    from cr_agent.api.client import DEFAULT_BASE_URL, normalize_player_tag
+    from cr_agent.models.clash import BattleLogEntry, PlayerProfile
+    from cr_agent.profiler.playstyle import profile_playstyle
+
     if use_demo:
         player = PlayerProfile.model_validate(
             json.loads(FIXTURE_PLAYER.read_text(encoding="utf-8"))
@@ -350,6 +362,9 @@ def load_meta_freshness_label(artifacts_dir: Path = ARTIFACTS_DIR) -> str | None
 def build_demo_opponent(
     meta_decks: list[MetaDeck],
 ) -> tuple[PlayerProfile, list[BattleLogEntry]]:
+    from cr_agent.models.clash import BattleLogEntry, PlayerProfile
+    from cr_agent.optimizer.solver import load_seed_meta_decks
+
     pool = meta_decks if len(meta_decks) >= 4 else load_seed_meta_decks()
     chosen_decks: list[MetaDeck] = []
     seen_archs: set[DeckArchetype] = set()
@@ -464,6 +479,10 @@ def load_opponent_dossier(
     *,
     refresh_nonce: int = 0,
 ) -> OpponentDossier:
+    from cr_agent.api.client import DEFAULT_BASE_URL, normalize_player_tag
+    from cr_agent.models.clash import BattleLogEntry, PlayerProfile
+    from cr_agent.optimizer.scout import scout_opponent
+
     normalized_tag = normalize_player_tag(tag_input)
     token = get_secret_or_env("CR_API_TOKEN")
     if not token:

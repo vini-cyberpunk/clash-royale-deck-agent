@@ -28,6 +28,7 @@ from cr_agent.optimizer.scout import (
 from cr_agent.optimizer.solver import (
     DEFAULT_SEED_CORPUS_PATH,
     FORMAT_DEFAULT_NUM_DECKS,
+    DeckPoolMode,
     GameFormat,
     OptimizationResult,
     OptimizedDeckSet,
@@ -48,6 +49,7 @@ __all__ = [
     "CardUpgradeROI",
     "CounterDeckResult",
     "CounterLineupResult",
+    "DeckPoolMode",
     "DuelPairing",
     "FormKind",
     "FormUnlockROI",
