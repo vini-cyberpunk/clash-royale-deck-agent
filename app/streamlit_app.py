@@ -48,6 +48,7 @@ from cr_agent.domain.cards import (  # noqa: E402
 )
 from cr_agent.scoring.evaluator import (  # noqa: E402
     WAR_BALANCED_PRESET,
+    WAR_LEVEL_SAFE_PRESET,
     ScoringMode,
     WeightPreset,
 )
@@ -84,7 +85,7 @@ _DECK_POOL_SHORT_LABELS: dict[str, str] = {
 _GOAL_LABELS: dict[str, str] = {
     "best_overall": "Best Overall (Meta + Levels)",
     "pure_meta": "Pure Meta (Ignore Low Levels)",
-    "level_safe": "Level-Safe (Favor Maxed)",
+    "level_safe": "Level-Safe (Max Levels First)",
     "tournament": "Tournament (Equal Levels)",
 }
 _PERSONALIZATION_LABELS: dict[float, str] = {
@@ -155,7 +156,7 @@ def _resolve_scoring_mode(
         return ScoringMode.HIGH_LADDER, ScoringMode.HIGH_LADDER
     if goal_key == "level_safe":
         if game_format is _GameFormat.CLAN_WAR:
-            return ScoringMode.LADDER_PUSH, WAR_BALANCED_PRESET
+            return ScoringMode.LADDER_PUSH, WAR_LEVEL_SAFE_PRESET
         return ScoringMode.LADDER_PUSH, ScoringMode.LADDER_PUSH
     # "best_overall"
     if game_format is _GameFormat.CLAN_WAR:
@@ -563,43 +564,70 @@ def main() -> None:
                     key=f"top_k_{game_format.value}",
                 )
 
-            t1, t2, t3 = st.columns([1.4, 1.3, 1.1], vertical_alignment="bottom")
-            with t1:
-                if build_mode == "pure_meta":
+            if build_mode == "pure_meta":
+                t1, t2, t3 = st.columns([1.4, 1.3, 1.1], vertical_alignment="bottom")
+                with t1:
                     expand_variants = st.toggle(
                         "Allow 1-Card Swaps (fills underleveled slots)",
                         key="expand_variants",
                     )
+                with t2:
+                    pool_key_name = f"deck_pool_{game_format.value}"
+                    if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
+                        st.session_state[pool_key_name] = (
+                            "proven" if game_format is GameFormat.CLAN_WAR else "balanced"
+                        )
+                    deck_pool_key = str(
+                        st.selectbox(
+                            "Deck Pool / Quality Guard",
+                            options=list(_DECK_POOL_LABELS.keys()),
+                            format_func=lambda k: _DECK_POOL_LABELS[k],
+                            key=pool_key_name,
+                        )
+                    )
+                with t3:
+                    min_owned_card_level = st.selectbox(
+                        "Minimum Card Level (strict)",
+                        options=[None, 13, 14, 15, 16],
+                        index=0,
+                        format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
+                        key=f"min_owned_lvl_{game_format.value}",
+                    )
+            else:
+                expand_variants = bool(st.session_state["expand_variants"])
+                t_pool, t_min = st.columns(2, vertical_alignment="bottom")
+                with t_pool:
+                    pool_key_name = f"deck_pool_{game_format.value}"
+                    if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
+                        st.session_state[pool_key_name] = (
+                            "proven" if game_format is GameFormat.CLAN_WAR else "balanced"
+                        )
+                    deck_pool_key = str(
+                        st.selectbox(
+                            "Deck Pool / Quality Guard",
+                            options=list(_DECK_POOL_LABELS.keys()),
+                            format_func=lambda k: _DECK_POOL_LABELS[k],
+                            key=pool_key_name,
+                        )
+                    )
+                with t_min:
+                    min_owned_card_level = st.selectbox(
+                        "Minimum Card Level (strict)",
+                        options=[None, 13, 14, 15, 16],
+                        index=0,
+                        format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
+                        key=f"min_owned_lvl_{game_format.value}",
+                    )
+                if build_mode == "smart_mix":
+                    st.caption(
+                        "Smart Mix: proven meta + safe 1-card swaps + collection-gap "
+                        "War builder when levels or Min Card Level require it."
+                    )
                 else:
-                    st.toggle(
-                        "Allow 1-Card Swaps (always on in Smart Mix / My Collection)",
-                        value=True,
-                        disabled=True,
-                        key="expand_variants_forced",
+                    st.caption(
+                        "My Collection: custom disjoint builder prioritizing your "
+                        "highest-level and comfort cards."
                     )
-                    expand_variants = bool(st.session_state["expand_variants"])
-            with t2:
-                pool_key_name = f"deck_pool_{game_format.value}"
-                if str(st.session_state.get(pool_key_name, "")) not in _DECK_POOL_LABELS:
-                    st.session_state[pool_key_name] = (
-                        "proven" if game_format is GameFormat.CLAN_WAR else "balanced"
-                    )
-                deck_pool_key = str(
-                    st.selectbox(
-                        "Deck Pool / Quality Guard",
-                        options=list(_DECK_POOL_LABELS.keys()),
-                        format_func=lambda k: _DECK_POOL_LABELS[k],
-                        key=pool_key_name,
-                    )
-                )
-            with t3:
-                min_owned_card_level = st.selectbox(
-                    "Minimum Card Level (strict)",
-                    options=[None, 13, 14, 15, 16],
-                    index=0,
-                    format_func=lambda v: "Any level" if v is None else f"Min Lv {v}",
-                    key=f"min_owned_lvl_{game_format.value}",
-                )
 
             if game_format is GameFormat.SEASONAL_ARENA:
                 sc1, sc2 = st.columns([2, 1])
@@ -827,7 +855,9 @@ def main() -> None:
 
     deck_pool_mode = DeckPoolMode(deck_pool_key)
     synthesized_fallback_only = (
-        build_mode != "my_collection" if game_format is GameFormat.CLAN_WAR else False
+        game_format is GameFormat.CLAN_WAR
+        and build_mode == "smart_mix"
+        and min_owned_card_level is None
     )
 
     effective_pers = (
@@ -835,8 +865,17 @@ def main() -> None:
         if build_mode == "my_collection"
         else personalization_strength
     )
-    use_swaps = expand_variants or build_mode in ("smart_mix", "my_collection")
+    use_swaps = (
+        expand_variants
+        if build_mode == "pure_meta"
+        else True
+    )
     use_custom_synth = build_mode in ("smart_mix", "my_collection")
+    use_disjoint_war_synth = use_custom_synth and effective_num_decks >= 2 and (
+        build_mode == "my_collection"
+        or min_owned_card_level is not None
+        or game_format is GameFormat.CLAN_WAR
+    )
     scorer_key = "ml" if scorer is not None else "rules"
     expand_levels: tuple[int | None, ...] = (
         tuple(dict.fromkeys(slot_min_card_levels))
@@ -847,8 +886,10 @@ def main() -> None:
         player_fingerprint,
         selected_corpus,
         build_mode,
+        effective_num_decks,
         deck_pool_mode.value,
         effective_min_card_level,
+        min_owned_card_level,
         slot_min_card_levels,
         must_include_ids,
         effective_excluded_ids,
@@ -861,6 +902,7 @@ def main() -> None:
             from cr_agent.optimizer.candidates import (
                 expand_corpus_with_safe_variants,
                 synthesize_custom_decks,
+                synthesize_disjoint_war_pool,
             )
 
             expansion_base = _filter_meta_by_pool_mode(
@@ -879,6 +921,7 @@ def main() -> None:
                         player,
                         target_level=playstyle.target_level,
                         min_card_level=lvl,
+                        min_owned_card_level=min_owned_card_level,
                     )
                     for item in expanded:
                         if not item.is_substituted:
@@ -888,12 +931,37 @@ def main() -> None:
                             seen_keys.add(key)
                             pool.append(item)
                 if use_custom_synth:
+                    seen_custom_sets: set[frozenset[int]] = set()
+                    custom_decks: list[Any] = []
+                    if use_disjoint_war_synth:
+                        for lvl in expand_levels:
+                            for cd in synthesize_disjoint_war_pool(
+                                expansion_base,
+                                player,
+                                playstyle,
+                                synergy_scorer=scorer,
+                                target_level=playstyle.target_level,
+                                min_card_level=lvl,
+                                min_owned_card_level=min_owned_card_level,
+                                must_include_cards=frozenset(must_include_ids),
+                                excluded_cards=frozenset(effective_excluded_ids),
+                                excluded_archetypes=frozenset(
+                                    DeckArchetype(a) for a in excluded_archs
+                                ),
+                                num_decks=effective_num_decks,
+                                max_chains=10 if build_mode == "my_collection" else 6,
+                                comfort_weight=0.28 if build_mode == "my_collection" else 0.16,
+                                max_pool_decks=48 if build_mode == "my_collection" else 32,
+                            ):
+                                cset = frozenset(cd.card_ids)
+                                if cset not in seen_custom_sets:
+                                    seen_custom_sets.add(cset)
+                                    custom_decks.append(cd)
                     total_custom_cap = 36 if build_mode == "my_collection" else 20
                     per_level_cap = max(
                         1, (total_custom_cap + len(expand_levels) - 1) // len(expand_levels)
                     )
-                    seen_custom_sets: set[frozenset[int]] = set()
-                    custom_decks: list[Any] = []
+                    single_custom_decks: list[Any] = []
                     for lvl in expand_levels:
                         for cd in synthesize_custom_decks(
                             expansion_base,
@@ -902,6 +970,7 @@ def main() -> None:
                             synergy_scorer=scorer,
                             target_level=playstyle.target_level,
                             min_card_level=lvl,
+                            min_owned_card_level=min_owned_card_level,
                             must_include_cards=frozenset(must_include_ids),
                             excluded_cards=frozenset(effective_excluded_ids),
                             excluded_archetypes=frozenset(
@@ -914,11 +983,11 @@ def main() -> None:
                             cset = frozenset(cd.card_ids)
                             if (
                                 cset not in seen_custom_sets
-                                and len(custom_decks) < total_custom_cap
+                                and len(single_custom_decks) < total_custom_cap
                             ):
                                 seen_custom_sets.add(cset)
-                                custom_decks.append(cd)
-                    pool = [*pool, *custom_decks]
+                                single_custom_decks.append(cd)
+                    pool = [*pool, *custom_decks, *single_custom_decks]
                 cache_set(synth_cache, synth_cache_key, pool)
         candidates = synth_cache[synth_cache_key]
     else:
@@ -926,7 +995,7 @@ def main() -> None:
 
     # --- Solve & Coverage-Rerank Once (shared across KPI, Decks, Feedback, Coach) ---
     scoring_mode_key = (
-        f"war_balanced_{base_mode.value}"
+        f"war_preset_{goal_key}"
         if isinstance(effective_scoring_mode, WeightPreset)
         else base_mode.value
     )
@@ -1067,12 +1136,36 @@ def main() -> None:
 
     if active_view == "Decks":
         if not ordered_solutions:
-            _render_recovery_hint(
-                len(player_levels),
-                bool(must_include_ids or effective_excluded_ids or excluded_archs),
-                required_cards=8 * effective_num_decks,
-                format_label=format_label,
-            )
+            required_cards = 8 * effective_num_decks
+            if min_owned_card_level is not None:
+                excl_set = set(effective_excluded_ids)
+                eligible_at_min_lvl = sum(
+                    1
+                    for cid, lv in player_levels.items()
+                    if lv >= min_owned_card_level and cid not in excl_set
+                )
+                if eligible_at_min_lvl < required_cards:
+                    st.warning(
+                        f"You have **{eligible_at_min_lvl}** cards at "
+                        f"**Lv{min_owned_card_level}+**"
+                        + (" (after bans)" if excl_set else "")
+                        + f", but {format_label} needs **{required_cards} unique cards** — "
+                        "lower **Minimum Card Level**, loosen bans, or switch format."
+                    )
+                else:
+                    st.warning(
+                        f"You have **{eligible_at_min_lvl}** cards at "
+                        f"**Lv{min_owned_card_level}+**, but no {format_label} met role & "
+                        "archetype constraints. Try **My Collection** mode, loosen bans, or "
+                        "lower **Minimum Card Level**."
+                    )
+            else:
+                _render_recovery_hint(
+                    len(player_levels),
+                    bool(must_include_ids or effective_excluded_ids or excluded_archs),
+                    required_cards=required_cards,
+                    format_label=format_label,
+                )
         else:
             if (
                 game_format is GameFormat.CLAN_WAR

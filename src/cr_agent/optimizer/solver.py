@@ -475,10 +475,14 @@ def _apply_deck_pool_guard(
     return candidates
 
 
-def _war_provenance_adj_pts(breakdown: DeckScoreBreakdown) -> float:
+def _war_provenance_adj_pts(
+    breakdown: DeckScoreBreakdown,
+    *,
+    allow_synth_peer: bool = False,
+) -> float:
     """Return objective adjustment (in Q_set-equivalent points) for 4-deck War cohesion."""
     if breakdown.is_synthesized:
-        return -2.0
+        return -0.25 if allow_synth_peer else -2.0
     tier = breakdown.adoption_tier
     sub_pen = -0.35 if breakdown.is_substituted else 0.0
     if tier == "proven":
@@ -525,11 +529,14 @@ def _prune_candidates_stratified(
     *,
     score_key: Callable[[DeckScoreBreakdown], float] | None = None,
     min_pure_meta_frac: float = 0.60,
+    min_synth_frac: float = 0.0,
 ) -> list[DeckScoreBreakdown]:
-    """Keep top-scoring candidates stratified across archetypes while protecting pure meta.
+    """Keep top-scoring candidates stratified across archetypes while protecting cores.
 
     Reserves at least ``min_pure_meta_frac`` of each archetype quota (and overflow budget)
-    for unmodified meta decks so 1-card swap clones never crowd out genuine meta cores.
+    for unmodified meta decks — and optionally ``min_synth_frac`` for disjoint synthesized
+    decks in ``My Collection`` / strict min-level mode — so 1-card swap clones never crowd
+    out genuine cores before CP-SAT.
     """
     if len(candidates) <= max_candidates:
         return candidates
@@ -552,19 +559,34 @@ def _prune_candidates_stratified(
             key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
             reverse=True,
         )
-        variants = sorted(
-            (d for d in group if not _is_pure_meta(d)),
+        synth = sorted(
+            (d for d in group if d.is_synthesized),
             key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
             reverse=True,
         )
-        if not variants:
+        swaps = sorted(
+            (d for d in group if d.is_substituted and not d.is_synthesized),
+            key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
+            reverse=True,
+        )
+        if not swaps and not synth:
             return pure[:limit]
         pure_reserve = min(len(pure), math.ceil(limit * min_pure_meta_frac))
-        picked = pure[:pure_reserve]
+        picked = list(pure[:pure_reserve])
+        if min_synth_frac > 0.0 and synth and len(picked) < limit:
+            synth_reserve = min(
+                len(synth),
+                max(0, limit - len(picked)),
+                math.ceil(limit * min_synth_frac),
+            )
+            picked.extend(synth[:synth_reserve])
+            synth_left = synth[synth_reserve:]
+        else:
+            synth_left = synth
         leftover_slots = limit - len(picked)
         if leftover_slots > 0:
             rest = sorted(
-                (*pure[pure_reserve:], *variants),
+                (*pure[pure_reserve:], *synth_left, *swaps),
                 key=lambda b: (rank_fn(b), b.total_score, b.deck_id),
                 reverse=True,
             )
@@ -664,7 +686,11 @@ def _war_deck_adj_pts(
     *,
     pool_has_evos: bool,
 ) -> float:
-    adj_pts = _war_provenance_adj_pts(deck)
+    allow_synth_peer = (
+        not cfg.effective_synthesized_fallback_only
+        or cfg.min_owned_card_level is not None
+    )
+    adj_pts = _war_provenance_adj_pts(deck, allow_synth_peer=allow_synth_peer)
     if cfg.balance_evos and pool_has_evos:
         evo_cnt = min(2, len(deck.active_evolutions))
         if evo_cnt >= 1:
@@ -682,6 +708,10 @@ def _solve_cp_sat_pool(
     n_decks = cfg.effective_num_decks
     is_war = cfg.game_format is GameFormat.CLAN_WAR and n_decks >= 2
     in_has_evos = any(bool(d.active_evolutions) for d in candidates_in)
+    protect_synth = (
+        (not cfg.effective_synthesized_fallback_only or cfg.min_owned_card_level is not None)
+        and any(d.is_synthesized for d in candidates_in)
+    )
     prune_score_key: Callable[[DeckScoreBreakdown], float] | None = (
         (
             lambda d: d.total_score
@@ -694,6 +724,8 @@ def _solve_cp_sat_pool(
         list(candidates_in),
         max(n_decks, cfg.max_candidates),
         score_key=prune_score_key,
+        min_pure_meta_frac=0.50 if protect_synth else 0.60,
+        min_synth_frac=0.35 if protect_synth else 0.0,
     )
     if len(candidates) < n_decks:
         return [], "INFEASIBLE"

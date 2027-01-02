@@ -12,6 +12,7 @@ from cr_agent.optimizer.candidates import (
     expand_corpus_with_safe_variants,
     generate_safe_one_card_variants,
     synthesize_custom_decks,
+    synthesize_disjoint_war_pool,
 )
 from cr_agent.optimizer.scout import (
     CounterDeckResult,
@@ -78,4 +79,5 @@ __all__ = [
     "solve_from_breakdowns",
     "solve_slot_assigned_from_breakdowns",
     "synthesize_custom_decks",
+    "synthesize_disjoint_war_pool",
 ]

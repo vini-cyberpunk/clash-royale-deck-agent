@@ -628,7 +628,7 @@ def test_provenance_schema_gate_tower_boost_and_smoothed_wr() -> None:
         )
         assert "Tower Princess Lv 15↑" in html_out
 
-    # evaluate_deck uses provenance-shrunk WR for smoothed_win_rate when provenance exists.
+    # Evaluate_deck uses provenance-shrunk WR for smoothed_win_rate when provenance exists.
     profile = PlayerProfile.model_validate(
         json.loads((_REPO_ROOT / "tests" / "fixtures" / "player.json").read_text(encoding="utf-8"))
     )
@@ -646,3 +646,229 @@ def test_provenance_schema_gate_tower_boost_and_smoothed_wr() -> None:
     res = evaluate_deck(one_trick, profile, ps, meta_percentile=0.2)
     # Effective N=1, raw WR=0.80 -> (0.80 + 150) / 301 = 0.5010 (far below un-adjusted m=150).
     assert res.smoothed_win_rate == pytest.approx((0.80 + 150.0) / 301.0, abs=1e-6)
+
+
+def test_disjoint_war_synthesizer_builds_4_lv15_decks_without_meta_match() -> None:
+    """Player with 36 Lv15+ cards not matching 4 meta decks gets 4 disjoint Lv15+ War decks."""
+    from cr_agent.domain.cards import deck_average_elixir, get_card_metadata
+    from cr_agent.models import PlayerProfile
+    from cr_agent.optimizer import (
+        expand_corpus_with_safe_variants,
+        optimize_deck_sets,
+        synthesize_disjoint_war_pool,
+    )
+    from cr_agent.profiler import profile_playstyle
+    from cr_agent.scoring import WAR_LEVEL_SAFE_PRESET
+
+    # Choose 36 diverse cards spanning WCs, small/big spells, air def, buildings, mini-tanks, cycle.
+    lv15_plus_ids = {
+        # 5 Win conditions
+        26000021,  # Hog Rider
+        26000003,  # Giant
+        26000009,  # Golem
+        26000024,  # Royal Giant
+        26000036,  # Battle Ram
+        # 5 Small spells
+        28000011,  # The Log
+        28000008,  # Zap
+        28000001,  # Arrows
+        28000015,  # Barbarian Barrel
+        28000017,  # Giant Snowball
+        # 4 Big spells
+        28000000,  # Fireball
+        28000009,  # Poison
+        28000007,  # Lightning
+        28000003,  # Rocket
+        # 8 Air defenses
+        26000014,  # Musketeer
+        26000001,  # Archers
+        26000042,  # Electro Wizard
+        26000015,  # Baby Dragon
+        26000049,  # Bats
+        26000005,  # Minions
+        26000040,  # Dart Goblin
+        26000064,  # Firecracker
+        # 4 Buildings / Tank killers
+        27000000,  # Cannon
+        27000006,  # Tesla
+        26000018,  # Mini P.E.K.K.A
+        26000004,  # P.E.K.K.A
+        # 5 Mini-tanks
+        26000000,  # Knight
+        26000011,  # Valkyrie
+        26000027,  # Dark Prince
+        26000038,  # Ice Golem
+        26000046,  # Bandit
+        # 5 Cycle / support
+        26000010,  # Skeletons
+        26000030,  # Ice Spirit
+        26000084,  # Electro Spirit
+        26000025,  # Guards
+        26000041,  # Goblin Gang
+    }
+    assert len(lv15_plus_ids) == 36
+
+    raw = json.loads(
+        (_REPO_ROOT / "tests" / "fixtures" / "player.json").read_text(encoding="utf-8")
+    )
+    offsets = {"common": 0, "rare": 2, "epic": 5, "legendary": 8, "champion": 10}
+    for card in raw["cards"]:
+        off = offsets[card["rarity"].lower()]
+        norm_lv = 15 if card["id"] in lv15_plus_ids else 11
+        card["level"] = max(1, norm_lv - off)
+    # Give player 1 meta deck only at Lv15? No: supply unrelated meta decks whose cards are Lv11!
+    unrelated_meta = [
+        MetaDeck(
+            deck_id="unrel_1",
+            name="Unrelated 1",
+            card_ids=(
+                26000055,
+                26000051,
+                26000050,
+                26000062,
+                26000048,
+                26000063,
+                28000012,
+                28000014,
+            ),
+            wins=300,
+            matches=500,
+            unique_players=40,
+            top_player_share=0.10,
+            adoption_tier="proven",
+        ),
+        MetaDeck(
+            deck_id="unrel_2",
+            name="Unrelated 2",
+            card_ids=(
+                26000028,
+                26000067,
+                26000068,
+                26000074,
+                26000083,
+                27000003,
+                28000002,
+                28000005,
+            ),
+            wins=290,
+            matches=500,
+            unique_players=35,
+            top_player_share=0.12,
+            adoption_tier="proven",
+        ),
+    ]
+    profile = PlayerProfile.model_validate(raw)
+    ps = profile_playstyle(profile, [])
+    levels = {c.id: c.normalized_level for c in profile.cards if c.normalized_level is not None}
+
+    # expand_corpus_with_safe_variants must NOT emit any card below min_owned_card_level=15.
+    expanded = expand_corpus_with_safe_variants(
+        unrelated_meta,
+        profile,
+        target_level=16.0,
+        min_owned_card_level=15,
+    )
+    for d in expanded:
+        if d.is_substituted:
+            assert all((levels.get(cid) or 0) >= 15 for cid in d.card_ids)
+
+    synth_pool = synthesize_disjoint_war_pool(
+        unrelated_meta,
+        profile,
+        ps,
+        target_level=16.0,
+        min_owned_card_level=15,
+        num_decks=4,
+    )
+    assert len(synth_pool) >= 4
+    for d in synth_pool:
+        assert all((levels.get(cid) or 0) >= 15 for cid in d.card_ids)
+
+    res = optimize_deck_sets(
+        [*expanded, *synth_pool],
+        profile,
+        ps,
+        config=OptimizerConfig(
+            game_format=GameFormat.CLAN_WAR,
+            num_decks=4,
+            mode=WAR_LEVEL_SAFE_PRESET,
+            min_owned_card_level=15,
+            synthesized_fallback_only=False,
+        ),
+    )
+    assert res.status in ("OPTIMAL", "FEASIBLE")
+    assert res.solutions
+    best = res.solutions[0]
+    assert len(best.decks) == 4
+    assert best.unique_card_count == 32
+    for d in best.decks:
+        assert all((levels.get(cid) or 0) >= 15 for cid in d.card_ids)
+        metas = [get_card_metadata(cid) for cid in d.card_ids]
+        assert sum(1 for m in metas if m.is_win_condition) >= 1
+        assert sum(1 for m in metas if m.is_spell) >= 1
+        assert 2.2 <= deck_average_elixir(d.card_ids) <= 4.7
+
+
+def test_war_presets_are_distinct_and_prune_protects_synth_cores() -> None:
+    """Bug #2: Best Overall vs Level-Safe War presets differ; synth cores protected."""
+    from cr_agent.optimizer.solver import _prune_candidates_stratified
+    from cr_agent.scoring import WAR_BALANCED_PRESET, WAR_LEVEL_SAFE_PRESET, ScoringMode
+
+    assert WAR_BALANCED_PRESET != WAR_LEVEL_SAFE_PRESET
+    assert WAR_LEVEL_SAFE_PRESET.level > WAR_BALANCED_PRESET.level
+    assert WAR_BALANCED_PRESET.meta > WAR_LEVEL_SAFE_PRESET.meta
+
+    if importlib.util.find_spec("streamlit") is not None:
+        sys.path.insert(0, str(_REPO_ROOT / "app"))
+        import streamlit_app as app_mod
+
+        _, eff_overall = app_mod._resolve_scoring_mode(GameFormat.CLAN_WAR, "best_overall")
+        _, eff_safe = app_mod._resolve_scoring_mode(GameFormat.CLAN_WAR, "level_safe")
+        _, eff_meta = app_mod._resolve_scoring_mode(GameFormat.CLAN_WAR, "pure_meta")
+        _, eff_tourn = app_mod._resolve_scoring_mode(GameFormat.CLAN_WAR, "tournament")
+        assert eff_overall == WAR_BALANCED_PRESET
+        assert eff_safe == WAR_LEVEL_SAFE_PRESET
+        assert eff_meta == ScoringMode.HIGH_LADDER
+        assert eff_tourn == ScoringMode.LEVEL_CAPPED
+        assert eff_overall != eff_safe
+
+    # Pruning protects synthesized cores against 1-swap clones when min_synth_frac > 0.
+    pure = [
+        _breakdown(f"m{i}", tuple(range(1 + i, 9 + i)), DeckArchetype.CYCLE, 75.0 - i)
+        for i in range(5)
+    ]
+    synth = [
+        _breakdown(
+            f"sy{i}",
+            tuple(range(50 + i, 58 + i)),
+            DeckArchetype.CYCLE,
+            74.0 - i,
+            matches=0,
+            unique_players=None,
+            top_player_share=None,
+            adoption_tier=None,
+            is_synthesized=True,
+            source_label="custom",
+        )
+        for i in range(4)
+    ]
+    swaps = [
+        _breakdown(
+            f"sw{i}",
+            tuple(range(100 + i, 108 + i)),
+            DeckArchetype.CYCLE,
+            85.0 - i * 0.1,
+            is_substituted=True,
+            source_label="1-swap",
+        )
+        for i in range(10)
+    ]
+    pruned = _prune_candidates_stratified(
+        [*pure, *synth, *swaps],
+        max_candidates=10,
+        min_pure_meta_frac=0.50,
+        min_synth_frac=0.35,
+    )
+    assert len(pruned) == 10
+    assert sum(1 for d in pruned if d.is_synthesized) == 4
+    assert sum(1 for d in pruned if not d.is_substituted and not d.is_synthesized) == 5

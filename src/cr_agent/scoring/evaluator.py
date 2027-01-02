@@ -129,13 +129,22 @@ WEIGHT_PRESETS: Final[dict[ScoringMode, WeightPreset]] = {
     ),
 }
 
-# Level-safe Clan War / Duel preset so Decks 3 and 4 aren't filled with unplayable Lv12-13 cards.
+# Balanced Clan War / Duel preset so Decks 3 and 4 stay competitive on both levels and meta.
 WAR_BALANCED_PRESET: Final[WeightPreset] = WeightPreset(
-    meta=0.22,
-    level=0.43,
-    evo_tower=0.14,
+    meta=0.25,
+    level=0.40,
+    evo_tower=0.15,
     affinity=0.00,
-    synergy=0.21,
+    synergy=0.20,
+)
+
+# Max-level-first Clan War / Duel preset prioritizing the player's highest-level cards.
+WAR_LEVEL_SAFE_PRESET: Final[WeightPreset] = WeightPreset(
+    meta=0.12,
+    level=0.60,
+    evo_tower=0.13,
+    affinity=0.00,
+    synergy=0.15,
 )
 
 
@@ -1286,6 +1295,7 @@ __all__ = [
     "PROVEN_MIN_MATCHES",
     "PROVEN_MIN_UNIQUE_PLAYERS",
     "WAR_BALANCED_PRESET",
+    "WAR_LEVEL_SAFE_PRESET",
     "WEIGHT_PRESETS",
     "AdoptionTier",
     "DeckScoreBreakdown",
