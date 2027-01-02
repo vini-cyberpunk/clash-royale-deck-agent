@@ -217,14 +217,19 @@ def test_end_to_end_real_fixtures_and_constraints() -> None:
     assert len(result.solutions) == 3
 
     seen_sets: set[frozenset[str]] = set()
-    prev_score = 101.0
+    prev_score = float("inf")
     for sol in result.solutions:
         assert len(sol.decks) == 4
         assert sol.unique_card_count == 32
         all_cards = [cid for deck in sol.decks for cid in deck.card_ids]
         assert len(set(all_cards)) == 32
-        assert sol.set_score.total_score <= prev_score + 1e-6
-        prev_score = sol.set_score.total_score
+        rank_score = (
+            sol.objective_score
+            if sol.objective_score is not None
+            else sol.set_score.total_score
+        )
+        assert rank_score <= prev_score + 1e-6
+        prev_score = rank_score
         key = frozenset(deck.deck_id for deck in sol.decks)
         assert key not in seen_sets
         seen_sets.add(key)

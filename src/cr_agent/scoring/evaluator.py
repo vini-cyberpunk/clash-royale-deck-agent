@@ -1052,10 +1052,10 @@ def evaluate_deck(
     capped_req_heroes = min(len(req_heroes), available_hc_slots)
     total_required_forms = min(capped_req_evos + capped_req_heroes, available_total_slots)
     if total_required_forms == 0:
-        evo_match_ratio = 1.0
+        meta_form_match = 1.0
     else:
         exact_form_count = len(exact_evos) + len(exact_heroes)
-        evo_match_ratio = max(
+        meta_form_match = max(
             0.0,
             min(
                 1.0,
@@ -1063,6 +1063,32 @@ def evaluate_deck(
                 / total_required_forms,
             ),
         )
+
+    # True Arena slot utilization (stops fake 1.0 when Evo or Hero/Champion slots sit empty).
+    active_evo_count = len(active_evos)
+    active_hc_count = len(active_heroes) + len(champ_ids)
+    occupied_slots = min(max_total, active_evo_count + active_hc_count)
+    if max_total <= 0:
+        evo_match_ratio = 1.0
+    else:
+        slot_fill_ratio = occupied_slots / max_total
+        player_has_any_evo = any(c.has_evolution for c in profile.cards)
+        player_has_any_hc = any(
+            c.has_hero
+            or get_card_metadata(c.id).is_champion
+            or c.rarity is CardRarity.CHAMPION
+            for c in profile.cards
+        )
+        balance_penalty = 0.0
+        if max_evos >= 1 and active_evo_count == 0 and player_has_any_evo:
+            balance_penalty += 0.08
+        if max_hc >= 1 and active_hc_count == 0 and player_has_any_hc:
+            balance_penalty += 0.06
+        effective_slot_fill = max(0.0, min(1.0, slot_fill_ratio - balance_penalty))
+        if deck.is_synthesized:
+            evo_match_ratio = effective_slot_fill
+        else:
+            evo_match_ratio = 0.55 * meta_form_match + 0.45 * effective_slot_fill
 
     evo_tower_score = 0.70 * evo_match_ratio + 0.30 * best_tt_fit
 

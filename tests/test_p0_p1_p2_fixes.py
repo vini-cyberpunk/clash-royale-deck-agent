@@ -320,7 +320,11 @@ def test_synthesize_custom_decks_uses_player_maxed_cards_fairly() -> None:
         meta,
         player,
         ps,
-        config=OptimizerConfig(game_format=GameFormat.LADDER, mode=ScoringMode.GENERAL, top_k=1),
+        config=OptimizerConfig(
+            game_format=GameFormat.LADDER,
+            mode=ScoringMode.LADDER_PUSH,
+            top_k=1,
+        ),
         synergy_scorer=scorer,
     )
     meta_best = meta_res.solutions[0].decks[0]
@@ -343,7 +347,11 @@ def test_synthesize_custom_decks_uses_player_maxed_cards_fairly() -> None:
         [*meta, *custom],
         player,
         ps,
-        config=OptimizerConfig(game_format=GameFormat.LADDER, mode=ScoringMode.GENERAL, top_k=3),
+        config=OptimizerConfig(
+            game_format=GameFormat.LADDER,
+            mode=ScoringMode.LADDER_PUSH,
+            top_k=3,
+        ),
         synergy_scorer=scorer,
     )
     best = combined_res.solutions[0].decks[0]

@@ -37,8 +37,10 @@ _BIG_M: Final[int] = 100 * _SCORE_SCALE
 _MAX_DECKS: Final[int] = 4
 _WAR_MIN_DECK_WEIGHT: Final[float] = 0.35
 _DEFAULT_MIN_DECK_WEIGHT: Final[float] = 0.20
-_WAR_EVO_PRESENCE_BONUS_PTS: Final[float] = 1.5
-_WAR_EVO_SLOT_BONUS_PTS: Final[float] = 0.35
+_WAR_FIRST_EVO_BONUS_PTS: Final[float] = 1.6
+_WAR_SECOND_EVO_BONUS_PTS: Final[float] = 1.1
+_WAR_HC_PRESENCE_BONUS_PTS: Final[float] = 1.4
+_WAR_FULL_THREE_SLOT_BONUS_PTS: Final[float] = 0.6
 _WAR_FALLBACK_MIN_SCORE: Final[float] = 52.0
 _WAR_FALLBACK_LEVEL_FLOOR: Final[float] = 0.45
 _WAR_FALLBACK_IMPROVE_DELTA: Final[float] = 3.0
@@ -680,22 +682,37 @@ def _strict_max_shared_decks(n_decks: int) -> int:
     return max(0, n_decks - 2)
 
 
+def _deck_active_hc_count(deck: DeckScoreBreakdown) -> int:
+    champ_cnt = sum(1 for cid in deck.card_ids if get_card_metadata(cid).is_champion)
+    return len(deck.active_heroes) + champ_cnt
+
+
 def _war_deck_adj_pts(
     deck: DeckScoreBreakdown,
     cfg: OptimizerConfig,
     *,
     pool_has_evos: bool,
+    pool_has_hc: bool,
 ) -> float:
     allow_synth_peer = (
         not cfg.effective_synthesized_fallback_only
         or cfg.min_owned_card_level is not None
     )
     adj_pts = _war_provenance_adj_pts(deck, allow_synth_peer=allow_synth_peer)
-    if cfg.balance_evos and pool_has_evos:
+    if cfg.balance_evos:
         evo_cnt = min(2, len(deck.active_evolutions))
-        if evo_cnt >= 1:
-            adj_pts += _WAR_EVO_PRESENCE_BONUS_PTS
-        adj_pts += _WAR_EVO_SLOT_BONUS_PTS * evo_cnt
+        hc_cnt = _deck_active_hc_count(deck)
+        if pool_has_evos:
+            if evo_cnt >= 1:
+                adj_pts += _WAR_FIRST_EVO_BONUS_PTS
+            if evo_cnt >= 2:
+                adj_pts += _WAR_SECOND_EVO_BONUS_PTS
+        if pool_has_hc and hc_cnt >= 1:
+            adj_pts += _WAR_HC_PRESENCE_BONUS_PTS
+        if pool_has_evos and pool_has_hc and evo_cnt >= 1 and hc_cnt >= 1 and (
+            evo_cnt + hc_cnt >= 3
+        ):
+            adj_pts += _WAR_FULL_THREE_SLOT_BONUS_PTS
     return adj_pts
 
 
@@ -708,6 +725,7 @@ def _solve_cp_sat_pool(
     n_decks = cfg.effective_num_decks
     is_war = cfg.game_format is GameFormat.CLAN_WAR and n_decks >= 2
     in_has_evos = any(bool(d.active_evolutions) for d in candidates_in)
+    in_has_hc = any(_deck_active_hc_count(d) >= 1 for d in candidates_in)
     protect_synth = (
         (not cfg.effective_synthesized_fallback_only or cfg.min_owned_card_level is not None)
         and any(d.is_synthesized for d in candidates_in)
@@ -715,7 +733,13 @@ def _solve_cp_sat_pool(
     prune_score_key: Callable[[DeckScoreBreakdown], float] | None = (
         (
             lambda d: d.total_score
-            + 4.0 * _war_deck_adj_pts(d, cfg, pool_has_evos=in_has_evos)
+            + 4.0
+            * _war_deck_adj_pts(
+                d,
+                cfg,
+                pool_has_evos=in_has_evos,
+                pool_has_hc=in_has_hc,
+            )
         )
         if is_war
         else None
@@ -778,10 +802,16 @@ def _solve_cp_sat_pool(
     one_set_pt = 20 * n_decks * _SCORE_SCALE
 
     pool_has_evos = any(bool(d.active_evolutions) for d in candidates)
+    pool_has_hc = any(_deck_active_hc_count(d) >= 1 for d in candidates)
     deck_bonus_ints: list[int] = [0] * len(candidates)
     if is_war:
         for idx, deck in enumerate(candidates):
-            adj_pts = _war_deck_adj_pts(deck, cfg, pool_has_evos=pool_has_evos)
+            adj_pts = _war_deck_adj_pts(
+                deck,
+                cfg,
+                pool_has_evos=pool_has_evos,
+                pool_has_hc=pool_has_hc,
+            )
             deck_bonus_ints[idx] = round(adj_pts * one_set_pt)
 
     objective_terms = (

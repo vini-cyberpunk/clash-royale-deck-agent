@@ -872,3 +872,214 @@ def test_war_presets_are_distinct_and_prune_protects_synth_cores() -> None:
     assert len(pruned) == 10
     assert sum(1 for d in pruned if d.is_synthesized) == 4
     assert sum(1 for d in pruned if not d.is_substituted and not d.is_synthesized) == 5
+
+
+def test_evo_tower_score_penalizes_empty_slots_for_meta_and_synthesized() -> None:
+    """2E+1H > 2E+0H > 1E+0H > 0E+0H for both meta and synthesized decks (no fake 1.0)."""
+    from cr_agent.models import PlayerProfile
+    from cr_agent.profiler import profile_playstyle
+    from cr_agent.scoring import evaluate_deck
+
+    deck_ids = (26000021, 26000014, 27000000, 26000001, 26000030, 26000010, 28000000, 28000011)
+    offsets = {"common": 0, "rare": 2, "epic": 5, "legendary": 8, "champion": 10}
+
+    def _profile_with_forms(evo_map: dict[int, int]) -> PlayerProfile:
+        cards = []
+        for cid in deck_ids:
+            rarity = (
+                "legendary"
+                if cid == 28000011
+                else ("rare" if cid in (26000021, 26000014, 28000000) else "common")
+            )
+            cards.append(
+                {
+                    "id": cid,
+                    "name": f"C{cid}",
+                    "level": 16 - offsets[rarity],
+                    "maxLevel": 16 - offsets[rarity],
+                    "rarity": rarity,
+                    "evolutionLevel": evo_map.get(cid, 0),
+                }
+            )
+        # Ensure player always owns at least one Evo & Hero outside or inside the deck.
+        cards.append(
+            {
+                "id": 26000000,
+                "name": "Knight",
+                "level": 16,
+                "maxLevel": 16,
+                "rarity": "common",
+                "evolutionLevel": 3,
+            }
+        )
+        return PlayerProfile.model_validate(
+            {
+                "tag": "#FORMS",
+                "name": "FormTester",
+                "expLevel": 60,
+                "kingTowerLevel": 16,
+                "trophies": 9000,
+                "bestTrophies": 9000,
+                "wins": 500,
+                "losses": 500,
+                "battleCount": 1000,
+                "cards": cards,
+                "supportCards": [
+                    {
+                        "id": 159000000,
+                        "name": "Tower Princess",
+                        "level": 16,
+                        "maxLevel": 16,
+                        "rarity": "common",
+                    }
+                ],
+            }
+        )
+
+    for is_synth in (False, True):
+        # Even if required_evo/hero lists are empty or match only owned forms, empty slots lose.
+        base_deck = MetaDeck(
+            deck_id=f"d_{is_synth}",
+            name="Test",
+            card_ids=deck_ids,
+            wins=0 if is_synth else 250,
+            matches=0 if is_synth else 500,
+            is_synthesized=is_synth,
+            required_evo_card_ids=(27000000, 26000010) if not is_synth else (),
+            required_hero_card_ids=(),
+        )
+        p_2e1h = _profile_with_forms({27000000: 1, 26000010: 1, 26000014: 2})
+        p_2e0h = _profile_with_forms({27000000: 1, 26000010: 1})
+        p_1e0h = _profile_with_forms({27000000: 1})
+        p_0e0h = _profile_with_forms({})
+        ps = profile_playstyle(p_2e1h, [])
+
+        s_2e1h = evaluate_deck(base_deck, p_2e1h, ps, meta_percentile=0.5).evo_tower_score
+        s_2e0h = evaluate_deck(base_deck, p_2e0h, ps, meta_percentile=0.5).evo_tower_score
+        s_1e0h = evaluate_deck(base_deck, p_1e0h, ps, meta_percentile=0.5).evo_tower_score
+        s_0e0h = evaluate_deck(base_deck, p_0e0h, ps, meta_percentile=0.5).evo_tower_score
+
+        assert s_2e1h > s_2e0h > s_1e0h > s_0e0h
+        assert s_2e0h < 0.99
+        assert s_1e0h < 0.80
+
+
+def test_war_synthesizer_and_solver_cover_evos_and_heroes_across_all_4_decks() -> None:
+    """Player with >=8 Evos and >=4 Heroes/Champs at Lv15+ fills Evos & HC in all 4 War decks."""
+    from cr_agent.domain.cards import get_card_metadata
+    from cr_agent.models import PlayerProfile
+    from cr_agent.optimizer import optimize_deck_sets, synthesize_disjoint_war_pool
+    from cr_agent.profiler import profile_playstyle
+    from cr_agent.scoring import WAR_BALANCED_PRESET
+
+    lv15_ids = {
+        26000021, 26000003, 26000009, 26000024, 26000036,  # 5 WCs
+        28000011, 28000008, 28000001, 28000015, 28000017,  # 5 small spells
+        28000000, 28000009, 28000007, 28000003,  # 4 big spells
+        26000014, 26000001, 26000042, 26000015, 26000049, 26000005, 26000040, 26000064,  # 8 AD
+        27000000, 27000006, 26000018, 26000004,  # 4 buildings/tank killers
+        26000000, 26000011, 26000027, 26000038, 26000046,  # 5 mini-tanks
+        26000010, 26000030, 26000084, 26000025, 26000041,  # 5 cycle/support
+    }
+    evo_owned = {
+        27000000, 27000006, 26000010, 26000030,
+        26000049, 26000001, 26000040, 26000064,
+        26000000, 26000011,  # 10 Evos at Lv15+
+    }
+    hero_owned = {
+        26000014, 26000021, 26000036, 26000024, 26000003,  # 5 Heroes at Lv15+
+    }
+
+    raw = json.loads(
+        (_REPO_ROOT / "tests" / "fixtures" / "player.json").read_text(encoding="utf-8")
+    )
+    offsets = {"common": 0, "rare": 2, "epic": 5, "legendary": 8, "champion": 10}
+    for card in raw["cards"]:
+        off = offsets[card["rarity"].lower()]
+        cid = card["id"]
+        norm_lv = 15 if cid in lv15_ids else 11
+        card["level"] = max(1, norm_lv - off)
+        mask = (1 if cid in evo_owned else 0) | (2 if cid in hero_owned else 0)
+        card["evolutionLevel"] = mask
+
+    profile = PlayerProfile.model_validate(raw)
+    ps = profile_playstyle(profile, [])
+    pool = synthesize_disjoint_war_pool(
+        [],
+        profile,
+        ps,
+        target_level=16.0,
+        min_owned_card_level=15,
+        num_decks=4,
+    )
+    res = optimize_deck_sets(
+        pool,
+        profile,
+        ps,
+        config=OptimizerConfig(
+            game_format=GameFormat.CLAN_WAR,
+            num_decks=4,
+            mode=WAR_BALANCED_PRESET,
+            min_owned_card_level=15,
+            synthesized_fallback_only=False,
+        ),
+    )
+    assert res.status in ("OPTIMAL", "FEASIBLE")
+    best = res.solutions[0]
+    assert best.unique_card_count == 32
+    for d in best.decks:
+        hc_cnt = len(d.active_heroes) + sum(
+            1 for cid in d.card_ids if get_card_metadata(cid).is_champion
+        )
+        assert len(d.active_evolutions) >= 1, f"{d.name} left Evo slot empty"
+        assert hc_cnt >= 1, f"{d.name} left Hero/Champ slot empty"
+
+
+def test_path_a_residual_repair_never_swaps_cycle_for_heavy_card() -> None:
+    """Path A must not leak ordered[:12] heavy cards into a missing cycle/spell slot."""
+    from cr_agent.domain.cards import get_card_metadata
+    from cr_agent.optimizer.candidates import _build_residual_deck
+
+    # Hog 2.6 skeleton missing only Ice Spirit (1 elixir cycle), with ONLY heavy cards
+    # (Golem=8, P.E.K.K.A=7, Lava Hound=7) plus unrelated high-priority cards remaining.
+    hog_26 = (26000021, 26000014, 27000000, 26000038, 26000030, 26000010, 28000000, 28000011)
+    skel = MetaDeck(
+        deck_id="hog26",
+        name="Hog 2.6",
+        card_ids=hog_26,
+        wins=300,
+        matches=500,
+        unique_players=40,
+        top_player_share=0.10,
+        adoption_tier="proven",
+    )
+    # Remove Ice Spirit (26000030); provide ONLY Golem (8), P.E.K.K.A (7), Electro Giant (7).
+    # No valid 1-2 elixir cycle replacement exists, so Path A on strict_pass=0 must NOT
+    # shove Golem/P.E.K.K.A into the cycle slot!
+    residual = [c for c in hog_26 if c != 26000030] + [26000009, 26000004, 26000085]
+    prio = {c: 0.5 for c in residual}
+    prio[26000009] = 1.5  # Golem has highest priority (would be picked by ordered[:12]!)
+    prio[26000004] = 1.4
+    prio[26000085] = 1.3
+    out = _build_residual_deck(
+        residual,
+        [skel],
+        prio,
+        None,
+        rem_decks=1,
+        slot_limits=(2, 2, 3),
+        evo_ids=frozenset(),
+        hc_ids=frozenset(),
+        champ_ids=frozenset(),
+        tower_troop_id=159000000,
+        forced_cards=(),
+        excluded_archetypes=frozenset(),
+        strict_pass=0,
+    )
+    if out is not None:
+        chosen_cards, _ = out
+        # Heavy 7-8 elixir tanks must never replace the 1-elixir Ice Spirit slot.
+        for heavy in (26000009, 26000004, 26000085):
+            assert heavy not in chosen_cards, (
+                f"Path A leaked {get_card_metadata(heavy).name} into cycle slot"
+            )

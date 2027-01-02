@@ -992,6 +992,92 @@ def synthesize_custom_decks(
     return selected
 
 
+_HEAVY_TANK_WIN_CONS: Final[frozenset[int]] = frozenset(
+    {
+        26000003,  # Giant
+        26000009,  # Golem
+        26000029,  # Lava Hound
+        26000060,  # Goblin Giant
+        26000067,  # Elixir Golem
+        26000085,  # Electro Giant
+    }
+)
+_ULTRA_HEAVY_WIN_CONS: Final[frozenset[int]] = frozenset(
+    {
+        26000009,  # Golem
+        26000029,  # Lava Hound
+        26000067,  # Elixir Golem
+        26000085,  # Electro Giant
+    }
+)
+_INCOMPAT_WITH_ULTRA_HEAVY: Final[frozenset[int]] = frozenset(
+    {
+        26000021,  # Hog Rider
+        26000024,  # Royal Giant
+        26000028,  # Three Musketeers
+        26000051,  # Ram Rider
+        26000058,  # Wall Breakers
+        26000059,  # Royal Hogs
+        27000002,  # Mortar
+        27000008,  # X-Bow
+        27000013,  # Goblin Drill
+        28000004,  # Goblin Barrel
+    }
+)
+_INCOMPAT_WITH_XBOW: Final[frozenset[int]] = _HEAVY_TANK_WIN_CONS | frozenset(
+    {
+        26000006,  # Balloon
+        26000021,  # Hog Rider
+        26000024,  # Royal Giant
+        26000051,  # Ram Rider
+        26000055,  # Mega Knight
+        26000059,  # Royal Hogs
+    }
+)
+
+
+def _has_incompatible_win_con_pair(cards: Sequence[int]) -> bool:
+    card_set = set(cards)
+    if len(card_set & _HEAVY_TANK_WIN_CONS) >= 2:
+        return True
+    if (card_set & _ULTRA_HEAVY_WIN_CONS) and (card_set & _INCOMPAT_WITH_ULTRA_HEAVY):
+        return True
+    return 27000008 in card_set and bool(card_set & _INCOMPAT_WITH_XBOW)
+
+
+def _count_effective_forms(
+    cards: Sequence[int],
+    evo_ids: frozenset[int],
+    hc_ids: frozenset[int],
+    champ_ids: frozenset[int],
+    slot_limits: tuple[int, int, int],
+) -> tuple[int, int, int]:
+    """Return ``(active_evos, active_hc_including_champs, distinct_occupied_slots)``."""
+    max_evos, max_hc, max_total = slot_limits
+    card_set = set(cards)
+    champs_in = card_set & champ_ids
+    active_hc = min(max_hc, len(champs_in))
+    rem_hc = max(0, max_hc - len(champs_in))
+    rem_total = max(0, max_total - len(champs_in))
+
+    evos_in = card_set & evo_ids
+    # Evolved Champions consume 1 Evo slot (Champ already reserved its Hero/Champ slot).
+    champ_evos = min(len(evos_in & champs_in), max_evos, rem_total)
+    active_evos = champ_evos
+    rem_evo = max(0, max_evos - active_evos)
+    rem_total = max(0, rem_total - active_evos)
+
+    non_champ_evos = min(len(evos_in - champs_in), rem_evo, rem_total)
+    active_evos += non_champ_evos
+    rem_total = max(0, rem_total - non_champ_evos)
+
+    non_champ_heroes = min(len((card_set & hc_ids) - champs_in), rem_hc, rem_total)
+    active_hc += non_champ_heroes
+
+    total_slots = min(max_total, active_evos + active_hc)
+    return active_evos, active_hc, total_slots
+
+
 def _build_role_pools(ordered_ids: Sequence[int]) -> dict[str, list[int]]:
     pools: dict[str, list[int]] = {
         "wc": [],
@@ -1034,24 +1120,31 @@ def _build_residual_deck(
     cooccur_stats: Any,
     *,
     rem_decks: int,
-    max_hc: int,
+    slot_limits: tuple[int, int, int],
+    evo_ids: frozenset[int],
+    hc_ids: frozenset[int],
+    champ_ids: frozenset[int],
+    tower_troop_id: int,
+    validity_gate: Any = None,
+    matchup_model: Any = None,
     forced_cards: tuple[int, ...],
     excluded_archetypes: frozenset[DeckArchetype],
     seed_wc: int | None = None,
     beam_width: int = 5,
     strict_pass: int = 0,
 ) -> tuple[tuple[int, ...], int] | None:
-    """Build one cohesive 8-card deck strictly from ``residual_ids`` while preserving roles."""
+    """Build one cohesive, form-aware 8-card deck strictly from ``residual_ids``."""
     residual_set = set(residual_ids)
     if len(residual_set) < 8:
         return None
+    max_evos, max_hc, max_total = slot_limits
     ordered = sorted(residual_set, key=lambda cid: (-card_priority.get(cid, 0.0), cid))
     pools = _build_role_pools(ordered)
     min_elix, max_elix = (2.5, 4.4) if strict_pass == 0 else (2.2, 4.7)
     max_brick = 0.15 if strict_pass == 0 else (0.25 if strict_pass == 1 else 1.0)
     min_air_req = 2 if strict_pass < 2 else 1
 
-    # Reserve scarce roles so Deck 1 never starves Decks 2..4.
+    # Reserve scarce roles AND Evolutions/Heroes so Deck 1 never starves Decks 2..4.
     total_wc = len(pools["wc"])
     total_spells = len({*pools["small_spell"], *pools["big_spell"]})
     total_air = len(pools["air_def"])
@@ -1059,12 +1152,17 @@ def _build_residual_deck(
     spell_cap = 2 if (rem_decks > 1 and total_spells <= 2 * rem_decks) else 3
     air_cap = 2 if (rem_decks > 1 and total_air <= 2 * rem_decks) else 4
 
+    rem_evos_avail = len(residual_set & evo_ids)
+    rem_hc_avail = len(residual_set & hc_ids)
+    evo_hoard_cap = 2 if (rem_decks > 1 and rem_evos_avail < 3 * rem_decks) else 3
+    hc_hoard_cap = 1 if (rem_decks > 1 and rem_hc_avail < 2 * rem_decks) else 2
+
     def _deck_is_valid(cards: Sequence[int]) -> bool:
         if len(cards) != 8 or len(set(cards)) != 8:
             return False
         if not set(cards).issubset(residual_set):
             return False
-        if sum(1 for c in cards if get_card_metadata(c).is_champion) > max_hc:
+        if sum(1 for c in cards if c in champ_ids) > max_hc:
             return False
         arch = classify_deck_archetype(cards)
         if arch in excluded_archetypes:
@@ -1073,6 +1171,8 @@ def _build_residual_deck(
         if flags["wc"] < 1 or (flags["small_spell"] + flags["big_spell"]) < 1:
             return False
         if flags["air_def"] < min_air_req:
+            return False
+        if strict_pass <= 1 and _has_incompatible_win_con_pair(cards):
             return False
         avg_e = deck_average_elixir(cards)
         if not (min_elix <= avg_e <= max_elix):
@@ -1089,12 +1189,44 @@ def _build_residual_deck(
         arch = classify_deck_archetype(cards)
         avg_p = sum(card_priority.get(c, 0.0) for c in cards) / 8.0
         dom = analyze_deck_synergy(cards, arch, is_substituted=True).domain_synergy_score
-        return 0.55 * avg_p + 0.45 * dom
+        pmi_raw = (
+            sum(
+                _pair_pmi_bonus(c, [o for o in cards if o != c], cooccur_stats)
+                for c in cards
+            )
+            / 8.0
+        )
+        pmi_unit = max(0.0, min(1.0, 0.5 + 0.5 * pmi_raw))
+        _, _, tot_forms = _count_effective_forms(cards, evo_ids, hc_ids, champ_ids, slot_limits)
+        form_fill = (tot_forms / max_total) if max_total > 0 else 1.0
+        base_sc = 0.30 * dom + 0.25 * pmi_unit + 0.25 * form_fill + 0.20 * avg_p
+        if validity_gate is None and matchup_model is None:
+            return base_sc
+        temp_deck = MetaDeck(
+            deck_id="tmp",
+            name="tmp",
+            card_ids=tuple(sorted(cards)),
+            tower_troop_id=tower_troop_id,
+            wins=0,
+            matches=0,
+            is_synthesized=True,
+        )
+        v_prob = (
+            float(validity_gate.predict_proba_cards(temp_deck.card_ids))
+            if validity_gate is not None and hasattr(validity_gate, "predict_proba_cards")
+            else 0.70
+        )
+        m_sc = (
+            float(matchup_model.score_single_deck(temp_deck))
+            if matchup_model is not None and hasattr(matchup_model, "score_single_deck")
+            else 0.50
+        )
+        return 0.75 * base_sc + 0.15 * v_prob + 0.10 * m_sc
 
     best_complete: tuple[float, tuple[int, ...], int] | None = None
 
-    # Path A: check meta skeletons that fit entirely or within <= 4 swaps inside residual_set.
-    if strict_pass <= 1:
+    # Path A: check meta skeletons fitting completely or repaired strictly by matching role.
+    if strict_pass <= 2:
         skeletons = [
             d
             for d in meta_decks
@@ -1122,6 +1254,7 @@ def _build_residual_deck(
             for idx in missing_idxs:
                 old_id = cur[idx]
                 old_meta = get_card_metadata(old_id)
+                old_elix = old_meta.elixir_cost
                 cur_set = set(cur)
                 sub_pool: list[int] = list(get_safe_substitutes(old_id))
                 if old_meta.is_win_condition:
@@ -1134,26 +1267,36 @@ def _build_residual_deck(
                     sub_pool.extend(pools["air_def"][:6])
                 if CardRole.TANK_KILLER in old_meta.roles:
                     sub_pool.extend(pools["tank_killer"][:5])
+                if CardRole.BUILDING in old_meta.roles:
+                    sub_pool.extend(pools["building"][:5])
                 if old_id in _MINI_TANK_POOL:
                     sub_pool.extend(pools["mini_tank"][:5])
                 if CardRole.CYCLE in old_meta.roles:
                     sub_pool.extend(pools["cycle"][:5])
-                sub_pool.extend(ordered[:12])
+                # Only fall back to broader high-priority pool on the final relaxation pass.
+                if strict_pass == 2:
+                    sub_pool.extend(ordered[:12])
                 pick: tuple[float, int] | None = None
-                cur_champs = sum(
-                    1
-                    for c in cur
-                    if c in residual_set and get_card_metadata(c).is_champion
-                )
+                cur_champs = sum(1 for c in cur if c in residual_set and c in champ_ids)
                 for new_id in dict.fromkeys(sub_pool):
                     if new_id in cur_set or new_id not in residual_set:
                         continue
-                    if get_card_metadata(new_id).is_champion and cur_champs >= max_hc:
+                    new_meta = get_card_metadata(new_id)
+                    if new_id in champ_ids and cur_champs >= max_hc:
+                        continue
+                    if (
+                        strict_pass <= 1
+                        and old_elix is not None
+                        and new_meta.elixir_cost is not None
+                        and abs(new_meta.elixir_cost - old_elix) > 1
+                    ):
                         continue
                     others = [c for j, c in enumerate(cur) if j != idx and c in residual_set]
+                    if strict_pass <= 1 and _has_incompatible_win_con_pair((*others, new_id)):
+                        continue
                     msc = (
-                        0.60 * card_priority.get(new_id, 0.0)
-                        + 0.40 * _pair_pmi_bonus(new_id, others, cooccur_stats)
+                        0.45 * card_priority.get(new_id, 0.0)
+                        + 0.55 * _pair_pmi_bonus(new_id, others, cooccur_stats)
                     )
                     if pick is None or msc > pick[0]:
                         pick = (msc, new_id)
@@ -1167,7 +1310,7 @@ def _build_residual_deck(
                 if best_complete is None or sc > best_complete[0]:
                     best_complete = (sc, cand_tuple, len(missing_idxs))
 
-    # Path B: constructive beam search strictly inside residual_set with role-scarcity caps.
+    # Path B: form-aware, synergy-weighted beam search strictly inside residual_set.
     starts: list[tuple[int, ...]] = []
     if forced_cards and set(forced_cards).issubset(residual_set):
         starts.append(forced_cards[:8])
@@ -1194,6 +1337,12 @@ def _build_residual_deck(
             seen_states: set[frozenset[int]] = set()
             for _, state in beam:
                 flags = _deck_role_bucket_flags(state)
+                cur_evos, cur_hc, cur_tot = _count_effective_forms(
+                    state, evo_ids, hc_ids, champ_ids, slot_limits
+                )
+                raw_evo_in_state = sum(1 for c in state if c in evo_ids)
+                raw_hc_in_state = sum(1 for c in state if c in hc_ids)
+
                 needed_pool: list[int] = []
                 if flags["wc"] == 0:
                     needed_pool.extend(pools["wc"][:8])
@@ -1215,14 +1364,28 @@ def _build_residual_deck(
                     needed_pool.extend(pools["mini_tank"][:6])
                 else:
                     needed_pool.extend(ordered[:16])
-                merged_pool = list(dict.fromkeys([*needed_pool, *ordered[:14]]))
+
+                # Surface residual Evo / Hero cards compatible with remaining form slots.
+                form_candidates: list[int] = []
+                if cur_evos < max_evos and cur_tot < max_total:
+                    form_candidates.extend(
+                        cid for cid in ordered if cid in evo_ids and cid not in state
+                    )
+                if cur_hc == 0 and max_hc >= 1 and cur_tot < max_total:
+                    form_candidates.extend(
+                        cid for cid in ordered if cid in hc_ids and cid not in state
+                    )
+
+                merged_pool = list(
+                    dict.fromkeys([*needed_pool, *form_candidates[:8], *ordered[:14]])
+                )
                 state_set = set(state)
-                cur_champs = sum(1 for c in state if get_card_metadata(c).is_champion)
+                cur_champs = sum(1 for c in state if c in champ_ids)
                 for cid in merged_pool:
                     if cid in state_set or cid not in residual_set:
                         continue
                     meta = get_card_metadata(cid)
-                    if meta.is_champion and cur_champs >= max_hc:
+                    if cid in champ_ids and cur_champs >= max_hc:
                         continue
                     if meta.is_win_condition and flags["wc"] >= wc_cap and strict_pass < 2:
                         continue
@@ -1234,7 +1397,14 @@ def _build_residual_deck(
                         continue
                     if meta.is_air_defense and flags["air_def"] >= air_cap and strict_pass < 2:
                         continue
+                    if strict_pass == 0 and rem_decks > 1:
+                        if cid in evo_ids and raw_evo_in_state >= evo_hoard_cap:
+                            continue
+                        if cid in hc_ids and raw_hc_in_state >= hc_hoard_cap:
+                            continue
                     new_state = (*state, cid)
+                    if strict_pass <= 1 and _has_incompatible_win_con_pair(new_state):
+                        continue
                     skey = frozenset(new_state)
                     if skey in seen_states:
                         continue
@@ -1262,10 +1432,26 @@ def _build_residual_deck(
                         role_bonus += 0.18
                     if flags["cycle"] == 0 and CardRole.CYCLE in meta.roles:
                         role_bonus += 0.12
+
+                    new_evos, new_hc, new_tot = _count_effective_forms(
+                        new_state, evo_ids, hc_ids, champ_ids, slot_limits
+                    )
+                    form_bonus = 0.0
+                    if new_evos > cur_evos and cur_evos < max_evos and new_tot <= max_total:
+                        form_bonus += 0.24
+                    if new_hc > cur_hc and cur_hc == 0 and new_tot <= max_total:
+                        form_bonus += 0.22
+                    if strict_pass == 1 and rem_decks > 1:
+                        if cid in evo_ids and raw_evo_in_state >= evo_hoard_cap:
+                            form_bonus -= 0.25
+                        if cid in hc_ids and raw_hc_in_state >= hc_hoard_cap:
+                            form_bonus -= 0.25
+
                     step_sc = (
-                        sum(card_priority.get(c, 0.0) for c in new_state) / len(new_state)
-                        + 0.30 * _pair_pmi_bonus(cid, state, cooccur_stats)
+                        0.45 * (sum(card_priority.get(c, 0.0) for c in new_state) / len(new_state))
+                        + 0.55 * _pair_pmi_bonus(cid, state, cooccur_stats)
                         + role_bonus
+                        + form_bonus
                         - elix_pen
                     )
                     next_beam.append((step_sc, new_state))
@@ -1309,27 +1495,36 @@ def synthesize_disjoint_war_pool(
     Unlike single-pass ``synthesize_custom_decks()`` (which pulls every deck from the same
     top staple cards), each seed chain constructs Deck 1..``num_decks`` sequentially from
     the residual eligible pool after removing the previous deck's 8 cards, preserving
-    win conditions, spells, and air defense across all 4 slots.
+    win conditions, spells, air defense, Evolutions, and Heroes/Champions across all 4 slots.
     """
     if num_decks < 2 or max_chains < 1:
         return []
 
     target = target_level if target_level is not None else compute_target_level(profile)
-    eligible_ids = [
-        c.id
+    eligible_cards = [
+        c
         for c in profile.cards
         if c.normalized_level is not None
         and c.id not in excluded_cards
         and (min_owned_card_level is None or c.normalized_level >= min_owned_card_level)
     ]
-    if len(eligible_ids) < 8 * num_decks:
+    if len(eligible_cards) < 8 * num_decks:
         return []
-    eligible_set = set(eligible_ids)
+    eligible_set = {c.id for c in eligible_cards}
     if not must_include_cards.issubset(eligible_set):
         return []
 
-    _, max_hc, _ = get_form_slot_limits(profile.trophies)
+    slot_limits = get_form_slot_limits(profile.trophies)
     base_tower_id = _best_owned_tower_id(profile)
+    evo_ids = frozenset(c.id for c in eligible_cards if c.has_evolution)
+    champ_ids = frozenset(
+        c.id
+        for c in eligible_cards
+        if get_card_metadata(c.id).is_champion or c.rarity is CardRarity.CHAMPION
+    )
+    hc_ids = frozenset(
+        c.id for c in eligible_cards if c.has_hero or c.id in champ_ids
+    )
     card_priority = _build_card_priority_map(
         profile,
         playstyle,
@@ -1344,12 +1539,13 @@ def synthesize_disjoint_war_pool(
     wc_seeds = [cid for cid in ordered_eligible if get_card_metadata(cid).is_win_condition]
 
     validity_gate = getattr(synergy_scorer, "validity_gate", None)
+    matchup_model = getattr(synergy_scorer, "matchup_model", None)
     cooccur_stats = getattr(validity_gate, "cooccur_stats", None) if validity_gate else None
     real_core_sets = {frozenset(d.card_ids) for d in meta_decks}
 
     # Build distinct seed plans: top eligible win-cons + optional meta anchor already 100% eligible.
     seed_plans: list[tuple[int | None, tuple[int, ...] | None]] = [
-        (wc, None) for wc in wc_seeds[: max_chains]
+        (wc, None) for wc in wc_seeds[:max_chains]
     ]
     eligible_meta_anchors = [
         d
@@ -1393,7 +1589,13 @@ def synthesize_disjoint_war_pool(
                         card_priority,
                         cooccur_stats,
                         rem_decks=rem_decks,
-                        max_hc=max_hc,
+                        slot_limits=slot_limits,
+                        evo_ids=evo_ids,
+                        hc_ids=hc_ids,
+                        champ_ids=champ_ids,
+                        tower_troop_id=base_tower_id,
+                        validity_gate=validity_gate,
+                        matchup_model=matchup_model,
                         forced_cards=forced,
                         excluded_archetypes=excluded_archetypes,
                         seed_wc=seed_wc if deck_idx == 0 else None,

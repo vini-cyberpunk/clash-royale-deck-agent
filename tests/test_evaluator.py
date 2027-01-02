@@ -626,10 +626,14 @@ def test_alternative_owned_evos_and_heroes_partial_credit_and_slot_ordering() ->
         meta_percentile=0.5,
     )
 
-    # Strict ordering: 1.0 > 0.875 > 0.50 (with tower_readiness = 1.0 -> 0.70*ratio + 0.30)
-    assert b_two_exact.evo_tower_score == pytest.approx(1.0)
-    assert b_one_exact_one_alt.evo_tower_score == pytest.approx(0.70 * 0.875 + 0.30)
-    assert b_one_exact_only.evo_tower_score == pytest.approx(0.70 * 0.50 + 0.30)
+    # Strict ordering blending 0.55 * meta_form_match + 0.45 * slot_fill (Arena 10+: 3 slots).
+    assert b_two_exact.evo_tower_score == pytest.approx(0.70 * (0.55 * 1.0 + 0.45 * (2 / 3)) + 0.30)
+    assert b_one_exact_one_alt.evo_tower_score == pytest.approx(
+        0.70 * (0.55 * 0.875 + 0.45 * (2 / 3)) + 0.30
+    )
+    assert b_one_exact_only.evo_tower_score == pytest.approx(
+        0.70 * (0.55 * 0.50 + 0.45 * (1 / 3)) + 0.30
+    )
     assert (
         b_two_exact.evo_tower_score
         > b_one_exact_one_alt.evo_tower_score
@@ -686,7 +690,7 @@ def test_alternative_owned_evos_and_heroes_partial_credit_and_slot_ordering() ->
     b_low = evaluate_deck(pref_deck, low_profile, ps, meta_percentile=0.5)
     assert b_low.active_evolutions == (26000030,)
     assert b_low.active_heroes == ()
-    assert b_low.evo_tower_score == pytest.approx(0.70 * 0.75 + 0.30)
+    assert b_low.evo_tower_score == pytest.approx(0.70 * (0.55 * 0.75 + 0.45 * 1.0) + 0.30)
 
     # 2026 3-slot cap with Champion reserves Hero/Champ slot; alt Evo beats alt Hero for Wild.
     champ_cards = (*_HOG_26[:7], 26000065)  # 26000065 = Mighty Miner (Champion)
@@ -702,7 +706,7 @@ def test_alternative_owned_evos_and_heroes_partial_credit_and_slot_ordering() ->
     b_champ = evaluate_deck(champ_deck, champ_profile, ps, meta_percentile=0.5)
     assert b_champ.active_evolutions == (27000000, 26000030)
     assert b_champ.active_heroes == ()
-    assert b_champ.evo_tower_score == pytest.approx(0.70 * 0.875 + 0.30)
+    assert b_champ.evo_tower_score == pytest.approx(0.70 * (0.55 * 0.875 + 0.45 * 1.0) + 0.30)
 
 
 def test_smart_owned_tower_troop_selection_and_copy_url() -> None:
@@ -721,7 +725,8 @@ def test_smart_owned_tower_troop_selection_and_copy_url() -> None:
     assert check_deck_feasibility(cannoneer_deck, tp_only_profile).feasible is True
     b_tp = evaluate_deck(cannoneer_deck, tp_only_profile, ps, meta_percentile=0.5)
     assert b_tp.tower_troop_id == DEFAULT_TOWER_TROOP_ID
-    assert b_tp.evo_tower_score == pytest.approx(1.0)
+    # 0 active Evos/Heroes leaves 3/3 Arena 10+ slots empty -> 0.70 * (0.55*1.0 + 0.45*0) + 0.30
+    assert b_tp.evo_tower_score == pytest.approx(0.685)
     copy_url = build_deck_copy_url(
         b_tp.card_ids,
         b_tp.tower_troop_id,
@@ -836,7 +841,7 @@ def test_smart_owned_tower_troop_selection_and_copy_url() -> None:
     b_bd_chef = evaluate_deck(golem_chef_deck, bd_profile, ps, meta_percentile=0.5)
     assert b_bd.tower_troop_id == royal_chef_id
     assert b_bd_chef.tower_troop_id == royal_chef_id
-    assert b_bd_chef.evo_tower_score == pytest.approx(1.0)
+    assert b_bd_chef.evo_tower_score == pytest.approx(0.685)
 
 
 def test_win_condition_floor_penalty_crushes_severe_deficit() -> None:
