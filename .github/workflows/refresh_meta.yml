@@ -130,5 +130,15 @@ jobs:
         run: |
           PR_NUM="${{ steps.cpr.outputs.pull-request-number }}"
           gh pr merge "$PR_NUM" --squash --delete-branch
-          git fetch origin main
-          git push origin origin/main:production
+          git fetch --depth=20 origin +refs/heads/main:refs/remotes/origin/main +refs/heads/production:refs/remotes/origin/production
+          MAIN_SHA="$(git rev-parse refs/remotes/origin/main)"
+          PROD_SHA="$(git rev-parse refs/remotes/origin/production)"
+          if [ "$MAIN_SHA" = "$PROD_SHA" ] || git merge-base --is-ancestor "$MAIN_SHA" "$PROD_SHA" 2>/dev/null; then
+            echo "production ($PROD_SHA) already includes main ($MAIN_SHA); skipping push."
+          else
+            git push origin "$MAIN_SHA:refs/heads/production" || {
+              git fetch --depth=20 origin +refs/heads/production:refs/remotes/origin/production
+              NEW_PROD_SHA="$(git rev-parse refs/remotes/origin/production)"
+              [ "$MAIN_SHA" = "$NEW_PROD_SHA" ] || git merge-base --is-ancestor "$MAIN_SHA" "$NEW_PROD_SHA"
+            }
+          fi
